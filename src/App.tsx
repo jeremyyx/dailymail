@@ -12,11 +12,13 @@ import type {
   OAuthCapabilities,
   OrganizeStatus,
   PersonalProfile,
+  ScheduledSend,
   ThreadCounts,
 } from './types';
 import { Sidebar } from './components/Sidebar';
 import { TodayView } from './components/TodayView';
 import { InboxView } from './components/InboxView';
+import { ScheduledView } from './components/ScheduledView';
 import { RulesView } from './components/RulesView';
 import { SettingsView } from './components/SettingsView';
 import { AskInboxDrawer } from './components/AskInboxDrawer';
@@ -34,6 +36,10 @@ const EMPTY_COUNTS: ThreadCounts = {
   drafts: 0,
   starred: 0,
   untriaged: 0,
+  snoozed: 0,
+  scheduled: 0,
+  trash: 0,
+  spam: 0,
 };
 
 export function App() {
@@ -42,6 +48,8 @@ export function App() {
   const [activeNav, setActiveNav] = useState<NavSection>('today');
   const [inboxSplit, setInboxSplit] = useState<InboxSplit>('priority');
   const [searchQuery, setSearchQuery] = useState('');
+  const [filterHasAttachment, setFilterHasAttachment] = useState(false);
+  const [filterUnreadOnly, setFilterUnreadOnly] = useState(false);
 
   const [accounts, setAccounts] = useState<MailAccount[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
@@ -56,6 +64,7 @@ export function App() {
   const [selectedMessages, setSelectedMessages] = useState<MailMessage[]>([]);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
+  const [scheduledItems, setScheduledItems] = useState<ScheduledSend[]>([]);
   const [briefing, setBriefing] = useState<BriefingData | null>(null);
   const [loadingBriefing, setLoadingBriefing] = useState(false);
   const [rules, setRules] = useState<AiRule[]>([]);
@@ -70,12 +79,12 @@ export function App() {
   const [composeOpen, setComposeOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  const pushToast = useCallback((text: string, actionLabel?: string, onAction?: () => void) => {
+  const pushToast = useCallback((text: string, actionLabel?: string, onAction?: () => void, durationMs = 5500) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [{ id, text, actionLabel, onAction }, ...prev].slice(0, 2));
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, durationMs);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -97,10 +106,12 @@ export function App() {
   const loadAccounts = useCallback(async (preferredId?: string) => {
     const res = await api.getAccounts();
     setAccounts(res.accounts);
-    if (preferredId && res.accounts.some((a) => a.id === preferredId)) {
+    if (preferredId && (preferredId === 'all' || res.accounts.some((a) => a.id === preferredId))) {
       setActiveAccountId(preferredId);
     } else if (res.accounts.length > 0) {
-      setActiveAccountId((curr) => (curr && res.accounts.some((a) => a.id === curr) ? curr : res.accounts[0].id));
+      setActiveAccountId((curr) =>
+        curr && (curr === 'all' || res.accounts.some((a) => a.id === curr)) ? curr : res.accounts[0].id
+      );
     } else {
       setActiveAccountId(null);
     }
@@ -111,6 +122,15 @@ export function App() {
     try {
       const res = await api.getRules();
       setRules(res.rules);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const loadScheduled = useCallback(async (accId: string) => {
+    try {
+      const res = await api.getScheduled(accId);
+      setScheduledItems(res.scheduled);
     } catch {
       // ignore
     }
@@ -145,13 +165,17 @@ export function App() {
     })();
   }, [loadAccounts, loadRules, pushToast]);
 
-  const currentViewParam = activeNav === 'drafts' ? 'drafts' : inboxSplit;
+  const currentViewParam =
+    activeNav === 'drafts' ? 'drafts' : activeNav === 'snoozed' ? 'snoozed' : inboxSplit;
 
   const loadThreads = useCallback(
     async (accId: string, view: string, q: string) => {
       setLoadingThreads(true);
       try {
-        const res = await api.getThreads(accId, view, q);
+        const res = await api.getThreads(accId, view, q, {
+          hasAttachment: filterHasAttachment,
+          unreadOnly: filterUnreadOnly,
+        });
         setThreads(res.threads);
         setCounts(res.counts);
       } catch {
@@ -160,7 +184,7 @@ export function App() {
         setLoadingThreads(false);
       }
     },
-    []
+    [filterHasAttachment, filterUnreadOnly]
   );
 
   const loadBriefing = useCallback(async (accId: string, refresh = false) => {
@@ -186,7 +210,6 @@ export function App() {
         setSelectedMessages(res.messages);
         setLoadingDetail(false);
 
-        // Mark as read optimistically in the background so opening never blocks
         if (res.thread.isUnread) {
           setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, isUnread: false } : t)));
           setCounts((c) => ({ ...c, unread: Math.max(0, c.unread - 1) }));
@@ -200,7 +223,6 @@ export function App() {
     [pushToast]
   );
 
-  // Load threads & briefing when active account or view changes
   useEffect(() => {
     if (!activeAccountId) return;
     void loadThreads(activeAccountId, currentViewParam, searchQuery);
@@ -210,12 +232,14 @@ export function App() {
     if (!activeAccountId) return;
     if (activeNav === 'today') {
       void loadBriefing(activeAccountId, false);
+    } else if (activeNav === 'scheduled') {
+      void loadScheduled(activeAccountId);
     }
-  }, [activeAccountId, activeNav, loadBriefing]);
+  }, [activeAccountId, activeNav, loadBriefing, loadScheduled]);
 
-  // Poll account syncStatus when backend is actively syncing (e.g. right after connecting a mailbox)
+  // Poll account syncStatus when backend is actively syncing
   useEffect(() => {
-    if (!activeAccountId) return;
+    if (!activeAccountId || activeAccountId === 'all') return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let wasSyncing = false;
@@ -299,14 +323,12 @@ export function App() {
     };
   }, [activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, loadBriefing, loadRules, pushToast]);
 
-  // Trigger organize helper
   const handleRunOrganize = useCallback(
     async (forceAll = false) => {
       if (!activeAccountId) return;
       try {
         const res = await api.organizeAccount(activeAccountId, forceAll);
         setOrganizeStatus(res.status);
-        // Kick off polling loop
         const pollLoop = async () => {
           const { status } = await api.getOrganizeStatus(activeAccountId);
           setOrganizeStatus(status);
@@ -374,6 +396,57 @@ export function App() {
     }
   };
 
+  const handleQueuedSend = useCallback(
+    (scheduledId: string, recipientLabel: string, isScheduledLater: boolean) => {
+      const undoSec = profile?.undoSendSeconds ?? 8;
+      if (isScheduledLater) {
+        pushToast(
+          `Scheduled email to ${recipientLabel}`,
+          'Undo',
+          () => {
+            void api.cancelScheduled(scheduledId).then(() => {
+              if (activeAccountId) void loadScheduled(activeAccountId);
+              if (selectedThreadId) void openThreadDetail(selectedThreadId);
+              pushToast('Scheduled send cancelled — draft restored');
+            });
+          },
+          7000
+        );
+        if (activeAccountId) {
+          void loadScheduled(activeAccountId);
+          void loadThreads(activeAccountId, currentViewParam, searchQuery);
+        }
+        return;
+      }
+
+      pushToast(
+        `Sending to ${recipientLabel}…`,
+        undoSec > 0 ? 'Undo' : undefined,
+        undoSec > 0
+          ? () => {
+              void api
+                .cancelScheduled(scheduledId)
+                .then(() => {
+                  if (selectedThreadId) void openThreadDetail(selectedThreadId);
+                  pushToast('Send recalled — draft restored');
+                })
+                .catch((err) => {
+                  pushToast(err instanceof Error ? err.message : 'Already sent');
+                });
+            }
+          : undefined,
+        Math.max(4500, (undoSec + 1) * 1000)
+      );
+
+      // Refresh thread after Undo Send window elapses so the sent message appears cleanly
+      setTimeout(() => {
+        if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery);
+        if (selectedThreadId) void openThreadDetail(selectedThreadId);
+      }, (undoSec + 2) * 1000);
+    },
+    [profile?.undoSendSeconds, activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadScheduled, loadThreads, openThreadDetail, pushToast]
+  );
+
   const handleArchive = useCallback(
     async (threadId: string) => {
       const target = threads.find((t) => t.id === threadId) || selectedThread;
@@ -403,6 +476,77 @@ export function App() {
     [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, activeNav, selectedThreadId, loadThreads, loadBriefing, pushToast]
   );
 
+  const handleTrash = useCallback(
+    async (threadId: string) => {
+      const target = threads.find((t) => t.id === threadId) || selectedThread;
+      const nextTrashed = target ? !target.isTrashed : true;
+      await api.updateThread(threadId, { isTrashed: nextTrashed, isUnread: false });
+      if (activeAccountId) await loadThreads(activeAccountId, currentViewParam, searchQuery);
+      if (selectedThreadId === threadId) {
+        setSelectedThreadId(null);
+        setSelectedThread(null);
+        setSelectedMessages([]);
+      }
+      pushToast(
+        nextTrashed ? 'Moved to Trash' : 'Restored to inbox',
+        nextTrashed ? 'Undo' : undefined,
+        nextTrashed
+          ? () => {
+              void api.updateThread(threadId, { isTrashed: false }).then(() => {
+                if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery);
+              });
+            }
+          : undefined
+      );
+    },
+    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, pushToast]
+  );
+
+  const handleSpam = useCallback(
+    async (threadId: string) => {
+      const target = threads.find((t) => t.id === threadId) || selectedThread;
+      const nextSpam = target ? !target.isSpam : true;
+      await api.updateThread(threadId, { isSpam: nextSpam, isUnread: false });
+      if (activeAccountId) await loadThreads(activeAccountId, currentViewParam, searchQuery);
+      if (selectedThreadId === threadId) {
+        setSelectedThreadId(null);
+        setSelectedThread(null);
+        setSelectedMessages([]);
+      }
+      pushToast(nextSpam ? 'Reported as spam' : 'Moved out of spam');
+    },
+    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, pushToast]
+  );
+
+  const handleSnooze = useCallback(
+    async (threadId: string, snoozedUntil: string | null) => {
+      await api.snoozeThread(threadId, snoozedUntil);
+      if (activeAccountId) {
+        await loadThreads(activeAccountId, currentViewParam, searchQuery);
+        if (activeNav === 'today') void loadBriefing(activeAccountId, true);
+      }
+      if (selectedThreadId === threadId && snoozedUntil) {
+        setSelectedThreadId(null);
+        setSelectedThread(null);
+        setSelectedMessages([]);
+      }
+      pushToast(
+        snoozedUntil
+          ? `Snoozed until ${new Date(snoozedUntil).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`
+          : 'Moved back to inbox',
+        snoozedUntil ? 'Undo' : undefined,
+        snoozedUntil
+          ? () => {
+              void api.snoozeThread(threadId, null).then(() => {
+                if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery);
+              });
+            }
+          : undefined
+      );
+    },
+    [activeAccountId, currentViewParam, searchQuery, activeNav, selectedThreadId, loadThreads, loadBriefing, pushToast]
+  );
+
   const handleBulkArchive = async (ids: string[]) => {
     if (!activeAccountId || ids.length === 0) return;
     setArchivingBulk(true);
@@ -413,29 +557,38 @@ export function App() {
         setSelectedThread(null);
         setSelectedMessages([]);
       }
-      // Optimistically clear digest cards in Today immediately
       setBriefing((prev) =>
         prev
-          ? {
-              ...prev,
-              digestSummary: [],
-              digestThreadIds: [],
-              counts: { ...prev.counts, digest: 0 },
-            }
+          ? { ...prev, digestSummary: [], digestThreadIds: [], counts: { ...prev.counts, digest: 0 } }
           : prev
       );
       await loadThreads(activeAccountId, currentViewParam, searchQuery);
       pushToast(`Archived ${ids.length} email${ids.length === 1 ? '' : 's'}`);
       void loadBriefing(activeAccountId, true);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Failed to archive digests');
+      pushToast(err instanceof Error ? err.message : 'Failed to archive emails');
     } finally {
       setArchivingBulk(false);
     }
   };
 
+  const handleBulkAction = async (
+    ids: string[],
+    action: 'archive' | 'trash' | 'restore' | 'spam' | 'markRead' | 'markUnread' | 'moveCategory',
+    category?: string
+  ) => {
+    if (!activeAccountId || ids.length === 0) return;
+    await api.bulkAction({ threadIds: ids, action, category });
+    if (selectedThreadId && ids.includes(selectedThreadId) && ['archive', 'trash', 'spam'].includes(action)) {
+      setSelectedThreadId(null);
+      setSelectedThread(null);
+      setSelectedMessages([]);
+    }
+    await loadThreads(activeAccountId, currentViewParam, searchQuery);
+    pushToast(`Updated ${ids.length} email${ids.length === 1 ? '' : 's'}`);
+  };
+
   const handleJumpToThread = async (threadId: string) => {
-    // Transition immediately into Inbox with skeleton so the click never feels stuck
     setActiveNav('inbox');
     setSelectedThreadId(threadId);
     setSelectedThread(null);
@@ -443,13 +596,12 @@ export function App() {
     setLoadingDetail(true);
     try {
       const res = await api.getThread(threadId);
-      if (res.thread.isArchived) {
-        setInboxSplit('archived');
-      } else if (res.thread.aiTriaged) {
-        setInboxSplit(res.thread.aiCategory);
-      } else {
-        setInboxSplit('all');
-      }
+      if (res.thread.isTrashed) setInboxSplit('trash');
+      else if (res.thread.isSpam) setInboxSplit('spam');
+      else if (res.thread.isArchived) setInboxSplit('archived');
+      else if (res.thread.aiTriaged) setInboxSplit(res.thread.aiCategory);
+      else setInboxSplit('all');
+
       const displayThread = res.thread.isUnread ? { ...res.thread, isUnread: false } : res.thread;
       setSelectedThread(displayThread);
       setSelectedMessages(res.messages);
@@ -478,14 +630,13 @@ export function App() {
         setComposeOpen(false);
         return;
       }
-      // Ignore shortcuts while typing in inputs
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
       if (e.key.toLowerCase() === 'c' && activeAccountId) {
         e.preventDefault();
         setComposeOpen(true);
-      } else if ((activeNav === 'inbox' || activeNav === 'drafts') && threads.length > 0) {
+      } else if ((activeNav === 'inbox' || activeNav === 'drafts' || activeNav === 'snoozed') && threads.length > 0) {
         const idx = threads.findIndex((t) => t.id === selectedThreadId);
         if (e.key.toLowerCase() === 'j') {
           e.preventDefault();
@@ -505,20 +656,15 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeAccountId, activeNav, threads, selectedThreadId, openThreadDetail, handleArchive]);
 
-  const activeAccount = accounts.find((a) => a.id === activeAccountId) || null;
+  const activeAccount =
+    activeAccountId === 'all' ? accounts[0] || null : accounts.find((a) => a.id === activeAccountId) || null;
+  const undoSendSeconds = profile?.undoSendSeconds ?? 8;
 
-  // Welcome / Direct Mailbox Connect screen when no account is connected yet
+  // Welcome / Direct Mailbox Connect screen
   if (!initializing && accounts.length === 0) {
     return (
       <div className="app-shell" style={{ padding: 12 }}>
-        <div
-          className="workspace"
-          style={{
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 32,
-          }}
-        >
+        <div className="workspace" style={{ alignItems: 'center', justifyContent: 'center', padding: 32 }}>
           <div
             style={{
               maxWidth: 460,
@@ -570,7 +716,7 @@ export function App() {
               <button
                 className="btn btn-outline btn-lg"
                 style={{ width: '100%', height: 42, fontSize: 14 }}
-                onClick={() => openConnectFor('icloud')}
+                onClick={() => openConnectFor(null)}
               >
                 iCloud, Fastmail, Yahoo, QQ &amp; Custom IMAP
               </button>
@@ -586,11 +732,7 @@ export function App() {
                 { id: '163', label: '163 Mail' },
                 { id: 'custom', label: 'Custom IMAP' },
               ].map((p) => (
-                <button
-                  key={p.id}
-                  className="chip-btn"
-                  onClick={() => openConnectFor(p.id)}
-                >
+                <button key={p.id} className="chip-btn" onClick={() => openConnectFor(p.id)}>
                   {p.label}
                 </button>
               ))}
@@ -638,7 +780,7 @@ export function App() {
         activeNav={activeNav}
         onSelectNav={(nav) => {
           setActiveNav(nav);
-          if (nav === 'drafts') {
+          if (nav === 'drafts' || nav === 'snoozed') {
             setSelectedThreadId(null);
             setSelectedThread(null);
           }
@@ -682,7 +824,7 @@ export function App() {
           />
         )}
 
-        {(activeNav === 'inbox' || activeNav === 'drafts') && (
+        {(activeNav === 'inbox' || activeNav === 'drafts' || activeNav === 'snoozed') && (
           <InboxView
             mode={activeNav}
             split={inboxSplit}
@@ -693,6 +835,10 @@ export function App() {
             }}
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
+            filterHasAttachment={filterHasAttachment}
+            onToggleHasAttachment={() => setFilterHasAttachment((v) => !v)}
+            filterUnreadOnly={filterUnreadOnly}
+            onToggleUnreadOnly={() => setFilterUnreadOnly((v) => !v)}
             threads={threads}
             loadingThreads={loadingThreads}
             archivingBulk={archivingBulk}
@@ -702,6 +848,7 @@ export function App() {
             selectedMessages={selectedMessages}
             loadingDetail={loadingDetail}
             accountEmail={activeAccount?.email || ''}
+            undoSendSeconds={undoSendSeconds}
             syncing={syncing}
             organizeStatus={organizeStatus}
             onSync={handleSync}
@@ -710,17 +857,35 @@ export function App() {
               setSelectedThread(updated);
               setThreads((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
             }}
-            onSent={(updatedThread, updatedMsgs) => {
-              setSelectedThread(updatedThread);
-              setSelectedMessages(updatedMsgs);
-              if (activeAccountId) {
-                void loadThreads(activeAccountId, currentViewParam, searchQuery);
-              }
-            }}
+            onMessagesUpdated={(msgs) => setSelectedMessages(msgs)}
+            onQueuedSend={handleQueuedSend}
             onArchive={handleArchive}
+            onTrash={handleTrash}
+            onSpam={handleSpam}
+            onSnooze={handleSnooze}
             onBulkArchive={handleBulkArchive}
+            onBulkAction={handleBulkAction}
             onRunOrganize={handleRunOrganize}
             onToast={pushToast}
+          />
+        )}
+
+        {activeNav === 'scheduled' && (
+          <ScheduledView
+            items={scheduledItems}
+            onRefresh={() => activeAccountId && void loadScheduled(activeAccountId)}
+            onCancel={async (id) => {
+              try {
+                await api.cancelScheduled(id);
+                if (activeAccountId) {
+                  await loadScheduled(activeAccountId);
+                  await loadThreads(activeAccountId, currentViewParam, searchQuery);
+                }
+                pushToast('Scheduled send cancelled');
+              } catch (err) {
+                pushToast(err instanceof Error ? err.message : 'Could not cancel');
+              }
+            }}
           />
         )}
 
@@ -769,12 +934,10 @@ export function App() {
 
       <ComposeModal
         open={composeOpen}
-        accountId={activeAccountId}
+        accountId={activeAccount?.id || null}
+        undoSendSeconds={undoSendSeconds}
         onClose={() => setComposeOpen(false)}
-        onSent={(thread) => {
-          if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery);
-          void handleJumpToThread(thread.id);
-        }}
+        onQueuedSend={handleQueuedSend}
         onToast={pushToast}
       />
 

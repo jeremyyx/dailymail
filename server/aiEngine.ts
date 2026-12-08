@@ -1,14 +1,19 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import zlib from 'node:zlib';
 import { config } from './config.ts';
 import { decryptSecret, encryptSecret } from './crypto.ts';
 import {
   db,
   safeJsonParse,
+  type AttachmentRow,
   type MessageRow,
   type ProfileRow,
   type RuleRow,
+  type SenderPreferenceRow,
   type ThreadRow,
 } from './db.ts';
+import type { ParsedCalendarInvite } from './icsParser.ts';
 
 interface StoredAiConfigRow {
   id: string;
@@ -122,9 +127,16 @@ export async function testAiEndpoint(input: {
   }
 }
 
+type ChatContent =
+  | string
+  | Array<
+      | { type: 'text'; text: string }
+      | { type: 'image_url'; image_url: { url: string } }
+    >;
+
 interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
-  content: string;
+  content: ChatContent;
 }
 
 async function callAi(
@@ -262,8 +274,27 @@ export async function triageThread(threadId: string, generateProactiveDraft = tr
     .prepare('SELECT * FROM rules WHERE enabled = 1 ORDER BY created_at ASC')
     .all() as unknown as RuleRow[];
 
+  const profile = getProfileRow();
   const lastMsg = messages[messages.length - 1];
   const lastIsFromMe = Boolean(lastMsg?.is_from_me);
+
+  // Check deterministic sender preferences (exact email first, then @domain)
+  const senderEmail = (lastMsg?.from_email || '').toLowerCase();
+  const senderDomain = senderEmail.includes('@') ? senderEmail.split('@')[1] : '';
+  const senderPref = (
+    senderEmail
+      ? db
+          .prepare('SELECT * FROM sender_preferences WHERE email_or_domain = ? OR email_or_domain = ? ORDER BY match_type DESC LIMIT 1')
+          .get(senderEmail, senderDomain)
+      : undefined
+  ) as unknown as SenderPreferenceRow | undefined;
+
+  const langRule =
+    profile.summary_language === 'zh'
+      ? 'Write oneLineSummary, brief, actionItems, and intentChips in concise Chinese.'
+      : profile.summary_language === 'en'
+        ? 'Write oneLineSummary, brief, actionItems, and intentChips in concise English.'
+        : 'Write oneLineSummary, brief, actionItems, and intentChips in the SAME language as the email (Chinese for Chinese emails, English for English emails).';
 
   const threadText = messages
     .map(
@@ -280,6 +311,7 @@ export async function triageThread(threadId: string, generateProactiveDraft = tr
   const todayStr = new Date().toISOString().slice(0, 10);
 
   const prompt = `Today is ${todayStr}. Analyze this personal email thread and return ONLY a valid JSON object matching the exact schema below.
+${langRule}
 
 Subject: ${thread.subject}
 Latest message sent by user: ${lastIsFromMe ? 'YES' : 'NO'}
@@ -355,6 +387,7 @@ Return JSON with these exact keys:
   const matchedRules: Array<{ ruleId: string; ruleName: string; action: string }> = [];
   let shouldStar = Boolean(thread.is_starred);
   let shouldArchive = Boolean(thread.is_archived);
+  let shouldSpam = Boolean(thread.is_spam);
 
   for (const rid of matchedRuleIds) {
     const rule = activeRules.find((r) => r.id === rid);
@@ -366,6 +399,32 @@ Return JSON with these exact keys:
       category = rule.target_category as TriageResult['category'];
     }
     if (rule.action_type === 'highlight') urgency = 'high';
+  }
+
+  // Apply deterministic sender guardrails (VIP / Always-Category / Mute) — always override LLM variance
+  if (senderPref && !lastIsFromMe) {
+    if (senderPref.is_vip) {
+      category = 'priority';
+      urgency = 'high';
+      shouldStar = true;
+      matchedRules.push({ ruleId: senderPref.id, ruleName: `VIP sender (${senderPref.email_or_domain})`, action: 'star' });
+    }
+    if (senderPref.forced_category === 'spam') {
+      shouldSpam = true;
+    } else if (
+      senderPref.forced_category &&
+      ['priority', 'waiting', 'fyi', 'digest'].includes(senderPref.forced_category)
+    ) {
+      category = senderPref.forced_category as TriageResult['category'];
+      matchedRules.push({
+        ruleId: senderPref.id,
+        ruleName: `Always ${senderPref.forced_category} (${senderPref.email_or_domain})`,
+        action: 'categorize',
+      });
+    }
+    if (senderPref.is_muted) {
+      shouldArchive = true;
+    }
   }
 
   const actionItems = (Array.isArray(parsed.actionItems) ? parsed.actionItems : [])
@@ -424,7 +483,8 @@ Return JSON with these exact keys:
         ai_matched_rules_json = ?,
         ai_intent_chips_json = ?,
         is_starred = ?,
-        is_archived = ?
+        is_archived = ?,
+        is_spam = ?
     WHERE id = ?
   `).run(
     category,
@@ -439,12 +499,12 @@ Return JSON with these exact keys:
     JSON.stringify(intentChips),
     shouldStar ? 1 : 0,
     shouldArchive ? 1 : 0,
+    shouldSpam ? 1 : 0,
     threadId
   );
 
   // Proactively pre-generate a ready-to-review personal draft for threads that need a reply
-  const profile = getProfileRow();
-  if (generateProactiveDraft && profile.auto_draft_enabled && needsReply && !thread.ai_draft) {
+  if (generateProactiveDraft && profile.auto_draft_enabled && needsReply && !thread.ai_draft && !shouldSpam && !shouldArchive) {
     await generateDraftForThread(threadId);
   }
 
@@ -480,6 +540,9 @@ export async function generateDraftForThread(
 
   const lastIsFromMe = Boolean(messages[messages.length - 1]?.is_from_me);
 
+  const taskLanguageNote =
+    'Write the reply in the same language as the latest message in the thread (Chinese for Chinese emails, English for English emails), unless the user’s shorthand instruction explicitly uses another language.';
+
   let taskPrompt = '';
   if (options.existingDraft && options.tone) {
     const toneInstructions: Record<string, string> = {
@@ -490,13 +553,13 @@ export async function generateDraftForThread(
     };
     taskPrompt = `Rewrite the user's current reply draft for the thread below.\nInstruction: ${toneInstructions[options.tone]}\n\nCurrent draft:\n${options.existingDraft}\n\nEmail thread for context:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the rewritten email body (no subject line, no quotes, no commentary).`;
   } else if (options.shorthand) {
-    taskPrompt = `Expand the user's brief shorthand instruction into a complete, natural email reply.\n\nUser's shorthand instruction: "${options.shorthand}"\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
+    taskPrompt = `Expand the user's brief shorthand instruction into a complete, natural email reply. ${taskLanguageNote}\n\nUser's shorthand instruction: "${options.shorthand}"\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
   } else if (options.intent) {
-    taskPrompt = `Draft a reply to this thread following this chosen intent: "${options.intent}".\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
+    taskPrompt = `Draft a reply to this thread following this chosen intent: "${options.intent}". ${taskLanguageNote}\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
   } else if (lastIsFromMe) {
-    taskPrompt = `The user sent the last message in this thread and hasn't heard back yet. Write a brief, polite, low-pressure follow-up email.\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
+    taskPrompt = `The user sent the last message in this thread and hasn't heard back yet. Write a brief, polite, low-pressure follow-up email. ${taskLanguageNote}\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
   } else {
-    taskPrompt = `Proactively draft a thoughtful, ready-to-send reply on behalf of ${profile.display_name} addressing every question or request in the latest email. If a concrete detail (like an exact choice) isn't certain, leave a clean bracketed placeholder like [confirm/adjust] only when truly necessary.\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
+    taskPrompt = `Proactively draft a thoughtful, ready-to-send reply on behalf of ${profile.display_name} addressing every question or request in the latest email. ${taskLanguageNote} If a concrete detail isn't certain, leave a clean bracketed placeholder like [confirm/adjust] only when truly necessary.\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
   }
 
   const draft = await callAi(
@@ -596,8 +659,8 @@ export async function organizeAccountThreads(accountId: string, forceAll = false
   if (existing?.running) return existing;
 
   const query = forceAll
-    ? 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 ORDER BY last_message_at DESC'
-    : 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND ai_triaged = 0 ORDER BY last_message_at DESC';
+    ? 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL ORDER BY last_message_at DESC'
+    : 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND ai_triaged = 0 ORDER BY last_message_at DESC';
 
   const targets = db.prepare(query).all(accountId) as Array<{ id: string; subject: string }>;
 
@@ -710,16 +773,29 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
     }
   }
 
-  const threads = db
-    .prepare(
-      `SELECT * FROM threads
-       WHERE account_id = ? AND is_archived = 0
-       ORDER BY last_message_at DESC LIMIT 60`
-    )
-    .all(accountId) as unknown as ThreadRow[];
+  const isAllAccounts = accountId === 'all';
+  const threads = (
+    isAllAccounts
+      ? db
+          .prepare(
+            `SELECT * FROM threads
+             WHERE is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL
+             ORDER BY last_message_at DESC LIMIT 60`
+          )
+          .all()
+      : db
+          .prepare(
+            `SELECT * FROM threads
+             WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL
+             ORDER BY last_message_at DESC LIMIT 60`
+          )
+          .all(accountId)
+  ) as unknown as ThreadRow[];
 
   const profile = getProfileRow();
-  const account = db.prepare('SELECT name FROM accounts WHERE id = ?').get(accountId) as { name?: string } | undefined;
+  const account = isAllAccounts
+    ? undefined
+    : (db.prepare('SELECT name FROM accounts WHERE id = ?').get(accountId) as { name?: string } | undefined);
   const rawName =
     profile.display_name && profile.display_name !== 'Me'
       ? profile.display_name
@@ -770,6 +846,22 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
         date: d.date,
         type: d.type || 'event',
       });
+    }
+    // Also surface native .ics calendar invitations
+    const invMsgs = db
+      .prepare('SELECT calendar_invite_json FROM messages WHERE thread_id = ? AND calendar_invite_json IS NOT NULL')
+      .all(t.id) as Array<{ calendar_invite_json: string }>;
+    for (const im of invMsgs) {
+      const inv = safeJsonParse<ParsedCalendarInvite | null>(im.calendar_invite_json, null);
+      if (inv && inv.summary && inv.start) {
+        upcomingDates.push({
+          threadId: t.id,
+          subject: t.subject,
+          label: inv.summary,
+          date: inv.start.slice(0, 16).replace('T', ' '),
+          type: 'event',
+        });
+      }
     }
   }
 
@@ -869,34 +961,77 @@ export interface AskInboxResult {
 }
 
 export async function askInbox(accountId: string, question: string): Promise<AskInboxResult> {
-  // 1. Try FTS5 match on meaningful words
+  const isAllAccounts = accountId === 'all';
+  // 1. Try FTS5 match on meaningful words (preserving Unicode / Chinese tokens too)
+  const stopWords = new Set([
+    'what', 'when', 'where', 'have', 'about', 'from', 'with', 'that', 'this', 'your', 'does', 'need',
+    'email', 'emails', 'inbox', 'show', 'tell', 'find', 'summarize', 'summary', 'much', 'many',
+  ]);
   const tokens = question
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .split(/\s+/)
-    .filter((w) => w.length >= 3 && !['what', 'when', 'where', 'have', 'about', 'from', 'with', 'that', 'this', 'your', 'does', 'need', 'email', 'emails', 'inbox', 'show', 'tell', 'find', 'summarize', 'summary'].includes(w));
+    .filter((w) => w.length >= 2 && !stopWords.has(w));
 
   let matchedThreadIds: string[] = [];
   if (tokens.length > 0) {
-    const ftsQuery = tokens.slice(0, 6).map((t) => `${t}*`).join(' OR ');
-    try {
-      const rows = db
-        .prepare(
-          `SELECT DISTINCT thread_id FROM messages_fts
-           WHERE account_id = ? AND messages_fts MATCH ?
-           LIMIT 10`
-        )
-        .all(accountId, ftsQuery) as Array<{ thread_id: string }>;
-      matchedThreadIds = rows.map((r) => r.thread_id);
-    } catch {
-      matchedThreadIds = [];
+    const ftsTokens = tokens.filter((t) => /^[a-z0-9]+$/.test(t) && t.length >= 3).slice(0, 6);
+    if (ftsTokens.length > 0) {
+      const ftsQuery = ftsTokens.map((t) => `${t}*`).join(' OR ');
+      try {
+        const rows = isAllAccounts
+          ? (db
+              .prepare(
+                `SELECT DISTINCT m.thread_id FROM messages_fts m
+                 JOIN threads t ON t.id = m.thread_id
+                 WHERE t.is_trashed = 0 AND t.is_spam = 0 AND messages_fts MATCH ?
+                 LIMIT 12`
+              )
+              .all(ftsQuery) as Array<{ thread_id: string }>)
+          : (db
+              .prepare(
+                `SELECT DISTINCT m.thread_id FROM messages_fts m
+                 JOIN threads t ON t.id = m.thread_id
+                 WHERE m.account_id = ? AND t.is_trashed = 0 AND t.is_spam = 0 AND messages_fts MATCH ?
+                 LIMIT 12`
+              )
+              .all(accountId, ftsQuery) as Array<{ thread_id: string }>);
+        matchedThreadIds = rows.map((r) => r.thread_id);
+      } catch {
+        matchedThreadIds = [];
+      }
+    }
+
+    // Fallback LIKE match for non-ASCII (e.g. Chinese) queries
+    if (matchedThreadIds.length === 0) {
+      const likeTerm = `%${tokens[0]}%`;
+      const rows = isAllAccounts
+        ? (db
+            .prepare(
+              `SELECT id FROM threads
+               WHERE is_trashed = 0 AND is_spam = 0 AND (subject LIKE ? OR snippet LIKE ? OR ai_summary LIKE ?)
+               ORDER BY last_message_at DESC LIMIT 10`
+            )
+            .all(likeTerm, likeTerm, likeTerm) as Array<{ id: string }>)
+        : (db
+            .prepare(
+              `SELECT id FROM threads
+               WHERE account_id = ? AND is_trashed = 0 AND is_spam = 0 AND (subject LIKE ? OR snippet LIKE ? OR ai_summary LIKE ?)
+               ORDER BY last_message_at DESC LIMIT 10`
+            )
+            .all(accountId, likeTerm, likeTerm, likeTerm) as Array<{ id: string }>);
+      matchedThreadIds = rows.map((r) => r.id);
     }
   }
 
-  // Always include recent threads as fallback / broader context so general questions ("what do I owe?", "any travel plans?") work seamlessly
-  const recentRows = db
-    .prepare('SELECT id FROM threads WHERE account_id = ? ORDER BY last_message_at DESC LIMIT 18')
-    .all(accountId) as Array<{ id: string }>;
+  // Always include recent non-trashed/non-spam threads as broader context
+  const recentRows = isAllAccounts
+    ? (db
+        .prepare('SELECT id FROM threads WHERE is_trashed = 0 AND is_spam = 0 ORDER BY last_message_at DESC LIMIT 18')
+        .all() as Array<{ id: string }>)
+    : (db
+        .prepare('SELECT id FROM threads WHERE account_id = ? AND is_trashed = 0 AND is_spam = 0 ORDER BY last_message_at DESC LIMIT 18')
+        .all(accountId) as Array<{ id: string }>);
 
   const combinedIds = Array.from(new Set([...matchedThreadIds, ...recentRows.map((r) => r.id)])).slice(0, 16);
 
@@ -910,27 +1045,41 @@ export async function askInbox(accountId: string, question: string): Promise<Ask
   }> = [];
 
   for (const tid of combinedIds) {
-    const msgs = db
-      .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at DESC LIMIT 2')
+    const allMsgs = db
+      .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC')
       .all(tid) as unknown as MessageRow[];
-    if (msgs.length === 0) continue;
-    const latest = msgs[0];
+    if (allMsgs.length === 0) continue;
+
+    // Keep the thread root (first message) plus the 4 most recent messages so original context is never lost
+    const pickedMsgs =
+      allMsgs.length <= 5 ? allMsgs : [allMsgs[0], ...allMsgs.slice(-4)];
+    const latest = allMsgs[allMsgs.length - 1];
+
+    // Also include any attachment filenames / AI summaries attached to this thread
+    const attRows = db
+      .prepare('SELECT filename, ai_summary FROM attachments WHERE thread_id = ? AND is_inline = 0')
+      .all(tid) as Array<{ filename: string; ai_summary: string | null }>;
+    const attContext =
+      attRows.length > 0
+        ? `\nAttachments: ${attRows.map((a) => (a.ai_summary ? `${a.filename} (${a.ai_summary.slice(0, 260)})` : a.filename)).join('; ')}`
+        : '';
+
     candidates.push({
       refIndex: candidates.length + 1,
       threadId: tid,
       subject: latest.subject,
-      fromName: latest.from_name || latest.from_email,
+      fromName: allMsgs[0].from_name || allMsgs[0].from_email,
       sentAt: latest.sent_at,
-      body: msgs
-        .reverse()
-        .map((m) => `${m.from_name} (${m.sent_at.slice(0, 10)}): ${m.body_text.slice(0, 750)}`)
-        .join('\n'),
+      body:
+        pickedMsgs
+          .map((m) => `${m.from_name} (${m.sent_at.slice(0, 10)}): ${m.body_text.slice(0, 750)}`)
+          .join('\n') + attContext,
     });
   }
 
   if (candidates.length === 0) {
     return {
-      answer: 'There are no emails in this mailbox yet. Connect an account or load the sample inbox to ask questions.',
+      answer: 'There are no emails in this mailbox yet. Connect an email account to ask questions.',
       citations: [],
     };
   }
@@ -977,4 +1126,120 @@ export async function askInbox(accountId: string, question: string): Promise<Ask
     }));
 
   return { answer: answerText, citations };
+}
+
+function extractPdfReadableText(buf: Buffer): string {
+  const raw = buf.toString('latin1');
+  const chunks: string[] = [];
+
+  // Attempt to inflate FlateDecode streams and extract literal strings inside (...)
+  const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+  let match: RegExpExecArray | null;
+  while ((match = streamRe.exec(raw)) !== null) {
+    const streamBuf = Buffer.from(match[1], 'latin1');
+    let textCandidate = '';
+    try {
+      textCandidate = zlib.inflateSync(streamBuf).toString('utf8');
+    } catch {
+      textCandidate = streamBuf.toString('utf8');
+    }
+    const parenMatches = textCandidate.matchAll(/\(([^()\\]{2,200})\)/g);
+    for (const pm of parenMatches) {
+      const cleaned = pm[1].replace(/[^\x20-\x7E\u4e00-\u9fa5]/g, ' ').trim();
+      if (cleaned.length >= 2) chunks.push(cleaned);
+    }
+    if (chunks.join(' ').length > 8000) break;
+  }
+
+  // Fallback for uncompressed simple PDFs
+  if (chunks.length === 0) {
+    const parenMatches = raw.matchAll(/\(([^()\\]{2,200})\)/g);
+    for (const pm of parenMatches) {
+      const cleaned = pm[1].replace(/[^\x20-\x7E\u4e00-\u9fa5]/g, ' ').trim();
+      if (cleaned.length >= 2) chunks.push(cleaned);
+    }
+  }
+
+  return chunks.join(' ').replace(/\s+/g, ' ').trim().slice(0, 10000);
+}
+
+export async function analyzeAttachment(attachmentId: string, forceRefresh = false): Promise<string> {
+  const att = db.prepare('SELECT * FROM attachments WHERE id = ?').get(attachmentId) as unknown as
+    | AttachmentRow
+    | undefined;
+  if (!att) throw new Error('Attachment not found');
+  if (att.ai_summary && !forceRefresh) return att.ai_summary;
+  if (!fs.existsSync(att.storage_path)) {
+    throw new Error('Attachment file is missing on disk.');
+  }
+
+  const profile = getProfileRow();
+  const langHint =
+    profile.summary_language === 'zh'
+      ? 'Respond in concise Chinese.'
+      : profile.summary_language === 'en'
+        ? 'Respond in concise English.'
+        : 'Respond in the same language as the document.';
+
+  const buf = fs.readFileSync(att.storage_path);
+  const mime = (att.content_type || '').toLowerCase();
+  const lowerName = att.filename.toLowerCase();
+
+  let summary = '';
+
+  if (mime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(lowerName)) {
+    const safeMime = mime.startsWith('image/') ? mime : 'image/png';
+    const dataUri = `data:${safeMime};base64,${buf.toString('base64')}`;
+    summary = await callAi(
+      [
+        {
+          role: 'system',
+          content: `You are a Personal AI email assistant inspecting an email image attachment. Summarize what this image shows in 2-3 crisp sentences, explicitly extracting any prices/totals, dates, confirmation numbers, or action items. ${langHint}`,
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: `Analyze this email attachment (${att.filename}):` },
+            { type: 'image_url', image_url: { url: dataUri } },
+          ],
+        },
+      ],
+      { temperature: 0.2, maxTokens: 320, thinking: false }
+    );
+  } else {
+    let extracted = '';
+    if (mime.includes('pdf') || lowerName.endsWith('.pdf')) {
+      extracted = extractPdfReadableText(buf);
+    } else if (
+      mime.startsWith('text/') ||
+      mime.includes('json') ||
+      mime.includes('xml') ||
+      mime.includes('csv') ||
+      /\.(txt|md|csv|json|ics|log|html?)$/i.test(lowerName)
+    ) {
+      extracted = buf.toString('utf8').slice(0, 10000);
+    }
+
+    if (!extracted || extracted.length < 10) {
+      summary = `Attachment "${att.filename}" (${Math.round(att.size / 1024)} KB) — binary file ready for download.`;
+    } else {
+      summary = await callAi(
+        [
+          {
+            role: 'system',
+            content: `You are a Personal AI email assistant summarizing a document attachment for a busy professional. Provide 2-3 concise bullet points covering key numbers, amounts, deadlines, risks, or required actions. ${langHint}`,
+          },
+          {
+            role: 'user',
+            content: `Filename: ${att.filename}\n\nDocument excerpt:\n${extracted}`,
+          },
+        ],
+        { temperature: 0.2, maxTokens: 350, thinking: false }
+      );
+    }
+  }
+
+  const finalSummary = summary.trim();
+  db.prepare('UPDATE attachments SET ai_summary = ? WHERE id = ?').run(finalSummary, att.id);
+  return finalSummary;
 }

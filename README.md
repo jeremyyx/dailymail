@@ -28,3 +28,18 @@ Tiiny Mail supports **two ways** to configure OAuth2 for 1-click Gmail (Gmail RE
 
 ### Other Mail Providers (IMAP / SMTP)
 Gmail (App Password), iCloud Mail, Fastmail, Yahoo, Zoho, QQ Mail, 163 Mail, and Custom IMAP/SMTP are pre-configured with auto-discovery and live connection testing.
+
+## Daily-Driver Capabilities
+
+- **Full Mail Actions**: Reply, Reply All, Forward, editable To/CC/BCC with contact autocomplete, file attachments (upload/download/inline `cid:` images), Forgot-Attachment guard, Trash/Spam/Restore, multi-select Bulk Actions, and search operators (`from:`, `has:attachment`, `is:unread`, `is:starred`).
+- **Send Safety & Focus**: Configurable **Undo Send** recall window, **Schedule Send** outbox, **Snooze** (`H`) with automatic wake-up, **Remind if no reply** follow-up escalations, **RFC 8058 One-Click Unsubscribe**, and **Background Auto-Sync**.
+- **Native Calendar & Multimodal AI**: Native `.ics` invite card with Zoom/Meet/Teams join link & Yes/Maybe/No RSVP, **AI PDF & Vision image attachment summaries**, bilingual auto-language summaries & replies, deterministic **VIP / Always-Category / Mute** sender guardrails, and `/` **Quick Reply Snippets**.
+- **Custom AI Provider**: Configure any OpenAI-compatible API endpoint (`baseUrl`, `apiKey`, `model`) directly in **Settings → Advanced · AI provider** with live connection testing and zero restart.
+
+## Automated White-Collar E2E Suite
+
+Run the isolated 12-scenario test suite (uses a temp SQLite DB + local Mock SMTP server — never touches your real mailbox):
+
+```bash
+npm run test:e2e
+```

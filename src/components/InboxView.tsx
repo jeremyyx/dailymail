@@ -1,14 +1,34 @@
-import React from 'react';
-import { Archive, FileEdit, RefreshCw, Search, Sparkles, Star, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  Archive,
+  Calendar,
+  Check,
+  Clock,
+  FileEdit,
+  Mail,
+  MailOpen,
+  Paperclip,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Sparkles,
+  Star,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { InboxSplit, MailMessage, MailThread, OrganizeStatus, ThreadCounts } from '../types';
 import { ThreadDetail } from './ThreadDetail';
 
 interface Props {
-  mode: 'inbox' | 'drafts';
+  mode: 'inbox' | 'drafts' | 'snoozed';
   split: InboxSplit;
   onSelectSplit: (split: InboxSplit) => void;
   searchQuery: string;
   onSearchChange: (q: string) => void;
+  filterHasAttachment: boolean;
+  onToggleHasAttachment: () => void;
+  filterUnreadOnly: boolean;
+  onToggleUnreadOnly: () => void;
   threads: MailThread[];
   loadingThreads: boolean;
   archivingBulk: boolean;
@@ -18,16 +38,26 @@ interface Props {
   selectedMessages: MailMessage[];
   loadingDetail: boolean;
   accountEmail: string;
+  undoSendSeconds: number;
   syncing: boolean;
   organizeStatus: OrganizeStatus | null;
   onSync: () => void;
   onSelectThread: (id: string) => void;
   onUpdateThread: (t: MailThread) => void;
-  onSent: (t: MailThread, msgs: MailMessage[]) => void;
+  onMessagesUpdated: (msgs: MailMessage[]) => void;
+  onQueuedSend: (scheduledId: string, recipientLabel: string, isScheduledLater: boolean) => void;
   onArchive: (id: string) => void;
+  onTrash: (id: string) => void;
+  onSpam: (id: string) => void;
+  onSnooze: (id: string, snoozedUntil: string | null) => void;
   onBulkArchive: (ids: string[]) => void;
+  onBulkAction: (
+    ids: string[],
+    action: 'archive' | 'trash' | 'restore' | 'spam' | 'markRead' | 'markUnread' | 'moveCategory',
+    category?: string
+  ) => void;
   onRunOrganize: (forceAll?: boolean) => void;
-  onToast: (msg: string) => void;
+  onToast: (msg: string, actionLabel?: string, onAction?: () => void) => void;
 }
 
 function formatShortTime(iso: string): string {
@@ -50,6 +80,10 @@ export const InboxView: React.FC<Props> = ({
   onSelectSplit,
   searchQuery,
   onSearchChange,
+  filterHasAttachment,
+  onToggleHasAttachment,
+  filterUnreadOnly,
+  onToggleUnreadOnly,
   threads,
   loadingThreads,
   archivingBulk,
@@ -59,17 +93,49 @@ export const InboxView: React.FC<Props> = ({
   selectedMessages,
   loadingDetail,
   accountEmail,
+  undoSendSeconds,
   syncing,
   organizeStatus,
   onSync,
   onSelectThread,
   onUpdateThread,
-  onSent,
+  onMessagesUpdated,
+  onQueuedSend,
   onArchive,
+  onTrash,
+  onSpam,
+  onSnooze,
   onBulkArchive,
+  onBulkAction,
   onRunOrganize,
   onToast,
 }) => {
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    setCheckedIds(new Set());
+  }, [mode, split]);
+
+  const toggleChecked = (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const runSelectedAction = (
+    action: 'archive' | 'trash' | 'restore' | 'spam' | 'markRead' | 'markUnread' | 'moveCategory',
+    category?: string
+  ) => {
+    const ids = Array.from(checkedIds);
+    if (ids.length === 0) return;
+    onBulkAction(ids, action, category);
+    setCheckedIds(new Set());
+  };
+
   const primarySplits: Array<{ id: InboxSplit; label: string; count?: number }> = [
     { id: 'priority', label: 'Priority', count: counts.priority },
     { id: 'waiting', label: 'Waiting', count: counts.waiting },
@@ -82,6 +148,8 @@ export const InboxView: React.FC<Props> = ({
     { id: 'starred', label: 'Starred' },
     { id: 'sent', label: 'Sent' },
     { id: 'archived', label: 'Archived' },
+    { id: 'trash', label: 'Trash' },
+    { id: 'spam', label: 'Spam' },
   ];
 
   const isOrganizing = Boolean(organizeStatus?.running);
@@ -97,7 +165,7 @@ export const InboxView: React.FC<Props> = ({
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          gap: 12,
+          gap: 10,
           flexWrap: 'wrap',
         }}
       >
@@ -105,6 +173,11 @@ export const InboxView: React.FC<Props> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <h1 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>AI-ready drafts</h1>
             <span className="pill pill-green">{threads.length} ready to review</span>
+          </div>
+        ) : mode === 'snoozed' ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <h1 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>Snoozed</h1>
+            <span className="pill pill-purple">{threads.length} scheduled to return</span>
           </div>
         ) : (
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -123,7 +196,7 @@ export const InboxView: React.FC<Props> = ({
               ))}
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
               {secondarySplits.map((s) => (
                 <button
                   key={s.id}
@@ -142,9 +215,9 @@ export const InboxView: React.FC<Props> = ({
           </div>
         )}
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {/* Search Input */}
-          <div style={{ position: 'relative', width: 220 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {/* Search Input (supports from:, has:attachment, is:unread) */}
+          <div style={{ position: 'relative', width: 210 }}>
             <Search
               size={14}
               style={{
@@ -158,7 +231,8 @@ export const InboxView: React.FC<Props> = ({
             />
             <input
               className="input input-search"
-              placeholder="Search mail…"
+              placeholder="Search mail or from:…"
+              title="Tip: supports from:, has:attachment, is:unread, is:starred"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
             />
@@ -183,6 +257,24 @@ export const InboxView: React.FC<Props> = ({
               </button>
             )}
           </div>
+
+          <button
+            type="button"
+            className={`chip-btn ${filterHasAttachment ? 'emphasis' : ''}`}
+            onClick={onToggleHasAttachment}
+            title="Filter emails with attachments"
+          >
+            <Paperclip size={11} />
+          </button>
+
+          <button
+            type="button"
+            className={`chip-btn ${filterUnreadOnly ? 'emphasis' : ''}`}
+            onClick={onToggleUnreadOnly}
+            title="Filter unread emails only"
+          >
+            Unread
+          </button>
 
           {mode === 'inbox' && (split === 'digest' || split === 'fyi') && threads.length > 0 && (
             <button
@@ -212,6 +304,62 @@ export const InboxView: React.FC<Props> = ({
           )}
         </div>
       </div>
+
+      {/* Multi-Select Batch Action Bar */}
+      {checkedIds.size > 0 && (
+        <div
+          style={{
+            padding: '8px 16px',
+            background: 'var(--fill-bg)',
+            borderBottom: '1px solid var(--border-subtle)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span className="pill pill-blue">{checkedIds.size} selected</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => setCheckedIds(new Set(threads.map((t) => t.id)))}
+            >
+              Select all ({threads.length})
+            </button>
+            <button type="button" className="btn btn-ghost btn-xs" onClick={() => setCheckedIds(new Set())}>
+              Clear
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {split === 'trash' || split === 'spam' ? (
+              <button className="btn btn-solid btn-xs" onClick={() => runSelectedAction('restore')}>
+                Restore to inbox
+              </button>
+            ) : (
+              <>
+                <button className="btn btn-secondary btn-xs" onClick={() => runSelectedAction('archive')}>
+                  <Archive size={12} /> Archive
+                </button>
+                <button className="btn btn-secondary btn-xs" onClick={() => runSelectedAction('markRead')}>
+                  <MailOpen size={12} /> Read
+                </button>
+                <button className="btn btn-secondary btn-xs" onClick={() => runSelectedAction('markUnread')}>
+                  <Mail size={12} /> Unread
+                </button>
+                <button className="btn btn-secondary btn-xs" onClick={() => runSelectedAction('spam')}>
+                  <ShieldAlert size={12} /> Spam
+                </button>
+                <button className="btn btn-destructive-light btn-xs" onClick={() => runSelectedAction('trash')}>
+                  <Trash2 size={12} /> Trash
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Master-Detail Split */}
       <div className="split-pane">
@@ -243,11 +391,13 @@ export const InboxView: React.FC<Props> = ({
                 }}
               >
                 <div style={{ font: 'var(--Title2-regular)', color: 'var(--text-secondary)' }}>
-                  {searchQuery
+                  {searchQuery || filterHasAttachment || filterUnreadOnly
                     ? 'No matching emails'
                     : mode === 'drafts'
                       ? 'No drafts waiting'
-                      : `All clear in ${split}`}
+                      : mode === 'snoozed'
+                        ? 'No snoozed emails'
+                        : `All clear in ${split}`}
                 </div>
                 <div style={{ font: 'var(--Label-regular)' }}>
                   {searchQuery
@@ -258,6 +408,7 @@ export const InboxView: React.FC<Props> = ({
             ) : (
               threads.map((t) => {
                 const isSelected = t.id === selectedThreadId;
+                const isChecked = checkedIds.has(t.id);
                 const primarySender =
                   t.participants.find((p) => p.email.toLowerCase() !== accountEmail.toLowerCase()) ||
                   t.participants[0];
@@ -277,7 +428,28 @@ export const InboxView: React.FC<Props> = ({
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                        <button
+                          type="button"
+                          onClick={(e) => toggleChecked(t.id, e)}
+                          aria-label="Select conversation"
+                          style={{
+                            width: 16,
+                            height: 16,
+                            borderRadius: 'var(--radius-4)',
+                            border: isChecked ? 'none' : '1px solid var(--border-default)',
+                            background: isChecked ? 'var(--fill-control-selected)' : 'transparent',
+                            color: 'var(--icon-primary-inverse)',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            cursor: 'pointer',
+                            flexShrink: 0,
+                            padding: 0,
+                          }}
+                        >
+                          {isChecked && <Check size={11} strokeWidth={2.5} />}
+                        </button>
                         {t.isUnread && (
                           <span
                             style={{
@@ -307,6 +479,8 @@ export const InboxView: React.FC<Props> = ({
                         )}
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                        {t.hasCalendarInvite && <Calendar size={12} style={{ color: 'var(--state-info)' }} />}
+                        {t.hasAttachments && <Paperclip size={12} style={{ color: 'var(--icon-secondary)' }} />}
                         {t.isStarred && <Star size={12} fill="var(--state-warning)" color="var(--state-warning)" />}
                         <span style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
                           {formatShortTime(t.lastMessageAt)}
@@ -322,6 +496,7 @@ export const InboxView: React.FC<Props> = ({
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                         whiteSpace: 'nowrap',
+                        paddingLeft: 23,
                       }}
                     >
                       {t.subject}
@@ -335,17 +510,24 @@ export const InboxView: React.FC<Props> = ({
                         WebkitLineClamp: 2,
                         WebkitBoxOrient: 'vertical',
                         overflow: 'hidden',
+                        paddingLeft: 23,
                       }}
                     >
                       {t.aiSummary || t.snippet}
                     </div>
 
-                    {(t.aiDraft || t.aiUrgency === 'high' || t.aiDates.length > 0) && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 3, flexWrap: 'wrap' }}>
+                    {(t.aiDraft || t.aiUrgency === 'high' || t.aiDates.length > 0 || t.snoozedUntil) && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 3, paddingLeft: 23, flexWrap: 'wrap' }}>
                         {t.aiDraft && (
                           <span className="pill pill-green" style={{ height: 18, fontSize: 11 }}>
                             <FileEdit size={10} />
                             Draft ready
+                          </span>
+                        )}
+                        {t.snoozedUntil && (
+                          <span className="pill pill-purple" style={{ height: 18, fontSize: 11 }}>
+                            <Clock size={10} />
+                            {formatShortTime(t.snoozedUntil)}
                           </span>
                         )}
                         {t.aiUrgency === 'high' && (
@@ -372,10 +554,15 @@ export const InboxView: React.FC<Props> = ({
           thread={selectedThread}
           messages={selectedMessages}
           accountEmail={accountEmail}
+          undoSendSeconds={undoSendSeconds}
           loading={loadingDetail}
           onUpdateThread={onUpdateThread}
-          onSent={onSent}
+          onMessagesUpdated={onMessagesUpdated}
+          onQueuedSend={onQueuedSend}
           onArchive={onArchive}
+          onTrash={onTrash}
+          onSpam={onSpam}
+          onSnooze={onSnooze}
           onToast={onToast}
         />
       </div>

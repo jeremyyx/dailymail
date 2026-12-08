@@ -1,31 +1,48 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
+  BellOff,
   Calendar,
+  Check,
   CheckSquare,
   ChevronDown,
   ChevronUp,
+  Clock,
+  Download,
+  ExternalLink,
+  Forward,
   Mail,
+  MailWarning,
   Paperclip,
   RefreshCw,
+  ReplyAll,
+  ShieldAlert,
   Sparkles,
   Square,
   Star,
+  Trash2,
+  UserCheck,
+  Video,
 } from 'lucide-react';
 import { api } from '../api';
-import type { ActionItem, MailMessage, MailThread } from '../types';
-import { ComposerPanel } from './ComposerPanel';
+import type { ActionItem, MailAttachment, MailMessage, MailThread } from '../types';
+import { ComposerPanel, type ComposerMode } from './ComposerPanel';
 import { EmailBody } from './EmailBody';
 
 interface Props {
   thread: MailThread | null;
   messages: MailMessage[];
   accountEmail: string;
+  undoSendSeconds: number;
   loading: boolean;
   onUpdateThread: (thread: MailThread) => void;
-  onSent: (thread: MailThread, messages: MailMessage[]) => void;
+  onMessagesUpdated: (messages: MailMessage[]) => void;
+  onQueuedSend: (scheduledId: string, recipientLabel: string, isScheduledLater: boolean) => void;
   onArchive: (threadId: string) => void;
-  onToast: (msg: string) => void;
+  onTrash: (threadId: string) => void;
+  onSpam: (threadId: string) => void;
+  onSnooze: (threadId: string, snoozedUntil: string | null) => void;
+  onToast: (msg: string, actionLabel?: string, onAction?: () => void) => void;
 }
 
 function formatFullDate(iso: string): string {
@@ -47,18 +64,92 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function getSnoozeOptions(): Array<{ label: string; iso: string }> {
+  const now = new Date();
+  const laterToday = new Date(now.getTime() + 3 * 3600 * 1000);
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  tomorrow.setHours(9, 0, 0, 0);
+
+  const weekend = new Date(now);
+  const daysToSat = ((6 - now.getDay() + 7) % 7) || 7;
+  weekend.setDate(now.getDate() + daysToSat);
+  weekend.setHours(10, 0, 0, 0);
+
+  const nextWeek = new Date(now);
+  const daysToMon = ((8 - now.getDay()) % 7) || 7;
+  nextWeek.setDate(now.getDate() + daysToMon);
+  nextWeek.setHours(9, 0, 0, 0);
+
+  return [
+    { label: 'Later today (+3h)', iso: laterToday.toISOString() },
+    { label: 'Tomorrow · 9:00 AM', iso: tomorrow.toISOString() },
+    { label: 'This weekend · Sat 10 AM', iso: weekend.toISOString() },
+    { label: 'Next week · Mon 9:00 AM', iso: nextWeek.toISOString() },
+  ];
+}
+
 export const ThreadDetail: React.FC<Props> = ({
   thread,
   messages,
   accountEmail,
+  undoSendSeconds,
   loading,
   onUpdateThread,
-  onSent,
+  onMessagesUpdated,
+  onQueuedSend,
   onArchive,
+  onTrash,
+  onSpam,
+  onSnooze,
   onToast,
 }) => {
   const [briefOpen, setBriefOpen] = useState(true);
   const [triaging, setTriaging] = useState(false);
+  const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const [customSnooze, setCustomSnooze] = useState('');
+  const [senderMenuOpen, setSenderMenuOpen] = useState(false);
+  const [unsubscribing, setUnsubscribing] = useState(false);
+  const [analyzingAttId, setAnalyzingAttId] = useState<string | null>(null);
+  const [rsvpBusy, setRsvpBusy] = useState<string | null>(null);
+  const [composerMode, setComposerMode] = useState<ComposerMode>('reply');
+  const [modeNonce, setModeNonce] = useState(0);
+  const topBarRef = useRef<HTMLDivElement>(null);
+
+  // Close sender / snooze popovers when switching threads, pressing Escape, or clicking outside
+  useEffect(() => {
+    setSnoozeOpen(false);
+    setSenderMenuOpen(false);
+  }, [thread?.id]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSnoozeOpen(false);
+        setSenderMenuOpen(false);
+        return;
+      }
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key.toLowerCase() === 'h' && !e.metaKey && !e.ctrlKey && !e.altKey && thread) {
+        e.preventDefault();
+        setSnoozeOpen((v) => !v);
+        setSenderMenuOpen(false);
+      }
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (topBarRef.current && !topBarRef.current.contains(e.target as Node)) {
+        setSnoozeOpen(false);
+        setSenderMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [thread]);
 
   if (loading) {
     return (
@@ -75,30 +166,12 @@ export const ThreadDetail: React.FC<Props> = ({
         </div>
         <div style={{ maxWidth: 760, width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="tiiny-skeleton" style={{ height: 24, width: '62%' }} />
-          <div
-            style={{
-              background: 'var(--fill-bg)',
-              borderRadius: 'var(--radius-16)',
-              padding: 16,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-            }}
-          >
+          <div style={{ background: 'var(--fill-bg)', borderRadius: 'var(--radius-16)', padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div className="tiiny-skeleton" style={{ height: 12, width: '28%' }} />
             <div className="tiiny-skeleton" style={{ height: 12, width: '88%' }} />
             <div className="tiiny-skeleton" style={{ height: 12, width: '74%' }} />
           </div>
-          <div
-            style={{
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 'var(--radius-16)',
-              padding: 18,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 12,
-            }}
-          >
+          <div style={{ border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-16)', padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <div className="tiiny-skeleton" style={{ width: 30, height: 30, borderRadius: 99 }} />
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1 }}>
@@ -109,7 +182,6 @@ export const ThreadDetail: React.FC<Props> = ({
             <div className="tiiny-skeleton" style={{ height: 13, width: '96%' }} />
             <div className="tiiny-skeleton" style={{ height: 13, width: '90%' }} />
             <div className="tiiny-skeleton" style={{ height: 13, width: '82%' }} />
-            <div className="tiiny-skeleton" style={{ height: 13, width: '60%' }} />
           </div>
         </div>
       </div>
@@ -131,10 +203,17 @@ export const ThreadDetail: React.FC<Props> = ({
       >
         <Mail size={28} strokeWidth={1.4} />
         <div style={{ font: 'var(--Title2-regular)', color: 'var(--text-secondary)' }}>Select a conversation</div>
-        <div style={{ font: 'var(--Label-regular)' }}>Use J / K to navigate, E to archive, ⌘K to ask your inbox.</div>
+        <div style={{ font: 'var(--Label-regular)' }}>Use J / K to navigate, E to archive, R to reply, ⌘K to ask your inbox.</div>
       </div>
     );
   }
+
+  const primarySender =
+    [...messages].reverse().find((m) => !m.isFromMe)?.fromEmail ||
+    thread.participants.find((p) => p.email.toLowerCase() !== accountEmail.toLowerCase())?.email ||
+    '';
+
+  const unsubUrl = [...messages].reverse().find((m) => m.listUnsubscribe)?.listUnsubscribe || null;
 
   const toggleStar = async () => {
     const res = await api.updateThread(thread.id, { isStarred: !thread.isStarred });
@@ -166,19 +245,92 @@ export const ThreadDetail: React.FC<Props> = ({
     }
   };
 
+  const handleSenderRule = async (opts: {
+    forcedCategory?: 'priority' | 'fyi' | 'digest' | 'spam';
+    isVip?: boolean;
+    isMuted?: boolean;
+    label: string;
+  }) => {
+    if (!primarySender) return;
+    setSenderMenuOpen(false);
+    try {
+      await api.saveSenderPreference({
+        emailOrDomain: primarySender,
+        matchType: 'email',
+        forcedCategory: opts.forcedCategory || null,
+        isVip: Boolean(opts.isVip),
+        isMuted: Boolean(opts.isMuted),
+        applyExisting: true,
+      });
+      const refreshed = await api.getThread(thread.id);
+      onUpdateThread(refreshed.thread);
+      onToast(`${opts.label} (${primarySender})`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not save sender preference');
+    }
+  };
+
+  const handleUnsubscribe = async () => {
+    setUnsubscribing(true);
+    try {
+      const res = await api.unsubscribeThread(thread.id, true);
+      onUpdateThread(res.thread);
+      if (res.url && !res.oneClickAttempted && /^https?:\/\//i.test(res.url)) {
+        window.open(res.url, '_blank', 'noopener,noreferrer');
+      }
+      onToast('Unsubscribed & muted sender');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unsubscribe failed');
+    } finally {
+      setUnsubscribing(false);
+    }
+  };
+
+  const handleAnalyzeAttachment = async (att: MailAttachment) => {
+    setAnalyzingAttId(att.id);
+    try {
+      const res = await api.analyzeAttachment(att.id);
+      onMessagesUpdated(
+        messages.map((m) => ({
+          ...m,
+          attachments: m.attachments.map((a) => (a.id === att.id ? res.attachment : a)),
+        }))
+      );
+      onToast(`Analyzed ${att.filename}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not analyze attachment');
+    } finally {
+      setAnalyzingAttId(null);
+    }
+  };
+
+  const handleRsvp = async (messageId: string, status: 'accepted' | 'tentative' | 'declined') => {
+    setRsvpBusy(`${messageId}-${status}`);
+    try {
+      const res = await api.rsvpThread(thread.id, messageId, status);
+      onUpdateThread(res.thread);
+      onMessagesUpdated(res.messages);
+      onToast(`Invitation ${status}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'RSVP failed');
+    } finally {
+      setRsvpBusy(null);
+    }
+  };
+
   const categoryLabel: Record<string, { label: string; cls: string }> = {
     priority: { label: 'Priority', cls: 'pill-blue' },
     waiting: { label: 'Waiting', cls: 'pill-orange' },
     fyi: { label: 'FYI', cls: 'pill-teal' },
     digest: { label: 'Digest', cls: 'pill-neutral' },
   };
-
   const cat = categoryLabel[thread.aiCategory] || categoryLabel.priority;
 
   return (
     <div className="thread-reader-col">
       {/* Top Action Bar */}
       <div
+        ref={topBarRef}
         style={{
           minHeight: 52,
           padding: '10px 20px',
@@ -186,21 +338,215 @@ export const ThreadDetail: React.FC<Props> = ({
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          gap: 12,
+          gap: 10,
           flexWrap: 'wrap',
+          position: 'relative',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: '1 1 200px', flexWrap: 'wrap' }}>
-          <span className={`pill ${cat.cls}`}>{cat.label}</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: '1 1 180px', flexWrap: 'wrap', position: 'relative' }}>
+          <button
+            type="button"
+            className={`pill ${cat.cls}`}
+            style={{ border: 'none', cursor: 'pointer' }}
+            onClick={() => setSenderMenuOpen((v) => !v)}
+            title="Change category or set VIP / Mute guardrail for this sender"
+          >
+            <span>{cat.label}</span>
+            <ChevronDown size={10} />
+          </button>
+
           {thread.aiUrgency === 'high' && <span className="pill pill-orange">Urgent</span>}
-          {thread.aiTags.map((tag) => (
+          {thread.snoozedUntil && (
+            <span className="pill pill-purple">
+              <Clock size={10} />
+              Snoozed until {formatFullDate(thread.snoozedUntil)}
+            </span>
+          )}
+          {thread.aiTags.slice(0, 2).map((tag) => (
             <span key={tag} className="pill pill-neutral">
               {tag}
             </span>
           ))}
+
+          {/* Deterministic Sender Guardrail Menu */}
+          {senderMenuOpen && primarySender && (
+            <div
+              style={{
+                position: 'absolute',
+                left: 0,
+                top: 'calc(100% + 6px)',
+                width: 264,
+                zIndex: 80,
+                background: 'var(--floating-glass-bg)',
+                backdropFilter: 'blur(60px)',
+                WebkitBackdropFilter: 'blur(60px)',
+                borderRadius: 'var(--radius-12)',
+                boxShadow: 'var(--shadow-dropdown)',
+                padding: 5,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 2,
+              }}
+            >
+              <div style={{ padding: '4px 8px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                Always remember: {primarySender}
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                style={{ justifyContent: 'flex-start', height: 30 }}
+                onClick={() => handleSenderRule({ isVip: true, forcedCategory: 'priority', label: 'Marked VIP (Always Priority)' })}
+              >
+                <UserCheck size={13} style={{ color: 'var(--state-info)' }} />
+                <span>Mark VIP (Always Priority)</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                style={{ justifyContent: 'flex-start', height: 30 }}
+                onClick={() => handleSenderRule({ forcedCategory: 'fyi', label: 'Always route to FYI' })}
+              >
+                <Mail size={13} />
+                <span>Always route to FYI</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                style={{ justifyContent: 'flex-start', height: 30 }}
+                onClick={() => handleSenderRule({ forcedCategory: 'digest', label: 'Always route to Digests' })}
+              >
+                <Archive size={13} />
+                <span>Always route to Digests</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                style={{ justifyContent: 'flex-start', height: 30, color: 'var(--state-error)' }}
+                onClick={() => handleSenderRule({ isMuted: true, forcedCategory: 'digest', label: 'Muted sender' })}
+              >
+                <BellOff size={13} />
+                <span>Mute sender (auto-archive)</span>
+              </button>
+            </div>
+          )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 3, flexWrap: 'wrap', justifyContent: 'flex-end', position: 'relative' }}>
+          <button
+            className="icon-btn"
+            onClick={() => {
+              setComposerMode('replyAll');
+              setModeNonce((n) => n + 1);
+            }}
+            title="Reply all"
+          >
+            <ReplyAll size={15} />
+          </button>
+          <button
+            className="icon-btn"
+            onClick={() => {
+              setComposerMode('forward');
+              setModeNonce((n) => n + 1);
+            }}
+            title="Forward"
+          >
+            <Forward size={15} />
+          </button>
+
+          {/* Snooze button + popover */}
+          <button
+            className={`icon-btn ${snoozeOpen || thread.snoozedUntil ? 'active' : ''}`}
+            onClick={() => setSnoozeOpen((v) => !v)}
+            title="Snooze (H)"
+          >
+            <Clock size={15} />
+          </button>
+
+          {snoozeOpen && (
+            <div
+              style={{
+                position: 'absolute',
+                right: 90,
+                top: 'calc(100% + 6px)',
+                width: 248,
+                zIndex: 80,
+                background: 'var(--floating-glass-bg)',
+                backdropFilter: 'blur(60px)',
+                WebkitBackdropFilter: 'blur(60px)',
+                borderRadius: 'var(--radius-12)',
+                boxShadow: 'var(--shadow-dropdown)',
+                padding: 6,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 2,
+              }}
+            >
+              <div style={{ padding: '4px 8px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>
+                Snooze until
+              </div>
+              {thread.snoozedUntil && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  style={{ justifyContent: 'flex-start', height: 28, marginBottom: 4 }}
+                  onClick={() => {
+                    setSnoozeOpen(false);
+                    onSnooze(thread.id, null);
+                  }}
+                >
+                  Unsnooze now
+                </button>
+              )}
+              {getSnoozeOptions().map((opt) => (
+                <button
+                  key={opt.label}
+                  type="button"
+                  onClick={() => {
+                    setSnoozeOpen(false);
+                    onSnooze(thread.id, opt.iso);
+                  }}
+                  style={{
+                    width: '100%',
+                    textAlign: 'left',
+                    border: 'none',
+                    background: 'transparent',
+                    borderRadius: 'var(--radius-8)',
+                    padding: '7px 8px',
+                    cursor: 'pointer',
+                    font: 'var(--Body2)',
+                    color: 'var(--text-primary)',
+                  }}
+                  onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--fill-hover)')}
+                  onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+                >
+                  {opt.label}
+                </button>
+              ))}
+              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 6, marginTop: 2, display: 'flex', gap: 4 }}>
+                <input
+                  type="datetime-local"
+                  className="input input-compact"
+                  style={{ fontSize: 11, height: 28 }}
+                  value={customSnooze}
+                  onChange={(e) => setCustomSnooze(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-solid btn-xs"
+                  style={{ height: 28 }}
+                  disabled={!customSnooze}
+                  onClick={() => {
+                    if (!customSnooze) return;
+                    setSnoozeOpen(false);
+                    onSnooze(thread.id, new Date(customSnooze).toISOString());
+                  }}
+                >
+                  Set
+                </button>
+              </div>
+            </div>
+          )}
+
           <button className="icon-btn" onClick={handleRetriage} disabled={triaging} title="Refresh AI brief">
             <RefreshCw size={15} className={triaging ? 'spin' : ''} />
           </button>
@@ -214,9 +560,15 @@ export const ThreadDetail: React.FC<Props> = ({
           <button className="icon-btn" onClick={toggleUnread} title={thread.isUnread ? 'Mark read' : 'Mark unread'}>
             <Mail size={15} />
           </button>
+          <button className="icon-btn" onClick={() => onSpam(thread.id)} title={thread.isSpam ? 'Not spam' : 'Report spam'}>
+            <ShieldAlert size={15} />
+          </button>
+          <button className="icon-btn" onClick={() => onTrash(thread.id)} title={thread.isTrashed ? 'Restore from trash' : 'Move to trash'}>
+            <Trash2 size={15} />
+          </button>
           <button
             className="btn btn-secondary btn-xs"
-            style={{ height: 28, padding: '0 10px' }}
+            style={{ height: 28, padding: '0 10px', marginLeft: 2 }}
             onClick={() => onArchive(thread.id)}
             title="Archive (E)"
           >
@@ -227,12 +579,41 @@ export const ThreadDetail: React.FC<Props> = ({
       </div>
 
       {/* Scrollable Thread Content */}
-      <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '20px 24px 36px 24px' }}>
-        <div style={{ maxWidth: 760, width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 18, minWidth: 0 }}>
+      <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '20px 24px 28px 24px' }}>
+        <div style={{ maxWidth: 760, width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
           {/* Subject */}
           <h1 style={{ font: 'var(--Title1-Emphasized)', fontSize: 19, lineHeight: '26px', margin: 0 }}>
             {thread.subject}
           </h1>
+
+          {/* One-Click Unsubscribe Banner (RFC 8058) */}
+          {unsubUrl && !thread.unsubscribed && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '9px 14px',
+                borderRadius: 'var(--radius-12)',
+                background: 'var(--fill-bg)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>
+                <MailWarning size={14} />
+                <span>This looks like a mailing list or automated newsletter.</span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-outline btn-xs"
+                onClick={handleUnsubscribe}
+                disabled={unsubscribing}
+              >
+                {unsubscribing ? 'Unsubscribing…' : 'Unsubscribe & mute'}
+              </button>
+            </div>
+          )}
 
           {/* AI Thread Brief Card */}
           {(thread.aiTriaged || thread.aiBrief.length > 0 || thread.aiActionItems.length > 0) && (
@@ -405,6 +786,7 @@ export const ThreadDetail: React.FC<Props> = ({
                         }}
                       >
                         {m.fromEmail} → {m.to.map((r) => r.name || r.email).join(', ')}
+                        {m.cc.length > 0 ? ` · CC: ${m.cc.map((r) => r.name || r.email).join(', ')}` : ''}
                       </div>
                     </div>
                   </div>
@@ -413,30 +795,158 @@ export const ThreadDetail: React.FC<Props> = ({
                   </span>
                 </div>
 
+                {/* Native Calendar Invitation Card (.ics) */}
+                {m.calendarInvite && (
+                  <div
+                    style={{
+                      marginBottom: 14,
+                      padding: '12px 14px',
+                      borderRadius: 'var(--radius-12)',
+                      background: 'var(--blue-05)',
+                      border: '1px solid var(--blue-20)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+                        <Calendar size={18} style={{ color: 'var(--state-info)', marginTop: 2, flexShrink: 0 }} />
+                        <div>
+                          <div style={{ font: 'var(--Title2-Emphasized)', color: 'var(--text-primary)' }}>
+                            {m.calendarInvite.summary}
+                          </div>
+                          <div style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>
+                            {formatFullDate(m.calendarInvite.start)}
+                            {m.calendarInvite.end ? ` – ${formatFullDate(m.calendarInvite.end)}` : ''}
+                            {m.calendarInvite.location ? ` · ${m.calendarInvite.location}` : ''}
+                          </div>
+                          {m.calendarInvite.attendees.length > 0 && (
+                            <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)', marginTop: 2 }}>
+                              Attendees: {m.calendarInvite.attendees.map((a) => a.name || a.email).slice(0, 4).join(', ')}
+                              {m.calendarInvite.attendees.length > 4 ? ` +${m.calendarInvite.attendees.length - 4}` : ''}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {m.calendarInvite.meetingUrl && (
+                        <a
+                          href={m.calendarInvite.meetingUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="btn btn-solid btn-xs"
+                          style={{ textDecoration: 'none', height: 28, padding: '0 10px' }}
+                        >
+                          <Video size={12} />
+                          <span>Join meeting</span>
+                          <ExternalLink size={11} />
+                        </a>
+                      )}
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)', marginRight: 4 }}>
+                        Going?
+                      </span>
+                      {(
+                        [
+                          { id: 'accepted', label: 'Yes' },
+                          { id: 'tentative', label: 'Maybe' },
+                          { id: 'declined', label: 'No' },
+                        ] as const
+                      ).map((opt) => {
+                        const isSelected = m.calendarInvite?.rsvpStatus === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`btn btn-xs ${isSelected ? 'btn-solid' : 'btn-outline'}`}
+                            disabled={rsvpBusy === `${m.id}-${opt.id}`}
+                            onClick={() => handleRsvp(m.id, opt.id)}
+                          >
+                            {isSelected && <Check size={11} />}
+                            <span>{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <EmailBody bodyText={m.bodyText} bodyHtml={m.bodyHtml} />
 
+                {/* Downloadable Attachments + AI Vision/PDF Analysis */}
                 {m.attachments.length > 0 && (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border-subtle)' }}>
-                    {m.attachments.map((att, idx) => (
-                      <div
-                        key={idx}
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          padding: '5px 10px',
-                          borderRadius: 'var(--radius-8)',
-                          background: 'var(--fill-bg)',
-                          border: '1px solid var(--border-subtle)',
-                          font: 'var(--Label-regular)',
-                          color: 'var(--text-secondary)',
-                        }}
-                      >
-                        <Paperclip size={12} />
-                        <span style={{ color: 'var(--text-primary)', fontWeight: 500 }}>{att.filename}</span>
-                        <span>({formatBytes(att.size)})</span>
-                      </div>
-                    ))}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border-subtle)' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                      {m.attachments.map((att) => {
+                        const canAnalyze = Boolean(att.downloadUrl);
+                        return (
+                          <div
+                            key={att.id}
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 6,
+                              padding: '8px 10px',
+                              borderRadius: 'var(--radius-10)',
+                              background: 'var(--fill-bg)',
+                              border: '1px solid var(--border-subtle)',
+                              maxWidth: '100%',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                              <Paperclip size={13} style={{ color: 'var(--icon-secondary)' }} />
+                              <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-primary)' }}>
+                                {att.filename}
+                              </span>
+                              <span style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                                ({formatBytes(att.size)})
+                              </span>
+                              {att.downloadUrl && (
+                                <a
+                                  href={`${att.downloadUrl}?download=1`}
+                                  className="btn btn-ghost btn-xs"
+                                  style={{ textDecoration: 'none', height: 22, padding: '0 6px' }}
+                                  title="Download attachment"
+                                >
+                                  <Download size={12} />
+                                  <span>Download</span>
+                                </a>
+                              )}
+                              {canAnalyze && (
+                                <button
+                                  type="button"
+                                  className="btn btn-outline btn-xs"
+                                  style={{ height: 22, padding: '0 8px' }}
+                                  disabled={analyzingAttId === att.id}
+                                  onClick={() => handleAnalyzeAttachment(att)}
+                                >
+                                  <Sparkles size={11} style={{ color: 'var(--icon-emphasis)' }} />
+                                  <span>{analyzingAttId === att.id ? 'Analyzing…' : att.aiSummary ? 'Re-analyze' : 'AI summary'}</span>
+                                </button>
+                              )}
+                            </div>
+
+                            {att.aiSummary && (
+                              <div
+                                style={{
+                                  font: 'var(--Label-regular)',
+                                  color: 'var(--text-secondary)',
+                                  background: 'var(--fill-input)',
+                                  padding: '7px 10px',
+                                  borderRadius: 'var(--radius-8)',
+                                  whiteSpace: 'pre-wrap',
+                                }}
+                              >
+                                {att.aiSummary}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </article>
@@ -445,7 +955,7 @@ export const ThreadDetail: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Pinned Bottom-Right Personal AI Reply Dock (always visible without scrolling) */}
+      {/* Pinned Bottom-Right Personal AI Reply Dock */}
       <div
         style={{
           flexShrink: 0,
@@ -459,7 +969,10 @@ export const ThreadDetail: React.FC<Props> = ({
             thread={thread}
             messages={messages}
             accountEmail={accountEmail}
-            onSent={onSent}
+            undoSendSeconds={undoSendSeconds}
+            initialMode={composerMode}
+            modeTriggerNonce={modeNonce}
+            onQueuedSend={onQueuedSend}
             onDraftChanged={onUpdateThread}
             onToast={onToast}
           />

@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Clock,
+  Globe,
   KeyRound,
   Mail,
   Moon,
@@ -8,13 +10,22 @@ import {
   RefreshCw,
   Server,
   Shield,
+  Slash,
   Sparkles,
   Sun,
   Trash2,
   User,
+  UserCheck,
 } from 'lucide-react';
 import { api } from '../api';
-import type { AiProviderConfig, MailAccount, OAuthCapabilities, PersonalProfile } from '../types';
+import type {
+  AiProviderConfig,
+  MailAccount,
+  OAuthCapabilities,
+  PersonalProfile,
+  ReplySnippet,
+  SenderPreference,
+} from '../types';
 
 interface Props {
   accounts: MailAccount[];
@@ -44,14 +55,25 @@ export const SettingsView: React.FC<Props> = ({
   const [aiTesting, setAiTesting] = useState(false);
   const [aiSaving, setAiSaving] = useState(false);
   const [aiTestMsg, setAiTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [senderPrefs, setSenderPrefs] = useState<SenderPreference[]>([]);
+  const [snippets, setSnippets] = useState<ReplySnippet[]>([]);
+  const [newSnipKey, setNewSnipKey] = useState('');
+  const [newSnipTitle, setNewSnipTitle] = useState('');
+  const [newSnipContent, setNewSnipContent] = useState('');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setForm(profile);
   }, [profile]);
 
+  const loadAuxLists = () => {
+    void api.getSenderPreferences().then((r) => setSenderPrefs(r.preferences)).catch(() => {});
+    void api.getSnippets().then((r) => setSnippets(r.snippets)).catch(() => {});
+  };
+
   useEffect(() => {
     void api.getOAuthConfig().then(setOauth).catch(() => {});
+    loadAuxLists();
     void api
       .getAiConfig()
       .then((res) => {
@@ -323,6 +345,225 @@ export const SettingsView: React.FC<Props> = ({
                     {style.charAt(0).toUpperCase() + style.slice(1)}
                   </button>
                 ))}
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  <Globe size={18} />
+                </span>
+                <div>
+                  <div style={{ font: 'var(--Body2)' }}>AI summary language</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Choose whether summaries follow each email’s language or stay fixed
+                  </div>
+                </div>
+              </div>
+              <div className="segment-control">
+                {(
+                  [
+                    { id: 'auto', label: 'Match email' },
+                    { id: 'en', label: 'English' },
+                    { id: 'zh', label: '中文' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    className={`segment-item ${form.summaryLanguage === opt.id ? 'selected' : ''}`}
+                    onClick={() => saveProfile({ summaryLanguage: opt.id }, true)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  <Clock size={18} />
+                </span>
+                <div>
+                  <div style={{ font: 'var(--Body2)' }}>Undo send window</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Delay before outgoing emails leave so you can recall mistakes
+                  </div>
+                </div>
+              </div>
+              <div className="segment-control">
+                {[0, 5, 8, 15, 30].map((sec) => (
+                  <button
+                    key={sec}
+                    className={`segment-item ${form.undoSendSeconds === sec ? 'selected' : ''}`}
+                    onClick={() => saveProfile({ undoSendSeconds: sec }, true)}
+                  >
+                    {sec === 0 ? 'Off' : `${sec}s`}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  <RefreshCw size={18} />
+                </span>
+                <div>
+                  <div style={{ font: 'var(--Body2)' }}>Background auto-sync</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Automatically check for new emails and 2FA codes
+                  </div>
+                </div>
+              </div>
+              <div className="segment-control">
+                {[
+                  { v: 60, l: '1m' },
+                  { v: 90, l: '90s' },
+                  { v: 300, l: '5m' },
+                  { v: 0, l: 'Off' },
+                ].map((opt) => (
+                  <button
+                    key={opt.v}
+                    className={`segment-item ${form.autoSyncIntervalSec === opt.v ? 'selected' : ''}`}
+                    onClick={() => saveProfile({ autoSyncIntervalSec: opt.v }, true)}
+                  >
+                    {opt.l}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* VIP & Sender Guardrails */}
+        <section>
+          <div className="setting-group-title">
+            VIP &amp; sender guardrails{senderPrefs.length > 0 ? ` (${senderPrefs.length})` : ''}
+          </div>
+          <div className="setting-list">
+            {senderPrefs.length === 0 ? (
+              <div className="setting-row">
+                <div className="setting-row-left">
+                  <span className="setting-row-icon">
+                    <UserCheck size={18} />
+                  </span>
+                  <div>
+                    <div style={{ font: 'var(--Body2)' }}>No sender guardrails yet</div>
+                    <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                      Click any email’s category pill to mark VIPs (always Priority), route senders, or mute noise
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              senderPrefs.map((sp) => (
+                <div key={sp.id} className="setting-row">
+                  <div className="setting-row-left">
+                    <span className="setting-row-icon">
+                      <UserCheck size={18} />
+                    </span>
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span style={{ font: 'var(--Body2)', fontWeight: 500 }}>{sp.emailOrDomain}</span>
+                        {sp.isVip && <span className="pill pill-blue">VIP</span>}
+                        {sp.forcedCategory && <span className="pill pill-neutral">Always {sp.forcedCategory}</span>}
+                        {sp.isMuted && <span className="pill pill-orange">Muted</span>}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    className="icon-btn"
+                    onClick={async () => {
+                      await api.deleteSenderPreference(sp.id);
+                      loadAuxLists();
+                      onToast(`Removed rule for ${sp.emailOrDomain}`);
+                    }}
+                    title="Remove sender guardrail"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
+
+        {/* Quick Reply Snippets */}
+        <section>
+          <div className="setting-group-title">Quick reply snippets (/)</div>
+          <div className="setting-list" style={{ paddingBottom: 14 }}>
+            {snippets.map((s) => (
+              <div key={s.id} className="setting-row">
+                <div className="setting-row-left" style={{ flex: 1 }}>
+                  <span className="setting-row-icon">
+                    <Slash size={16} />
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ font: 'var(--Body2)', fontWeight: 500 }}>
+                      /{s.shortcut} · {s.title}
+                    </div>
+                    <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {s.content}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  className="icon-btn"
+                  onClick={async () => {
+                    await api.deleteSnippet(s.id);
+                    loadAuxLists();
+                    onToast(`Deleted /${s.shortcut}`);
+                  }}
+                  title="Delete snippet"
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            ))}
+
+            <div style={{ paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: 8 }}>
+                <input
+                  className="input input-compact"
+                  placeholder="Shortcut (e.g. intro)"
+                  value={newSnipKey}
+                  onChange={(e) => setNewSnipKey(e.target.value)}
+                />
+                <input
+                  className="input input-compact"
+                  placeholder="Title (e.g. Quick intro)"
+                  value={newSnipTitle}
+                  onChange={(e) => setNewSnipTitle(e.target.value)}
+                />
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  className="input input-compact"
+                  placeholder="Snippet body text…"
+                  value={newSnipContent}
+                  onChange={(e) => setNewSnipContent(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-solid btn-xs"
+                  style={{ height: 32, padding: '0 12px' }}
+                  disabled={!newSnipKey.trim() || !newSnipContent.trim()}
+                  onClick={async () => {
+                    await api.saveSnippet({
+                      shortcut: newSnipKey.trim(),
+                      title: newSnipTitle.trim() || newSnipKey.trim(),
+                      content: newSnipContent.trim(),
+                    });
+                    setNewSnipKey('');
+                    setNewSnipTitle('');
+                    setNewSnipContent('');
+                    loadAuxLists();
+                    onToast('Snippet added');
+                  }}
+                >
+                  Add
+                </button>
               </div>
             </div>
           </div>

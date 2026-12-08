@@ -3,13 +3,19 @@ import type {
   AiRule,
   AskInboxResponse,
   BriefingData,
+  CalendarInvite,
+  ContactItem,
   MailAccount,
+  MailAttachment,
   MailMessage,
   MailThread,
   OAuthCapabilities,
   OrganizeStatus,
   PersonalProfile,
   ProviderPreset,
+  ReplySnippet,
+  ScheduledSend,
+  SenderPreference,
   ThreadCounts,
 } from './types';
 
@@ -23,7 +29,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data as { error?: string; message?: string }).error || (data as { message?: string }).message || `Request failed (${res.status})`);
+    throw new Error(
+      (data as { error?: string; message?: string }).error ||
+        (data as { message?: string }).message ||
+        `Request failed (${res.status})`
+    );
   }
   return data as T;
 }
@@ -92,14 +102,12 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
-  deleteAccount: (id: string) =>
-    request<{ ok: boolean }>(`/api/accounts/${id}`, { method: 'DELETE' }),
+  deleteAccount: (id: string) => request<{ ok: boolean }>(`/api/accounts/${id}`, { method: 'DELETE' }),
 
   syncAccount: (id: string) =>
     request<{ ok: boolean; syncedCount?: number }>(`/api/accounts/${id}/sync`, { method: 'POST' }),
 
-  startOAuth: (provider: 'gmail' | 'outlook') =>
-    request<{ url: string }>(`/api/oauth/${provider}/start`),
+  startOAuth: (provider: 'gmail' | 'outlook') => request<{ url: string }>(`/api/oauth/${provider}/start`),
 
   organizeAccount: (id: string, forceAll = false) =>
     request<{ status: OrganizeStatus }>(`/api/accounts/${id}/organize`, {
@@ -107,16 +115,21 @@ export const api = {
       body: JSON.stringify({ forceAll }),
     }),
 
-  getOrganizeStatus: (id: string) =>
-    request<{ status: OrganizeStatus }>(`/api/accounts/${id}/organize/status`),
+  getOrganizeStatus: (id: string) => request<{ status: OrganizeStatus }>(`/api/accounts/${id}/organize/status`),
 
-  getThreads: (accountId: string, view: string, q = '') =>
-    request<{ threads: MailThread[]; counts: ThreadCounts }>(
-      `/api/threads?accountId=${encodeURIComponent(accountId)}&view=${encodeURIComponent(view)}&q=${encodeURIComponent(q)}`
-    ),
+  getThreads: (
+    accountId: string,
+    view: string,
+    q = '',
+    filters?: { hasAttachment?: boolean; unreadOnly?: boolean }
+  ) => {
+    const params = new URLSearchParams({ accountId, view, q });
+    if (filters?.hasAttachment) params.set('hasAttachment', '1');
+    if (filters?.unreadOnly) params.set('unreadOnly', '1');
+    return request<{ threads: MailThread[]; counts: ThreadCounts }>(`/api/threads?${params.toString()}`);
+  },
 
-  getThread: (id: string) =>
-    request<{ thread: MailThread; messages: MailMessage[] }>(`/api/threads/${id}`),
+  getThread: (id: string) => request<{ thread: MailThread; messages: MailMessage[] }>(`/api/threads/${id}`),
 
   updateThread: (id: string, patch: Record<string, unknown>) =>
     request<{ thread: MailThread }>(`/api/threads/${id}`, {
@@ -124,14 +137,78 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
+  snoozeThread: (id: string, snoozedUntil: string | null) =>
+    request<{ thread: MailThread }>(`/api/threads/${id}/snooze`, {
+      method: 'POST',
+      body: JSON.stringify({ snoozedUntil }),
+    }),
+
+  unsubscribeThread: (id: string, muteSender = true) =>
+    request<{ ok: boolean; url: string | null; oneClickAttempted: boolean; thread: MailThread }>(
+      `/api/threads/${id}/unsubscribe`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ muteSender }),
+      }
+    ),
+
+  rsvpThread: (id: string, messageId: string, status: 'accepted' | 'tentative' | 'declined') =>
+    request<{ ok: boolean; invite: CalendarInvite; thread: MailThread; messages: MailMessage[] }>(
+      `/api/threads/${id}/rsvp`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ messageId, status }),
+      }
+    ),
+
   bulkArchive: (accountId: string, threadIds: string[]) =>
     request<{ archived: number }>('/api/threads/bulk-archive', {
       method: 'POST',
       body: JSON.stringify({ accountId, threadIds }),
     }),
 
-  triageThread: (id: string) =>
-    request<{ thread: MailThread }>(`/api/threads/${id}/triage`, { method: 'POST' }),
+  bulkAction: (payload: {
+    threadIds: string[];
+    action:
+      | 'archive'
+      | 'unarchive'
+      | 'trash'
+      | 'restore'
+      | 'deletePermanent'
+      | 'spam'
+      | 'notSpam'
+      | 'markRead'
+      | 'markUnread'
+      | 'star'
+      | 'unstar'
+      | 'moveCategory'
+      | 'snooze';
+    category?: string;
+    snoozedUntil?: string;
+  }) =>
+    request<{ ok: boolean; affected: number }>('/api/threads/bulk-action', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  uploadAttachment: (payload: {
+    accountId: string;
+    filename: string;
+    contentType: string;
+    contentBase64: string;
+  }) =>
+    request<{ attachment: MailAttachment }>('/api/attachments/upload', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  analyzeAttachment: (id: string, force = false) =>
+    request<{ ok: boolean; summary: string; attachment: MailAttachment }>(`/api/attachments/${id}/analyze`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
+
+  triageThread: (id: string) => request<{ thread: MailThread }>(`/api/threads/${id}/triage`, { method: 'POST' }),
 
   generateDraft: (
     id: string,
@@ -151,15 +228,45 @@ export const api = {
     accountId: string;
     to: Array<{ name?: string; email: string }>;
     cc?: Array<{ name?: string; email: string }>;
+    bcc?: Array<{ name?: string; email: string }>;
     subject: string;
     bodyText: string;
-    threadId?: string;
-    inReplyTo?: string;
+    bodyHtml?: string | null;
+    threadId?: string | null;
+    inReplyTo?: string | null;
+    attachmentIds?: string[];
+    remindIfNoReplyDays?: number | null;
   }) =>
     request<{ ok: boolean; thread: MailThread; messages: MailMessage[] }>('/api/messages/send', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  queueSend: (payload: {
+    accountId: string;
+    to: Array<{ name?: string; email: string }>;
+    cc?: Array<{ name?: string; email: string }>;
+    bcc?: Array<{ name?: string; email: string }>;
+    subject: string;
+    bodyText: string;
+    bodyHtml?: string | null;
+    threadId?: string | null;
+    inReplyTo?: string | null;
+    attachmentIds?: string[];
+    sendAt?: string;
+    undoSeconds?: number;
+    remindIfNoReplyDays?: number | null;
+  }) =>
+    request<{ ok: boolean; scheduled: ScheduledSend }>('/api/messages/queue-send', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getScheduled: (accountId: string) =>
+    request<{ scheduled: ScheduledSend[] }>(`/api/scheduled?accountId=${encodeURIComponent(accountId)}`),
+
+  cancelScheduled: (id: string) =>
+    request<{ ok: boolean; cancelled: ScheduledSend }>(`/api/scheduled/${id}/cancel`, { method: 'POST' }),
 
   composeWithAi: (payload: { accountId: string; to: string; subject: string; instruction: string }) =>
     request<{ subject: string; body: string }>('/api/ai/compose', {
@@ -178,6 +285,39 @@ export const api = {
       body: JSON.stringify({ accountId, question }),
     }),
 
+  getContacts: (accountId: string, q = '') =>
+    request<{ contacts: ContactItem[] }>(
+      `/api/contacts?accountId=${encodeURIComponent(accountId)}&q=${encodeURIComponent(q)}`
+    ),
+
+  getSenderPreferences: () => request<{ preferences: SenderPreference[] }>('/api/sender-preferences'),
+
+  saveSenderPreference: (payload: {
+    emailOrDomain: string;
+    matchType?: 'email' | 'domain';
+    forcedCategory?: 'priority' | 'fyi' | 'digest' | 'spam' | null;
+    isVip?: boolean;
+    isMuted?: boolean;
+    applyExisting?: boolean;
+  }) =>
+    request<{ preference: SenderPreference }>('/api/sender-preferences', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteSenderPreference: (id: string) =>
+    request<{ ok: boolean }>(`/api/sender-preferences/${id}`, { method: 'DELETE' }),
+
+  getSnippets: () => request<{ snippets: ReplySnippet[] }>('/api/snippets'),
+
+  saveSnippet: (payload: { shortcut: string; title: string; content: string }) =>
+    request<{ snippet: ReplySnippet }>('/api/snippets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteSnippet: (id: string) => request<{ ok: boolean }>(`/api/snippets/${id}`, { method: 'DELETE' }),
+
   getRules: () => request<{ rules: AiRule[] }>('/api/rules'),
 
   createRule: (payload: { name: string; instruction: string; actionType: string; targetCategory?: string | null }) =>
@@ -192,8 +332,7 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
-  deleteRule: (id: string) =>
-    request<{ ok: boolean }>(`/api/rules/${id}`, { method: 'DELETE' }),
+  deleteRule: (id: string) => request<{ ok: boolean }>(`/api/rules/${id}`, { method: 'DELETE' }),
 
   getProfile: () => request<{ profile: PersonalProfile }>('/api/profile'),
 
@@ -217,8 +356,5 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  resetAiConfig: () =>
-    request<{ ok: boolean; config: AiProviderConfig }>('/api/ai/config', {
-      method: 'DELETE',
-    }),
+  resetAiConfig: () => request<{ ok: boolean; config: AiProviderConfig }>('/api/ai/config', { method: 'DELETE' }),
 };

@@ -1,8 +1,11 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { config } from './config.ts';
+import type { ParsedCalendarInvite } from './icsParser.ts';
 
-fs.mkdirSync(config.dataDir, { recursive: true });
+fs.mkdirSync(path.dirname(config.dbPath), { recursive: true });
+fs.mkdirSync(config.attachmentsDir, { recursive: true });
 
 export const db = new DatabaseSync(config.dbPath);
 
@@ -45,8 +48,12 @@ db.exec(`
     is_unread INTEGER NOT NULL DEFAULT 1,
     is_starred INTEGER NOT NULL DEFAULT 0,
     is_archived INTEGER NOT NULL DEFAULT 0,
+    is_trashed INTEGER NOT NULL DEFAULT 0,
+    is_spam INTEGER NOT NULL DEFAULT 0,
+    unsubscribed INTEGER NOT NULL DEFAULT 0,
     is_sent_only INTEGER NOT NULL DEFAULT 0,
     snoozed_until TEXT,
+    remind_if_no_reply_at TEXT,
     ai_triaged INTEGER NOT NULL DEFAULT 0,
     ai_category TEXT NOT NULL DEFAULT 'priority',
     ai_urgency TEXT NOT NULL DEFAULT 'normal',
@@ -77,9 +84,12 @@ db.exec(`
     from_email TEXT NOT NULL,
     to_json TEXT NOT NULL DEFAULT '[]',
     cc_json TEXT NOT NULL DEFAULT '[]',
+    bcc_json TEXT NOT NULL DEFAULT '[]',
     subject TEXT NOT NULL,
     body_text TEXT NOT NULL,
     body_html TEXT,
+    list_unsubscribe TEXT,
+    calendar_invite_json TEXT,
     sent_at TEXT NOT NULL,
     is_from_me INTEGER NOT NULL DEFAULT 0,
     attachments_json TEXT NOT NULL DEFAULT '[]',
@@ -90,6 +100,25 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_messages_thread_date
     ON messages(thread_id, sent_at ASC);
 
+  CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY,
+    message_id TEXT,
+    thread_id TEXT,
+    account_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size INTEGER NOT NULL DEFAULT 0,
+    content_id TEXT,
+    is_inline INTEGER NOT NULL DEFAULT 0,
+    storage_path TEXT NOT NULL,
+    ai_summary TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
+  CREATE INDEX IF NOT EXISTS idx_attachments_thread ON attachments(thread_id);
+
   CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     message_id UNINDEXED,
     thread_id UNINDEXED,
@@ -98,6 +127,47 @@ db.exec(`
     from_name,
     from_email,
     body_text
+  );
+
+  CREATE TABLE IF NOT EXISTS scheduled_sends (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    thread_id TEXT,
+    in_reply_to TEXT,
+    to_json TEXT NOT NULL DEFAULT '[]',
+    cc_json TEXT NOT NULL DEFAULT '[]',
+    bcc_json TEXT NOT NULL DEFAULT '[]',
+    subject TEXT NOT NULL,
+    body_text TEXT NOT NULL,
+    body_html TEXT,
+    attachment_ids_json TEXT NOT NULL DEFAULT '[]',
+    send_at TEXT NOT NULL,
+    is_undo_window INTEGER NOT NULL DEFAULT 0,
+    remind_if_no_reply_days INTEGER,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_scheduled_status_time ON scheduled_sends(status, send_at ASC);
+
+  CREATE TABLE IF NOT EXISTS sender_preferences (
+    id TEXT PRIMARY KEY,
+    email_or_domain TEXT NOT NULL UNIQUE,
+    match_type TEXT NOT NULL DEFAULT 'email',
+    forced_category TEXT,
+    is_vip INTEGER NOT NULL DEFAULT 0,
+    is_muted INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS snippets (
+    id TEXT PRIMARY KEY,
+    shortcut TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS rules (
@@ -114,14 +184,17 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS profile (
     id TEXT PRIMARY KEY,
-    display_name TEXT NOT NULL DEFAULT 'Alex Rivera',
-    role_bio TEXT NOT NULL DEFAULT 'Independent product designer & founder in San Francisco',
+    display_name TEXT NOT NULL DEFAULT 'Me',
+    role_bio TEXT NOT NULL DEFAULT '',
     writing_style TEXT NOT NULL DEFAULT 'concise',
-    sign_off TEXT NOT NULL DEFAULT 'Best,\nAlex',
-    custom_facts TEXT NOT NULL DEFAULT 'Timezone: Pacific Time (PT). Available for calls Tue-Thu afternoons. Scheduling link: cal.com/alexrivera',
+    sign_off TEXT NOT NULL DEFAULT 'Best,',
+    custom_facts TEXT NOT NULL DEFAULT '',
     learn_from_sent INTEGER NOT NULL DEFAULT 1,
     auto_draft_enabled INTEGER NOT NULL DEFAULT 1,
     auto_triage_enabled INTEGER NOT NULL DEFAULT 1,
+    summary_language TEXT NOT NULL DEFAULT 'auto',
+    undo_send_seconds INTEGER NOT NULL DEFAULT 8,
+    auto_sync_interval_sec INTEGER NOT NULL DEFAULT 90,
     theme TEXT NOT NULL DEFAULT 'light'
   );
 
@@ -146,6 +219,27 @@ db.exec(`
     updated_at TEXT NOT NULL
   );
 `);
+
+// Safe idempotent column migrations for pre-existing local databases
+function ensureColumn(table: string, column: string, definition: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+}
+
+ensureColumn('threads', 'is_trashed', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('threads', 'is_spam', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('threads', 'unsubscribed', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('threads', 'remind_if_no_reply_at', 'TEXT');
+
+ensureColumn('messages', 'bcc_json', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('messages', 'list_unsubscribe', 'TEXT');
+ensureColumn('messages', 'calendar_invite_json', 'TEXT');
+
+ensureColumn('profile', 'summary_language', "TEXT NOT NULL DEFAULT 'auto'");
+ensureColumn('profile', 'undo_send_seconds', 'INTEGER NOT NULL DEFAULT 8');
+ensureColumn('profile', 'auto_sync_interval_sec', 'INTEGER NOT NULL DEFAULT 90');
 
 export interface AccountRow {
   id: string;
@@ -182,8 +276,12 @@ export interface ThreadRow {
   is_unread: number;
   is_starred: number;
   is_archived: number;
+  is_trashed: number;
+  is_spam: number;
+  unsubscribed: number;
   is_sent_only: number;
   snoozed_until: string | null;
+  remind_if_no_reply_at: string | null;
   ai_triaged: number;
   ai_category: string;
   ai_urgency: string;
@@ -210,12 +308,68 @@ export interface MessageRow {
   from_email: string;
   to_json: string;
   cc_json: string;
+  bcc_json: string;
   subject: string;
   body_text: string;
   body_html: string | null;
+  list_unsubscribe: string | null;
+  calendar_invite_json: string | null;
   sent_at: string;
   is_from_me: number;
   attachments_json: string;
+}
+
+export interface AttachmentRow {
+  id: string;
+  message_id: string | null;
+  thread_id: string | null;
+  account_id: string;
+  filename: string;
+  content_type: string;
+  size: number;
+  content_id: string | null;
+  is_inline: number;
+  storage_path: string;
+  ai_summary: string | null;
+  created_at: string;
+}
+
+export interface ScheduledSendRow {
+  id: string;
+  account_id: string;
+  thread_id: string | null;
+  in_reply_to: string | null;
+  to_json: string;
+  cc_json: string;
+  bcc_json: string;
+  subject: string;
+  body_text: string;
+  body_html: string | null;
+  attachment_ids_json: string;
+  send_at: string;
+  is_undo_window: number;
+  remind_if_no_reply_days: number | null;
+  status: string;
+  error: string | null;
+  created_at: string;
+}
+
+export interface SenderPreferenceRow {
+  id: string;
+  email_or_domain: string;
+  match_type: string;
+  forced_category: string | null;
+  is_vip: number;
+  is_muted: number;
+  updated_at: string;
+}
+
+export interface SnippetRow {
+  id: string;
+  shortcut: string;
+  title: string;
+  content: string;
+  created_at: string;
 }
 
 export interface RuleRow {
@@ -240,6 +394,9 @@ export interface ProfileRow {
   learn_from_sent: number;
   auto_draft_enabled: number;
   auto_triage_enabled: number;
+  summary_language: string;
+  undo_send_seconds: number;
+  auto_sync_interval_sec: number;
   theme: string;
 }
 
@@ -249,16 +406,10 @@ export function ensureDefaults(): void {
     db.prepare(`
       INSERT INTO profile (
         id, display_name, role_bio, writing_style, sign_off, custom_facts,
-        learn_from_sent, auto_draft_enabled, auto_triage_enabled, theme
-      ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, 'light')
-    `).run(
-      'default',
-      'Me',
-      '',
-      'concise',
-      'Best,',
-      ''
-    );
+        learn_from_sent, auto_draft_enabled, auto_triage_enabled,
+        summary_language, undo_send_seconds, auto_sync_interval_sec, theme
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, 'auto', 8, 90, 'light')
+    `).run('default', 'Me', '', 'concise', 'Best,', '');
   }
 
   // Clean up any legacy sample sandbox accounts
@@ -269,7 +420,7 @@ export function ensureDefaults(): void {
     db.prepare('DELETE FROM accounts WHERE id = ?').run(s.id);
   }
 
-  // Clean up legacy sample persona ("Alex Rivera") in profile and sync from real account if present
+  // Clean up legacy sample persona ("Alex Rivera")
   const prof = db.prepare('SELECT display_name, role_bio FROM profile WHERE id = ?').get('default') as
     | { display_name: string; role_bio: string }
     | undefined;
@@ -282,10 +433,7 @@ export function ensureDefaults(): void {
     const firstName = niceName.split(' ')[0];
     db.prepare(`
       UPDATE profile
-      SET display_name = ?,
-          role_bio = '',
-          sign_off = ?,
-          custom_facts = ''
+      SET display_name = ?, role_bio = '', sign_off = ?, custom_facts = ''
       WHERE id = 'default'
     `).run(niceName, niceName === 'Me' ? 'Best,' : `Best,\n${firstName}`);
     db.prepare('DELETE FROM briefings').run();
@@ -329,6 +477,35 @@ export function ensureDefaults(): void {
     `);
     for (const r of presets) {
       stmt.run(r.id, r.name, r.instruction, r.action_type, r.target_category, r.enabled, r.is_preset, now);
+    }
+  }
+
+  const snippetCount = (db.prepare('SELECT COUNT(*) as c FROM snippets').get() as { c: number }).c;
+  if (snippetCount === 0) {
+    const now = new Date().toISOString();
+    const defaultSnippets = [
+      {
+        id: 'snip-cal',
+        shortcut: 'cal',
+        title: 'Share availability',
+        content: 'Happy to chat — feel free to grab a slot that works for you, or let me know two times that fit your schedule.',
+      },
+      {
+        id: 'snip-thanks',
+        shortcut: 'thanks',
+        title: 'Quick acknowledgment',
+        content: 'Thanks for sending this over! I’ll review it and follow up shortly.',
+      },
+      {
+        id: 'snip-followup',
+        shortcut: 'ping',
+        title: 'Polite follow-up',
+        content: 'Just bumping this to the top of your inbox in case it got buried — let me know when you have a chance to take a look.',
+      },
+    ];
+    const stmt = db.prepare('INSERT INTO snippets (id, shortcut, title, content, created_at) VALUES (?, ?, ?, ?, ?)');
+    for (const s of defaultSnippets) {
+      stmt.run(s.id, s.shortcut, s.title, s.content, now);
     }
   }
 }
@@ -384,6 +561,16 @@ export function serializeAccount(row: AccountRow) {
 }
 
 export function serializeThread(row: ThreadRow) {
+  const attCountRow = db
+    .prepare('SELECT COUNT(*) as c FROM attachments WHERE thread_id = ? AND is_inline = 0')
+    .get(row.id) as { c: number } | undefined;
+  const legacyAttCheck = db
+    .prepare("SELECT COUNT(*) as c FROM messages WHERE thread_id = ? AND attachments_json != '[]' AND attachments_json != ''")
+    .get(row.id) as { c: number } | undefined;
+  const inviteCheck = db
+    .prepare('SELECT COUNT(*) as c FROM messages WHERE thread_id = ? AND calendar_invite_json IS NOT NULL')
+    .get(row.id) as { c: number } | undefined;
+
   return {
     id: row.id,
     accountId: row.account_id,
@@ -395,8 +582,14 @@ export function serializeThread(row: ThreadRow) {
     isUnread: Boolean(row.is_unread),
     isStarred: Boolean(row.is_starred),
     isArchived: Boolean(row.is_archived),
+    isTrashed: Boolean(row.is_trashed),
+    isSpam: Boolean(row.is_spam),
+    unsubscribed: Boolean(row.unsubscribed),
     isSentOnly: Boolean(row.is_sent_only),
     snoozedUntil: row.snoozed_until,
+    remindIfNoReplyAt: row.remind_if_no_reply_at,
+    hasAttachments: Boolean((attCountRow?.c || 0) > 0 || (legacyAttCheck?.c || 0) > 0),
+    hasCalendarInvite: Boolean((inviteCheck?.c || 0) > 0),
     aiTriaged: Boolean(row.ai_triaged),
     aiCategory: row.ai_category as 'priority' | 'waiting' | 'fyi' | 'digest',
     aiUrgency: row.ai_urgency as 'high' | 'normal' | 'low',
@@ -419,7 +612,44 @@ export function serializeThread(row: ThreadRow) {
   };
 }
 
+export function serializeAttachment(row: AttachmentRow) {
+  return {
+    id: row.id,
+    messageId: row.message_id,
+    threadId: row.thread_id,
+    filename: row.filename,
+    contentType: row.content_type,
+    size: row.size,
+    contentId: row.content_id,
+    isInline: Boolean(row.is_inline),
+    aiSummary: row.ai_summary,
+    downloadUrl: `/api/attachments/${row.id}/content`,
+  };
+}
+
 export function serializeMessage(row: MessageRow) {
+  const storedAttachments = db
+    .prepare('SELECT * FROM attachments WHERE message_id = ? AND is_inline = 0 ORDER BY created_at ASC')
+    .all(row.id) as unknown as AttachmentRow[];
+
+  const attachments =
+    storedAttachments.length > 0
+      ? storedAttachments.map(serializeAttachment)
+      : safeJsonParse<Array<{ filename: string; contentType: string; size: number }>>(row.attachments_json, []).map(
+          (a, i) => ({
+            id: `meta-${row.id}-${i}`,
+            messageId: row.id,
+            threadId: row.thread_id,
+            filename: a.filename,
+            contentType: a.contentType,
+            size: a.size,
+            contentId: null,
+            isInline: false,
+            aiSummary: null,
+            downloadUrl: null as string | null,
+          })
+        );
+
   return {
     id: row.id,
     threadId: row.thread_id,
@@ -431,15 +661,59 @@ export function serializeMessage(row: MessageRow) {
     fromEmail: row.from_email,
     to: safeJsonParse<Array<{ name: string; email: string }>>(row.to_json, []),
     cc: safeJsonParse<Array<{ name: string; email: string }>>(row.cc_json, []),
+    bcc: safeJsonParse<Array<{ name: string; email: string }>>(row.bcc_json, []),
     subject: row.subject,
     bodyText: row.body_text,
     bodyHtml: row.body_html,
+    listUnsubscribe: row.list_unsubscribe,
+    calendarInvite: safeJsonParse<ParsedCalendarInvite | null>(row.calendar_invite_json, null),
     sentAt: row.sent_at,
     isFromMe: Boolean(row.is_from_me),
-    attachments: safeJsonParse<Array<{ filename: string; contentType: string; size: number }>>(
-      row.attachments_json,
-      []
-    ),
+    attachments,
+  };
+}
+
+export function serializeScheduledSend(row: ScheduledSendRow) {
+  return {
+    id: row.id,
+    accountId: row.account_id,
+    threadId: row.thread_id,
+    inReplyTo: row.in_reply_to,
+    to: safeJsonParse<Array<{ name?: string; email: string }>>(row.to_json, []),
+    cc: safeJsonParse<Array<{ name?: string; email: string }>>(row.cc_json, []),
+    bcc: safeJsonParse<Array<{ name?: string; email: string }>>(row.bcc_json, []),
+    subject: row.subject,
+    bodyText: row.body_text,
+    bodyHtml: row.body_html,
+    attachmentIds: safeJsonParse<string[]>(row.attachment_ids_json, []),
+    sendAt: row.send_at,
+    isUndoWindow: Boolean(row.is_undo_window),
+    remindIfNoReplyDays: row.remind_if_no_reply_days,
+    status: row.status,
+    error: row.error,
+    createdAt: row.created_at,
+  };
+}
+
+export function serializeSenderPreference(row: SenderPreferenceRow) {
+  return {
+    id: row.id,
+    emailOrDomain: row.email_or_domain,
+    matchType: row.match_type as 'email' | 'domain',
+    forcedCategory: row.forced_category as 'priority' | 'fyi' | 'digest' | 'spam' | null,
+    isVip: Boolean(row.is_vip),
+    isMuted: Boolean(row.is_muted),
+    updatedAt: row.updated_at,
+  };
+}
+
+export function serializeSnippet(row: SnippetRow) {
+  return {
+    id: row.id,
+    shortcut: row.shortcut,
+    title: row.title,
+    content: row.content,
+    createdAt: row.created_at,
   };
 }
 
@@ -467,6 +741,9 @@ export function serializeProfile(row: ProfileRow) {
     learnFromSent: Boolean(row.learn_from_sent),
     autoDraftEnabled: Boolean(row.auto_draft_enabled),
     autoTriageEnabled: Boolean(row.auto_triage_enabled),
+    summaryLanguage: (row.summary_language || 'auto') as 'auto' | 'en' | 'zh',
+    undoSendSeconds: row.undo_send_seconds ?? 8,
+    autoSyncIntervalSec: row.auto_sync_interval_sec ?? 90,
     theme: row.theme as 'system' | 'light' | 'dark',
   };
 }

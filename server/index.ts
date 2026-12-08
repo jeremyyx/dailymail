@@ -10,24 +10,35 @@ import {
   ensureDefaults,
   safeJsonParse,
   serializeAccount,
+  serializeAttachment,
   serializeMessage,
   serializeProfile,
   serializeRule,
+  serializeScheduledSend,
+  serializeSenderPreference,
+  serializeSnippet,
   serializeThread,
   type AccountRow,
+  type AttachmentRow,
   type MessageRow,
   type ProfileRow,
   type RuleRow,
+  type ScheduledSendRow,
+  type SenderPreferenceRow,
+  type SnippetRow,
   type ThreadRow,
 } from './db.ts';
 import { detectProviderByEmail, getProviderPresets } from './providers.ts';
 import {
+  respondToCalendarInvite,
+  saveAttachmentBuffer,
   sendEmailMessage,
   syncMailAccount,
   syncThreadFlagToServerIfEnabled,
   testImapSmtpConnection,
 } from './mailService.ts';
 import {
+  analyzeAttachment,
   askInbox,
   composeNewEmailWithAi,
   generateDraftForThread,
@@ -49,12 +60,17 @@ import {
   getOAuthCapabilities,
   saveOAuthCredentials,
 } from './oauthService.ts';
+import {
+  processDueScheduledSends,
+  processDueSnoozesAndReminders,
+  startBackgroundSchedulers,
+} from './scheduler.ts';
 
 ensureDefaults();
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '20mb' }));
 
 // Health check
 app.get('/api/health', (_req, res) => {
@@ -107,7 +123,7 @@ app.get('/api/providers/detect', (req, res) => {
   res.json({ provider: detectProviderByEmail(email) });
 });
 
-// Live OAuth App configuration (enables 1-click Gmail & Outlook without editing .env or restarting)
+// Live OAuth App configuration
 app.get('/api/oauth/config', (req, res) => {
   const origin = `${req.protocol}://${req.get('host')}`;
   res.json(getOAuthCapabilities(origin));
@@ -183,10 +199,11 @@ app.post('/api/accounts', async (req, res) => {
       syncLimit,
       twoWaySync,
       verifyFirst,
+      skipInitialSync,
     } = req.body || {};
 
-    if (!email || !password || !imapHost || !smtpHost) {
-      res.status(400).json({ error: 'Email, password, IMAP host, and SMTP host are required.' });
+    if (!email || !imapHost || !smtpHost) {
+      res.status(400).json({ error: 'Email, IMAP host, and SMTP host are required.' });
       return;
     }
 
@@ -194,7 +211,7 @@ app.post('/api/accounts', async (req, res) => {
       const test = await testImapSmtpConnection({
         email,
         username,
-        password,
+        password: password || '',
         imapHost,
         imapPort: Number(imapPort || 993),
         imapSecure: imapSecure !== false,
@@ -211,7 +228,7 @@ app.post('/api/accounts', async (req, res) => {
     const id = `acc-${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
     const displayName = (name || email.split('@')[0]).trim();
-    const encrypted = encryptSecret({ password });
+    const encrypted = encryptSecret({ password: password || '' });
 
     db.prepare(`
       INSERT INTO accounts (
@@ -243,7 +260,6 @@ app.post('/api/accounts', async (req, res) => {
 
     const row = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as unknown as AccountRow;
 
-    // Sync Personal AI profile name from newly connected account if profile is still default
     const formattedName = displayName ? displayName.charAt(0).toUpperCase() + displayName.slice(1) : '';
     if (formattedName) {
       db.prepare(`
@@ -254,10 +270,11 @@ app.post('/api/accounts', async (req, res) => {
       `).run(formattedName, `Best,\n${formattedName.split(' ')[0]}`);
     }
 
-    // Kick off initial mail sync + AI organize in background
-    void syncMailAccount(id)
-      .then(() => organizeAccountThreads(id, false))
-      .catch((err) => console.error('[Initial sync error]', err));
+    if (!skipInitialSync) {
+      void syncMailAccount(id)
+        .then(() => organizeAccountThreads(id, false))
+        .catch((err) => console.error('[Initial sync error]', err));
+    }
 
     res.status(201).json({ account: serializeAccount(row) });
   } catch (err) {
@@ -267,7 +284,7 @@ app.post('/api/accounts', async (req, res) => {
 
 app.patch('/api/accounts/:id', (req, res) => {
   const { id } = req.params;
-  const existing = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as AccountRow | undefined;
+  const existing = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as unknown as AccountRow | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Account not found' });
     return;
@@ -305,6 +322,22 @@ app.delete('/api/accounts/:id', (req, res) => {
 app.post('/api/accounts/:id/sync', async (req, res) => {
   const { id } = req.params;
   try {
+    if (id === 'all') {
+      const allAccounts = db.prepare('SELECT id FROM accounts WHERE is_active = 1').all() as Array<{ id: string }>;
+      let totalSynced = 0;
+      for (const a of allAccounts) {
+        try {
+          const r = await syncMailAccount(a.id);
+          totalSynced += r.syncedCount;
+          if (r.newThreads.length > 0) void organizeAccountThreads(a.id, false);
+        } catch {
+          // continue syncing other accounts
+        }
+      }
+      res.json({ ok: true, syncedCount: totalSynced });
+      return;
+    }
+
     const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as unknown as AccountRow | undefined;
     if (!account) {
       res.status(404).json({ error: 'Account not found' });
@@ -320,7 +353,7 @@ app.post('/api/accounts/:id/sync', async (req, res) => {
   }
 });
 
-// OAuth2 (XOAUTH2) routes for 1-click Gmail / Outlook when configured
+// OAuth2 routes
 app.get('/api/oauth/:provider/start', (req, res) => {
   const provider = req.params.provider;
   if (provider !== 'gmail' && provider !== 'outlook') {
@@ -359,7 +392,6 @@ app.get('/api/oauth/:provider/callback', async (req, res) => {
     const result = await exchangeOAuthCode(provider, code, consumed.callbackUrl);
     const preset = getProviderPresets().find((p) => p.id === provider)!;
 
-    // Update existing OAuth account for same email if reconnecting, else insert new
     const existing = db
       .prepare('SELECT id FROM accounts WHERE email = ? AND provider = ?')
       .get(result.email.toLowerCase(), provider) as { id: string } | undefined;
@@ -407,7 +439,6 @@ app.get('/api/oauth/:provider/callback', async (req, res) => {
       );
     }
 
-    // Update Personal AI profile display name on first real mailbox if still default
     db.prepare(`
       UPDATE profile
       SET display_name = CASE WHEN display_name = 'Me' OR display_name = '' THEN ? ELSE display_name END,
@@ -426,110 +457,242 @@ app.get('/api/oauth/:provider/callback', async (req, res) => {
   }
 });
 
-// Organize inbox (background batch AI triage + proactive drafts)
+// Organize inbox
 app.post('/api/accounts/:id/organize', (req, res) => {
   const { id } = req.params;
   const forceAll = Boolean(req.body?.forceAll);
+  if (id === 'all') {
+    const accs = db.prepare('SELECT id FROM accounts WHERE is_active = 1').all() as Array<{ id: string }>;
+    for (const a of accs) void organizeAccountThreads(a.id, forceAll);
+    res.json({ status: accs[0] ? getOrganizeJobState(accs[0].id) : { accountId: 'all', running: false, total: 0, completed: 0, currentSubject: '' } });
+    return;
+  }
   void organizeAccountThreads(id, forceAll);
   res.json({ status: getOrganizeJobState(id) });
 });
 
 app.get('/api/accounts/:id/organize/status', (req, res) => {
-  res.json({ status: getOrganizeJobState(req.params.id) });
+  const { id } = req.params;
+  if (id === 'all') {
+    const accs = db.prepare('SELECT id FROM accounts WHERE is_active = 1').all() as Array<{ id: string }>;
+    const states = accs.map((a) => getOrganizeJobState(a.id));
+    const running = states.some((s) => s.running);
+    const total = states.reduce((acc, s) => acc + s.total, 0);
+    const completed = states.reduce((acc, s) => acc + s.completed, 0);
+    const err = states.find((s) => s.error)?.error;
+    res.json({
+      status: {
+        accountId: 'all',
+        running,
+        total,
+        completed,
+        currentSubject: states.find((s) => s.running)?.currentSubject || '',
+        error: err,
+      },
+    });
+    return;
+  }
+  res.json({ status: getOrganizeJobState(id) });
 });
 
-// Threads
+// Threads (with Unified Inbox 'all', Snoozed, Trash, Spam, and Search Operators)
 app.get('/api/threads', (req, res) => {
   const accountId = String(req.query.accountId || '');
-  const view = String(req.query.view || 'inbox'); // inbox | priority | waiting | fyi | digest | drafts | starred | archived | sent | all
-  const q = String(req.query.q || '').trim();
+  const view = String(req.query.view || 'inbox');
+  const rawQ = String(req.query.q || '').trim();
+  const filterHasAttachment = req.query.hasAttachment === '1';
+  const filterUnreadOnly = req.query.unreadOnly === '1';
 
   if (!accountId) {
     res.json({ threads: [], counts: {} });
     return;
   }
 
+  // Wake any snoozes that came due
+  processDueSnoozesAndReminders();
+
+  const isAllAccounts = accountId === 'all';
+  const accWhere = isAllAccounts ? '1=1' : 'account_id = ?';
+  const accArgs = isAllAccounts ? [] : [accountId];
+
+  // Parse search operators like from:sarah has:attachment is:unread is:starred
+  let searchText = rawQ;
+  let fromFilter = '';
+  let requireAttachment = filterHasAttachment;
+  let requireUnread = filterUnreadOnly;
+  let requireStarred = false;
+
+  if (rawQ) {
+    const fromMatch = rawQ.match(/from:([^\s]+)/i);
+    if (fromMatch) {
+      fromFilter = fromMatch[1].toLowerCase();
+      searchText = searchText.replace(fromMatch[0], '').trim();
+    }
+    if (/has:attachment/i.test(searchText)) {
+      requireAttachment = true;
+      searchText = searchText.replace(/has:attachment/gi, '').trim();
+    }
+    if (/is:unread/i.test(searchText)) {
+      requireUnread = true;
+      searchText = searchText.replace(/is:unread/gi, '').trim();
+    }
+    if (/is:starred/i.test(searchText)) {
+      requireStarred = true;
+      searchText = searchText.replace(/is:starred/gi, '').trim();
+    }
+  }
+
   let rows: ThreadRow[] = [];
 
-  if (q) {
-    const ftsQuery = q
-      .replace(/[^a-zA-Z0-9\s@._-]/g, ' ')
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((w) => `"${w}"*`)
-      .join(' ');
+  if (rawQ || requireAttachment || requireUnread) {
+    // Search across all non-trashed, non-spam threads (including archived & sent!)
+    const baseCandidates = new Map<string, ThreadRow>();
 
-    let ftsIds: string[] = [];
-    if (ftsQuery) {
-      try {
-        ftsIds = (
+    if (searchText) {
+      const ftsQuery = searchText
+        .replace(/[^a-zA-Z0-9\s@._\-\u4e00-\u9fa5]/g, ' ')
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((w) => `"${w}"*`)
+        .join(' ');
+
+      if (ftsQuery) {
+        try {
+          const ftsRows = (
+            isAllAccounts
+              ? db
+                  .prepare('SELECT DISTINCT thread_id FROM messages_fts WHERE messages_fts MATCH ? LIMIT 60')
+                  .all(ftsQuery)
+              : db
+                  .prepare('SELECT DISTINCT thread_id FROM messages_fts WHERE account_id = ? AND messages_fts MATCH ? LIMIT 60')
+                  .all(accountId, ftsQuery)
+          ) as Array<{ thread_id: string }>;
+          for (const fr of ftsRows) {
+            const t = db
+              .prepare('SELECT * FROM threads WHERE id = ? AND is_trashed = 0 AND is_spam = 0')
+              .get(fr.thread_id) as unknown as ThreadRow | undefined;
+            if (t) baseCandidates.set(t.id, t);
+          }
+        } catch {
+          // ignore malformed fts
+        }
+      }
+
+      const like = `%${searchText}%`;
+      const direct = db
+        .prepare(
+          `SELECT * FROM threads
+           WHERE ${accWhere} AND is_trashed = 0 AND is_spam = 0
+             AND (subject LIKE ? OR snippet LIKE ? OR ai_summary LIKE ? OR participants_json LIKE ?)
+           ORDER BY last_message_at DESC LIMIT 80`
+        )
+        .all(...accArgs, like, like, like, like) as unknown as ThreadRow[];
+      for (const r of direct) baseCandidates.set(r.id, r);
+    } else {
+      const all = db
+        .prepare(`SELECT * FROM threads WHERE ${accWhere} AND is_trashed = 0 AND is_spam = 0 ORDER BY last_message_at DESC LIMIT 120`)
+        .all(...accArgs) as unknown as ThreadRow[];
+      for (const r of all) baseCandidates.set(r.id, r);
+    }
+
+    rows = Array.from(baseCandidates.values()).filter((t) => {
+      if (fromFilter && !t.participants_json.toLowerCase().includes(fromFilter)) return false;
+      if (requireUnread && !t.is_unread) return false;
+      if (requireStarred && !t.is_starred) return false;
+      if (requireAttachment) {
+        const c1 = (db.prepare('SELECT COUNT(*) as c FROM attachments WHERE thread_id = ? AND is_inline = 0').get(t.id) as { c: number }).c;
+        const c2 = (
           db
-            .prepare('SELECT DISTINCT thread_id FROM messages_fts WHERE account_id = ? AND messages_fts MATCH ? LIMIT 40')
-            .all(accountId, ftsQuery) as Array<{ thread_id: string }>
-        ).map((r) => r.thread_id);
-      } catch {
-        ftsIds = [];
+            .prepare("SELECT COUNT(*) as c FROM messages WHERE thread_id = ? AND attachments_json != '[]' AND attachments_json != ''")
+            .get(t.id) as { c: number }
+        ).c;
+        if (c1 === 0 && c2 === 0) return false;
       }
-    }
-
-    const like = `%${q}%`;
-    const directRows = db
-      .prepare(
-        `SELECT * FROM threads
-         WHERE account_id = ? AND (subject LIKE ? OR snippet LIKE ? OR ai_summary LIKE ? OR participants_json LIKE ?)
-         ORDER BY last_message_at DESC LIMIT 50`
-      )
-      .all(accountId, like, like, like, like) as unknown as ThreadRow[];
-
-    const byId = new Map<string, ThreadRow>();
-    for (const r of directRows) byId.set(r.id, r);
-    for (const tid of ftsIds) {
-      if (!byId.has(tid)) {
-        const found = db.prepare('SELECT * FROM threads WHERE id = ?').get(tid) as ThreadRow | undefined;
-        if (found) byId.set(found.id, found);
-      }
-    }
-    rows = Array.from(byId.values()).sort((a, b) => b.last_message_at.localeCompare(a.last_message_at));
+      return true;
+    });
+    rows.sort((a, b) => b.last_message_at.localeCompare(a.last_message_at));
   } else {
-    const baseSql = 'SELECT * FROM threads WHERE account_id = ?';
-    if (view === 'archived') {
-      rows = db.prepare(`${baseSql} AND is_archived = 1 ORDER BY last_message_at DESC`).all(accountId) as unknown as ThreadRow[];
+    const activeClause = `${accWhere} AND is_trashed = 0 AND is_spam = 0 AND is_archived = 0 AND snoozed_until IS NULL`;
+    if (view === 'trash') {
+      rows = db
+        .prepare(`SELECT * FROM threads WHERE ${accWhere} AND is_trashed = 1 ORDER BY last_message_at DESC`)
+        .all(...accArgs) as unknown as ThreadRow[];
+    } else if (view === 'spam') {
+      rows = db
+        .prepare(`SELECT * FROM threads WHERE ${accWhere} AND is_spam = 1 AND is_trashed = 0 ORDER BY last_message_at DESC`)
+        .all(...accArgs) as unknown as ThreadRow[];
+    } else if (view === 'snoozed') {
+      rows = db
+        .prepare(`SELECT * FROM threads WHERE ${accWhere} AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NOT NULL ORDER BY snoozed_until ASC`)
+        .all(...accArgs) as unknown as ThreadRow[];
+    } else if (view === 'archived') {
+      rows = db
+        .prepare(`SELECT * FROM threads WHERE ${accWhere} AND is_archived = 1 AND is_trashed = 0 AND is_spam = 0 ORDER BY last_message_at DESC`)
+        .all(...accArgs) as unknown as ThreadRow[];
     } else if (view === 'starred') {
       rows = db
-        .prepare(`${baseSql} AND is_starred = 1 AND is_archived = 0 ORDER BY last_message_at DESC`)
-        .all(accountId) as unknown as ThreadRow[];
+        .prepare(`SELECT * FROM threads WHERE ${accWhere} AND is_starred = 1 AND is_trashed = 0 AND is_spam = 0 ORDER BY last_message_at DESC`)
+        .all(...accArgs) as unknown as ThreadRow[];
     } else if (view === 'drafts') {
       rows = db
-        .prepare(`${baseSql} AND is_archived = 0 AND ai_draft IS NOT NULL AND ai_draft != '' ORDER BY last_message_at DESC`)
-        .all(accountId) as unknown as ThreadRow[];
+        .prepare(`SELECT * FROM threads WHERE ${activeClause} AND ai_draft IS NOT NULL AND ai_draft != '' ORDER BY last_message_at DESC`)
+        .all(...accArgs) as unknown as ThreadRow[];
     } else if (view === 'sent') {
       rows = db
         .prepare(
           `SELECT DISTINCT t.* FROM threads t
            JOIN messages m ON m.thread_id = t.id
-           WHERE t.account_id = ? AND m.is_from_me = 1
+           WHERE ${isAllAccounts ? '1=1' : 't.account_id = ?'} AND t.is_trashed = 0 AND m.is_from_me = 1
            ORDER BY t.last_message_at DESC`
         )
-        .all(accountId) as unknown as ThreadRow[];
+        .all(...accArgs) as unknown as ThreadRow[];
     } else if (['priority', 'waiting', 'fyi', 'digest'].includes(view)) {
       rows = db
-        .prepare(`${baseSql} AND is_archived = 0 AND ai_triaged = 1 AND ai_category = ? ORDER BY last_message_at DESC`)
-        .all(accountId, view) as unknown as ThreadRow[];
+        .prepare(`SELECT * FROM threads WHERE ${activeClause} AND ai_triaged = 1 AND ai_category = ? ORDER BY last_message_at DESC`)
+        .all(...accArgs, view) as unknown as ThreadRow[];
     } else {
-      rows = db.prepare(`${baseSql} AND is_archived = 0 ORDER BY last_message_at DESC`).all(accountId) as unknown as ThreadRow[];
+      rows = db
+        .prepare(`SELECT * FROM threads WHERE ${activeClause} ORDER BY last_message_at DESC`)
+        .all(...accArgs) as unknown as ThreadRow[];
     }
   }
 
-  // Compute badge counts for sidebar and smart splits (only triaged emails count into smart splits)
+  // Counts
   const activeThreads = db
-    .prepare('SELECT ai_category, is_unread, is_starred, ai_draft, ai_triaged FROM threads WHERE account_id = ? AND is_archived = 0')
-    .all(accountId) as Array<{
+    .prepare(
+      `SELECT ai_category, is_unread, is_starred, ai_draft, ai_triaged
+       FROM threads
+       WHERE ${accWhere} AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL`
+    )
+    .all(...accArgs) as Array<{
     ai_category: string;
     is_unread: number;
     is_starred: number;
     ai_draft: string | null;
     ai_triaged: number;
   }>;
+
+  const snoozedCount = (
+    db
+      .prepare(`SELECT COUNT(*) as c FROM threads WHERE ${accWhere} AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NOT NULL`)
+      .get(...accArgs) as { c: number }
+  ).c;
+
+  const scheduledCount = (
+    db
+      .prepare(`SELECT COUNT(*) as c FROM scheduled_sends WHERE ${accWhere} AND status = 'pending' AND is_undo_window = 0`)
+      .get(...accArgs) as { c: number }
+  ).c;
+
+  const trashCount = (
+    db.prepare(`SELECT COUNT(*) as c FROM threads WHERE ${accWhere} AND is_trashed = 1`).get(...accArgs) as { c: number }
+  ).c;
+
+  const spamCount = (
+    db
+      .prepare(`SELECT COUNT(*) as c FROM threads WHERE ${accWhere} AND is_spam = 1 AND is_trashed = 0`)
+      .get(...accArgs) as { c: number }
+  ).c;
 
   const counts = {
     all: activeThreads.length,
@@ -541,6 +704,10 @@ app.get('/api/threads', (req, res) => {
     drafts: activeThreads.filter((t) => Boolean(t.ai_draft)).length,
     starred: activeThreads.filter((t) => t.is_starred).length,
     untriaged: activeThreads.filter((t) => !t.ai_triaged).length,
+    snoozed: snoozedCount,
+    scheduled: scheduledCount,
+    trash: trashCount,
+    spam: spamCount,
   };
 
   res.json({
@@ -550,7 +717,7 @@ app.get('/api/threads', (req, res) => {
 });
 
 app.get('/api/threads/:id', (req, res) => {
-  const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(req.params.id) as ThreadRow | undefined;
+  const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(req.params.id) as unknown as ThreadRow | undefined;
   if (!thread) {
     res.status(404).json({ error: 'Thread not found' });
     return;
@@ -565,21 +732,35 @@ app.get('/api/threads/:id', (req, res) => {
 });
 
 app.patch('/api/threads/:id', async (req, res) => {
-  const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(req.params.id) as ThreadRow | undefined;
+  const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(req.params.id) as unknown as ThreadRow | undefined;
   if (!thread) {
     res.status(404).json({ error: 'Thread not found' });
     return;
   }
 
-  const { isUnread, isStarred, isArchived, aiCategory, aiDraft, aiActionItems, snoozedUntil } = req.body || {};
+  const {
+    isUnread,
+    isStarred,
+    isArchived,
+    isTrashed,
+    isSpam,
+    aiCategory,
+    aiDraft,
+    aiActionItems,
+    snoozedUntil,
+  } = req.body || {};
 
   db.prepare(`
     UPDATE threads
     SET is_unread = COALESCE(?, is_unread),
         is_starred = COALESCE(?, is_starred),
         is_archived = COALESCE(?, is_archived),
+        is_trashed = COALESCE(?, is_trashed),
+        is_spam = COALESCE(?, is_spam),
         ai_category = COALESCE(?, ai_category),
+        ai_triaged = CASE WHEN ? IS NOT NULL THEN 1 ELSE ai_triaged END,
         ai_draft = CASE WHEN ? = 1 THEN ? ELSE ai_draft END,
+        ai_draft_updated_at = CASE WHEN ? = 1 THEN ? ELSE ai_draft_updated_at END,
         ai_action_items_json = COALESCE(?, ai_action_items_json),
         snoozed_until = CASE WHEN ? = 1 THEN ? ELSE snoozed_until END
     WHERE id = ?
@@ -587,29 +768,130 @@ app.patch('/api/threads/:id', async (req, res) => {
     isUnread !== undefined ? (isUnread ? 1 : 0) : null,
     isStarred !== undefined ? (isStarred ? 1 : 0) : null,
     isArchived !== undefined ? (isArchived ? 1 : 0) : null,
+    isTrashed !== undefined ? (isTrashed ? 1 : 0) : null,
+    isSpam !== undefined ? (isSpam ? 1 : 0) : null,
+    aiCategory !== undefined ? String(aiCategory) : null,
     aiCategory !== undefined ? String(aiCategory) : null,
     aiDraft !== undefined ? 1 : 0,
     aiDraft !== undefined ? aiDraft : null,
+    aiDraft !== undefined ? 1 : 0,
+    aiDraft !== undefined ? new Date().toISOString() : null,
     aiActionItems !== undefined ? JSON.stringify(aiActionItems) : null,
     snoozedUntil !== undefined ? 1 : 0,
     snoozedUntil !== undefined ? snoozedUntil : null,
     thread.id
   );
 
-  if (isArchived !== undefined || aiCategory !== undefined) {
+  if (isArchived !== undefined || isTrashed !== undefined || isSpam !== undefined || aiCategory !== undefined || snoozedUntil !== undefined) {
     db.prepare('DELETE FROM briefings WHERE account_id = ?').run(thread.account_id);
   }
 
-  if (isUnread !== undefined || isStarred !== undefined || isArchived !== undefined) {
+  if (isUnread !== undefined || isStarred !== undefined || isArchived !== undefined || isTrashed !== undefined) {
     void syncThreadFlagToServerIfEnabled(thread.account_id, thread.id, {
       read: isUnread !== undefined ? !isUnread : undefined,
       starred: isStarred,
       archived: isArchived,
+      trashed: isTrashed,
     });
   }
 
   const updated = db.prepare('SELECT * FROM threads WHERE id = ?').get(thread.id) as unknown as ThreadRow;
   res.json({ thread: serializeThread(updated) });
+});
+
+app.post('/api/threads/:id/snooze', (req, res) => {
+  const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(req.params.id) as unknown as ThreadRow | undefined;
+  if (!thread) {
+    res.status(404).json({ error: 'Thread not found' });
+    return;
+  }
+  const { snoozedUntil } = req.body || {};
+  db.prepare(`
+    UPDATE threads
+    SET snoozed_until = ?,
+        is_archived = CASE WHEN ? IS NULL THEN 0 ELSE is_archived END
+    WHERE id = ?
+  `).run(snoozedUntil || null, snoozedUntil || null, thread.id);
+  db.prepare('DELETE FROM briefings WHERE account_id = ?').run(thread.account_id);
+
+  const updated = db.prepare('SELECT * FROM threads WHERE id = ?').get(thread.id) as unknown as ThreadRow;
+  res.json({ thread: serializeThread(updated) });
+});
+
+app.post('/api/threads/:id/unsubscribe', async (req, res) => {
+  const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(req.params.id) as unknown as ThreadRow | undefined;
+  if (!thread) {
+    res.status(404).json({ error: 'Thread not found' });
+    return;
+  }
+  const msg = db
+    .prepare('SELECT * FROM messages WHERE thread_id = ? AND list_unsubscribe IS NOT NULL ORDER BY sent_at DESC LIMIT 1')
+    .get(thread.id) as unknown as MessageRow | undefined;
+
+  const target = msg?.list_unsubscribe || null;
+  let oneClickAttempted = false;
+
+  if (target && /^https?:\/\//i.test(target)) {
+    try {
+      await fetch(target, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'List-Unsubscribe=One-Click',
+        signal: AbortSignal.timeout(5000),
+      });
+      oneClickAttempted = true;
+    } catch {
+      // Fallback: client can still open target URL
+    }
+  }
+
+  const muteSender = req.body?.muteSender !== false;
+  if (muteSender && msg?.from_email) {
+    const email = msg.from_email.toLowerCase();
+    db.prepare(`
+      INSERT INTO sender_preferences (id, email_or_domain, match_type, forced_category, is_vip, is_muted, updated_at)
+      VALUES (?, ?, 'email', 'digest', 0, 1, ?)
+      ON CONFLICT(email_or_domain) DO UPDATE SET is_muted = 1, forced_category = 'digest', updated_at = excluded.updated_at
+    `).run(`sp-${crypto.randomUUID().slice(0, 10)}`, email, new Date().toISOString());
+  }
+
+  db.prepare('UPDATE threads SET unsubscribed = 1, is_archived = 1 WHERE id = ?').run(thread.id);
+  db.prepare('DELETE FROM briefings WHERE account_id = ?').run(thread.account_id);
+
+  const updated = db.prepare('SELECT * FROM threads WHERE id = ?').get(thread.id) as unknown as ThreadRow;
+  res.json({
+    ok: true,
+    url: target,
+    oneClickAttempted,
+    thread: serializeThread(updated),
+  });
+});
+
+app.post('/api/threads/:id/rsvp', async (req, res) => {
+  try {
+    const { messageId, status } = req.body || {};
+    if (!messageId || !['accepted', 'tentative', 'declined'].includes(status)) {
+      res.status(400).json({ error: 'messageId and valid status (accepted/tentative/declined) are required.' });
+      return;
+    }
+    const invite = await respondToCalendarInvite({
+      threadId: req.params.id,
+      messageId,
+      status,
+    });
+    const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(req.params.id) as unknown as ThreadRow;
+    const messages = db
+      .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC')
+      .all(req.params.id) as unknown as MessageRow[];
+    res.json({
+      ok: true,
+      invite,
+      thread: serializeThread(thread),
+      messages: messages.map(serializeMessage),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'RSVP failed' });
+  }
 });
 
 app.post('/api/threads/bulk-archive', (req, res) => {
@@ -619,31 +901,150 @@ app.post('/api/threads/bulk-archive', (req, res) => {
     return;
   }
   const stmt = db.prepare('UPDATE threads SET is_archived = 1, is_unread = 0 WHERE id = ?');
-  for (const tid of threadIds) {
-    stmt.run(String(tid));
-  }
-  if (accountId) {
+  for (const tid of threadIds) stmt.run(String(tid));
+  if (accountId && accountId !== 'all') {
     db.prepare('DELETE FROM briefings WHERE account_id = ?').run(String(accountId));
+  } else {
+    db.prepare('DELETE FROM briefings').run();
   }
   res.json({ archived: threadIds.length });
 });
 
-// Send email or reply (strict Human-in-the-loop)
+app.post('/api/threads/bulk-action', (req, res) => {
+  const { threadIds, action, category, snoozedUntil } = req.body || {};
+  if (!Array.isArray(threadIds) || threadIds.length === 0 || !action) {
+    res.status(400).json({ error: 'threadIds and action are required.' });
+    return;
+  }
+
+  for (const rawId of threadIds) {
+    const tid = String(rawId);
+    if (action === 'archive') {
+      db.prepare('UPDATE threads SET is_archived = 1, is_unread = 0, snoozed_until = NULL WHERE id = ?').run(tid);
+    } else if (action === 'unarchive') {
+      db.prepare('UPDATE threads SET is_archived = 0, is_trashed = 0, is_spam = 0 WHERE id = ?').run(tid);
+    } else if (action === 'trash') {
+      db.prepare('UPDATE threads SET is_trashed = 1, is_unread = 0, snoozed_until = NULL WHERE id = ?').run(tid);
+    } else if (action === 'restore') {
+      db.prepare('UPDATE threads SET is_trashed = 0, is_spam = 0, is_archived = 0 WHERE id = ?').run(tid);
+    } else if (action === 'deletePermanent') {
+      db.prepare('DELETE FROM messages_fts WHERE thread_id = ?').run(tid);
+      db.prepare('DELETE FROM threads WHERE id = ?').run(tid);
+    } else if (action === 'spam') {
+      db.prepare('UPDATE threads SET is_spam = 1, is_unread = 0, snoozed_until = NULL WHERE id = ?').run(tid);
+    } else if (action === 'notSpam') {
+      db.prepare('UPDATE threads SET is_spam = 0, is_archived = 0 WHERE id = ?').run(tid);
+    } else if (action === 'markRead') {
+      db.prepare('UPDATE threads SET is_unread = 0 WHERE id = ?').run(tid);
+    } else if (action === 'markUnread') {
+      db.prepare('UPDATE threads SET is_unread = 1 WHERE id = ?').run(tid);
+    } else if (action === 'star') {
+      db.prepare('UPDATE threads SET is_starred = 1 WHERE id = ?').run(tid);
+    } else if (action === 'unstar') {
+      db.prepare('UPDATE threads SET is_starred = 0 WHERE id = ?').run(tid);
+    } else if (action === 'moveCategory' && category) {
+      db.prepare('UPDATE threads SET ai_category = ?, ai_triaged = 1, is_archived = 0, is_spam = 0, is_trashed = 0 WHERE id = ?').run(
+        String(category),
+        tid
+      );
+    } else if (action === 'snooze' && snoozedUntil) {
+      db.prepare('UPDATE threads SET snoozed_until = ? WHERE id = ?').run(String(snoozedUntil), tid);
+    }
+  }
+
+  db.prepare('DELETE FROM briefings').run();
+  res.json({ ok: true, affected: threadIds.length });
+});
+
+// Attachments: upload, stream/download, AI analyze
+app.post('/api/attachments/upload', (req, res) => {
+  try {
+    const { accountId, filename, contentType, contentBase64 } = req.body || {};
+    if (!accountId || !filename || !contentBase64) {
+      res.status(400).json({ error: 'accountId, filename, and contentBase64 are required.' });
+      return;
+    }
+    const cleanB64 = String(contentBase64).replace(/^data:[^;]+;base64,/, '');
+    const buf = Buffer.from(cleanB64, 'base64');
+    if (buf.length > 15 * 1024 * 1024) {
+      res.status(400).json({ error: 'Attachment exceeds 15 MB limit.' });
+      return;
+    }
+    const saved = saveAttachmentBuffer({
+      accountId: String(accountId),
+      filename: String(filename),
+      contentType: String(contentType || 'application/octet-stream'),
+      content: buf,
+      isInline: false,
+    });
+    res.status(201).json({ attachment: serializeAttachment(saved) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Upload failed' });
+  }
+});
+
+app.get('/api/attachments/:id/content', (req, res) => {
+  const att = db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id) as unknown as
+    | AttachmentRow
+    | undefined;
+  if (!att || !fs.existsSync(att.storage_path)) {
+    res.status(404).json({ error: 'Attachment not found' });
+    return;
+  }
+  const forceDownload = req.query.download === '1';
+  res.setHeader('Content-Type', att.content_type || 'application/octet-stream');
+  res.setHeader(
+    'Content-Disposition',
+    `${forceDownload ? 'attachment' : 'inline'}; filename="${encodeURIComponent(att.filename)}"`
+  );
+  fs.createReadStream(att.storage_path).pipe(res);
+});
+
+app.post('/api/attachments/:id/analyze', async (req, res) => {
+  try {
+    const force = Boolean(req.body?.force);
+    const summary = await analyzeAttachment(req.params.id, force);
+    const att = db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id) as unknown as AttachmentRow;
+    res.json({ ok: true, summary, attachment: serializeAttachment(att) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Attachment analysis failed' });
+  }
+});
+
+// Send email immediately OR queue for Undo Send / Schedule Send
 app.post('/api/messages/send', async (req, res) => {
   try {
-    const { accountId, to, cc, subject, bodyText, threadId, inReplyTo } = req.body || {};
+    const {
+      accountId,
+      to,
+      cc,
+      bcc,
+      subject,
+      bodyText,
+      bodyHtml,
+      threadId,
+      inReplyTo,
+      attachmentIds,
+      remindIfNoReplyDays,
+    } = req.body || {};
+
     if (!accountId || !Array.isArray(to) || to.length === 0 || !subject || !bodyText?.trim()) {
       res.status(400).json({ error: 'Recipient, subject, and message body are required.' });
       return;
     }
+
     const result = await sendEmailMessage({
       accountId,
       to,
       cc,
+      bcc,
       subject,
       bodyText: bodyText.trim(),
+      bodyHtml: bodyHtml || null,
       threadId,
       inReplyTo,
+      attachmentIds: Array.isArray(attachmentIds) ? attachmentIds : [],
+      remindIfNoReplyDays: remindIfNoReplyDays ? Number(remindIfNoReplyDays) : null,
     });
     const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(result.threadId) as unknown as ThreadRow;
     const messages = db
@@ -657,6 +1058,121 @@ app.post('/api/messages/send', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to send email' });
   }
+});
+
+app.post('/api/messages/queue-send', (req, res) => {
+  const {
+    accountId,
+    to,
+    cc,
+    bcc,
+    subject,
+    bodyText,
+    bodyHtml,
+    threadId,
+    inReplyTo,
+    attachmentIds,
+    sendAt,
+    undoSeconds,
+    remindIfNoReplyDays,
+  } = req.body || {};
+
+  if (!accountId || !Array.isArray(to) || to.length === 0 || !subject || !bodyText?.trim()) {
+    res.status(400).json({ error: 'Recipient, subject, and message body are required.' });
+    return;
+  }
+
+  const profile = db.prepare('SELECT undo_send_seconds FROM profile WHERE id = ?').get('default') as
+    | { undo_send_seconds: number }
+    | undefined;
+
+  const isUndoWindow = !sendAt;
+  const delaySec = undoSeconds !== undefined ? Number(undoSeconds) : profile?.undo_send_seconds ?? 8;
+  const resolvedSendAt = sendAt
+    ? new Date(sendAt).toISOString()
+    : new Date(Date.now() + Math.max(0, delaySec) * 1000).toISOString();
+
+  const id = `sched-${crypto.randomUUID().slice(0, 12)}`;
+  const now = new Date().toISOString();
+
+  db.prepare(`
+    INSERT INTO scheduled_sends (
+      id, account_id, thread_id, in_reply_to, to_json, cc_json, bcc_json,
+      subject, body_text, body_html, attachment_ids_json,
+      send_at, is_undo_window, remind_if_no_reply_days, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+  `).run(
+    id,
+    accountId,
+    threadId || null,
+    inReplyTo || null,
+    JSON.stringify(to),
+    JSON.stringify(cc || []),
+    JSON.stringify(bcc || []),
+    subject,
+    bodyText.trim(),
+    bodyHtml || null,
+    JSON.stringify(Array.isArray(attachmentIds) ? attachmentIds : []),
+    resolvedSendAt,
+    isUndoWindow ? 1 : 0,
+    remindIfNoReplyDays ? Number(remindIfNoReplyDays) : null,
+    now
+  );
+
+  // Clear AI draft on thread while send is queued
+  if (threadId) {
+    db.prepare('UPDATE threads SET ai_draft = NULL WHERE id = ?').run(threadId);
+  }
+
+  const row = db.prepare('SELECT * FROM scheduled_sends WHERE id = ?').get(id) as unknown as ScheduledSendRow;
+  res.status(201).json({ ok: true, scheduled: serializeScheduledSend(row) });
+});
+
+app.get('/api/scheduled', (req, res) => {
+  const accountId = String(req.query.accountId || '');
+  const rows = (
+    !accountId || accountId === 'all'
+      ? db.prepare("SELECT * FROM scheduled_sends WHERE status IN ('pending', 'failed') ORDER BY send_at ASC").all()
+      : db
+          .prepare("SELECT * FROM scheduled_sends WHERE account_id = ? AND status IN ('pending', 'failed') ORDER BY send_at ASC")
+          .all(accountId)
+  ) as unknown as ScheduledSendRow[];
+  res.json({ scheduled: rows.map(serializeScheduledSend) });
+});
+
+app.post('/api/scheduled/:id/cancel', (req, res) => {
+  const row = db.prepare('SELECT * FROM scheduled_sends WHERE id = ?').get(req.params.id) as unknown as
+    | ScheduledSendRow
+    | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Scheduled message not found' });
+    return;
+  }
+  const result = db
+    .prepare("UPDATE scheduled_sends SET status = 'cancelled' WHERE id = ? AND status = 'pending'")
+    .run(row.id);
+
+  if (result.changes === 0) {
+    res.status(409).json({ error: 'Message was already sent and cannot be recalled.' });
+    return;
+  }
+
+  // Restore draft text back onto thread if it was a reply
+  if (row.thread_id) {
+    db.prepare('UPDATE threads SET ai_draft = ?, ai_draft_updated_at = ? WHERE id = ?').run(
+      row.body_text,
+      new Date().toISOString(),
+      row.thread_id
+    );
+  }
+
+  res.json({ ok: true, cancelled: serializeScheduledSend(row) });
+});
+
+app.post('/api/scheduled/flush', async (_req, res) => {
+  const dispatched = await processDueScheduledSends();
+  const woken = processDueSnoozesAndReminders();
+  res.json({ ok: true, dispatched, ...woken });
 });
 
 // AI actions on individual threads
@@ -715,7 +1231,19 @@ app.get('/api/briefing', async (req, res) => {
       res.status(400).json({ error: 'accountId is required' });
       return;
     }
-    const briefing = await getOrGenerateBriefing(accountId, refresh);
+    processDueSnoozesAndReminders();
+    let targetAccountId = accountId;
+    if (accountId === 'all') {
+      const first = db.prepare('SELECT id FROM accounts ORDER BY created_at ASC LIMIT 1').get() as
+        | { id: string }
+        | undefined;
+      if (!first) {
+        res.status(404).json({ error: 'No connected accounts' });
+        return;
+      }
+      targetAccountId = first.id;
+    }
+    const briefing = await getOrGenerateBriefing(targetAccountId, refresh);
     res.json({ briefing });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to build briefing' });
@@ -730,11 +1258,166 @@ app.post('/api/ai/ask', async (req, res) => {
       res.status(400).json({ error: 'Question is required.' });
       return;
     }
-    const result = await askInbox(accountId, question.trim());
+    let targetAcc = accountId;
+    if (accountId === 'all') {
+      const first = db.prepare('SELECT id FROM accounts ORDER BY created_at ASC LIMIT 1').get() as
+        | { id: string }
+        | undefined;
+      targetAcc = first?.id || accountId;
+    }
+    const result = await askInbox(targetAcc, question.trim());
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Ask Inbox failed' });
   }
+});
+
+// Contacts autocomplete (ranked by frequency + recency from real mailbox history)
+app.get('/api/contacts', (req, res) => {
+  const accountId = String(req.query.accountId || '');
+  const q = String(req.query.q || '').trim().toLowerCase();
+
+  const msgs = (
+    !accountId || accountId === 'all'
+      ? db.prepare('SELECT from_name, from_email, to_json, cc_json, sent_at FROM messages ORDER BY sent_at DESC LIMIT 400').all()
+      : db
+          .prepare('SELECT from_name, from_email, to_json, cc_json, sent_at FROM messages WHERE account_id = ? ORDER BY sent_at DESC LIMIT 400')
+          .all(accountId)
+  ) as Array<{ from_name: string; from_email: string; to_json: string; cc_json: string; sent_at: string }>;
+
+  const map = new Map<string, { name: string; email: string; count: number; lastSeen: string }>();
+  const bump = (name: string, email: string, sentAt: string) => {
+    const cleanEmail = (email || '').trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) return;
+    const prev = map.get(cleanEmail);
+    if (!prev) {
+      map.set(cleanEmail, { name: (name || '').trim() || cleanEmail.split('@')[0], email: cleanEmail, count: 1, lastSeen: sentAt });
+    } else {
+      prev.count += 1;
+      if (!prev.name && name) prev.name = name.trim();
+      if (sentAt > prev.lastSeen) prev.lastSeen = sentAt;
+    }
+  };
+
+  for (const m of msgs) {
+    bump(m.from_name, m.from_email, m.sent_at);
+    for (const r of safeJsonParse<Array<{ name?: string; email: string }>>(m.to_json, [])) {
+      bump(r.name || '', r.email, m.sent_at);
+    }
+    for (const r of safeJsonParse<Array<{ name?: string; email: string }>>(m.cc_json, [])) {
+      bump(r.name || '', r.email, m.sent_at);
+    }
+  }
+
+  let list = Array.from(map.values());
+  if (q) {
+    list = list.filter((c) => c.email.includes(q) || c.name.toLowerCase().includes(q));
+  }
+  list.sort((a, b) => b.count - a.count || b.lastSeen.localeCompare(a.lastSeen));
+  res.json({ contacts: list.slice(0, 12) });
+});
+
+// Deterministic Sender Preferences (VIP / Always-Category / Mute)
+app.get('/api/sender-preferences', (_req, res) => {
+  const rows = db
+    .prepare('SELECT * FROM sender_preferences ORDER BY is_vip DESC, updated_at DESC')
+    .all() as unknown as SenderPreferenceRow[];
+  res.json({ preferences: rows.map(serializeSenderPreference) });
+});
+
+app.post('/api/sender-preferences', (req, res) => {
+  const { emailOrDomain, matchType, forcedCategory, isVip, isMuted, applyExisting } = req.body || {};
+  if (!emailOrDomain?.trim()) {
+    res.status(400).json({ error: 'emailOrDomain is required.' });
+    return;
+  }
+  const cleanKey = emailOrDomain.trim().toLowerCase().replace(/^@/, '');
+  const resolvedMatchType = matchType === 'domain' || !cleanKey.includes('@') ? 'domain' : 'email';
+  const id = `sp-${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+
+  db.prepare(`
+    INSERT INTO sender_preferences (id, email_or_domain, match_type, forced_category, is_vip, is_muted, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(email_or_domain) DO UPDATE SET
+      match_type = excluded.match_type,
+      forced_category = excluded.forced_category,
+      is_vip = excluded.is_vip,
+      is_muted = excluded.is_muted,
+      updated_at = excluded.updated_at
+  `).run(
+    id,
+    cleanKey,
+    resolvedMatchType,
+    forcedCategory || null,
+    isVip ? 1 : 0,
+    isMuted ? 1 : 0,
+    now
+  );
+
+  // Immediately apply guardrail to matching existing threads
+  if (applyExisting !== false) {
+    const likePattern = resolvedMatchType === 'domain' ? `%@${cleanKey}%` : `%${cleanKey}%`;
+    const matchingThreads = db
+      .prepare('SELECT id FROM threads WHERE participants_json LIKE ? AND is_trashed = 0')
+      .all(likePattern) as Array<{ id: string }>;
+    for (const t of matchingThreads) {
+      if (isVip) {
+        db.prepare("UPDATE threads SET ai_category = 'priority', ai_urgency = 'high', is_starred = 1, ai_triaged = 1 WHERE id = ?").run(t.id);
+      } else if (forcedCategory === 'spam') {
+        db.prepare('UPDATE threads SET is_spam = 1 WHERE id = ?').run(t.id);
+      } else if (forcedCategory && ['priority', 'waiting', 'fyi', 'digest'].includes(forcedCategory)) {
+        db.prepare('UPDATE threads SET ai_category = ?, ai_triaged = 1 WHERE id = ?').run(forcedCategory, t.id);
+      }
+      if (isMuted) {
+        db.prepare('UPDATE threads SET is_archived = 1 WHERE id = ?').run(t.id);
+      }
+    }
+    db.prepare('DELETE FROM briefings').run();
+  }
+
+  const saved = db
+    .prepare('SELECT * FROM sender_preferences WHERE email_or_domain = ?')
+    .get(cleanKey) as unknown as SenderPreferenceRow;
+  res.status(201).json({ preference: serializeSenderPreference(saved) });
+});
+
+app.delete('/api/sender-preferences/:id', (req, res) => {
+  db.prepare('DELETE FROM sender_preferences WHERE id = ?').run(req.params.id);
+  res.json({ ok: true });
+});
+
+// Slash Snippets
+app.get('/api/snippets', (_req, res) => {
+  const rows = db.prepare('SELECT * FROM snippets ORDER BY shortcut ASC').all() as unknown as SnippetRow[];
+  res.json({ snippets: rows.map(serializeSnippet) });
+});
+
+app.post('/api/snippets', (req, res) => {
+  const { shortcut, title, content } = req.body || {};
+  if (!shortcut?.trim() || !content?.trim()) {
+    res.status(400).json({ error: 'Shortcut and content are required.' });
+    return;
+  }
+  const cleanShortcut = shortcut.trim().toLowerCase().replace(/^\/+/, '').replace(/[^a-z0-9_-]/g, '');
+  if (!cleanShortcut) {
+    res.status(400).json({ error: 'Shortcut must contain letters or numbers.' });
+    return;
+  }
+  const id = `snip-${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO snippets (id, shortcut, title, content, created_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(shortcut) DO UPDATE SET title = excluded.title, content = excluded.content
+  `).run(id, cleanShortcut, (title || cleanShortcut).trim(), content.trim(), now);
+  const saved = db.prepare('SELECT * FROM snippets WHERE shortcut = ?').get(cleanShortcut) as unknown as SnippetRow;
+  res.status(201).json({ snippet: serializeSnippet(saved) });
+});
+
+app.delete('/api/snippets/:id', (req, res) => {
+  db.prepare('DELETE FROM snippets WHERE id = ?').run(req.params.id);
+  res.json({ ok: true });
 });
 
 // Natural-language AI Rules
@@ -768,7 +1451,7 @@ app.post('/api/rules', (req, res) => {
 
 app.patch('/api/rules/:id', (req, res) => {
   const { id } = req.params;
-  const existing = db.prepare('SELECT * FROM rules WHERE id = ?').get(id) as RuleRow | undefined;
+  const existing = db.prepare('SELECT * FROM rules WHERE id = ?').get(id) as unknown as RuleRow | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Rule not found' });
     return;
@@ -815,6 +1498,9 @@ app.patch('/api/profile', (req, res) => {
     learnFromSent,
     autoDraftEnabled,
     autoTriageEnabled,
+    summaryLanguage,
+    undoSendSeconds,
+    autoSyncIntervalSec,
     theme,
   } = req.body || {};
 
@@ -828,6 +1514,9 @@ app.patch('/api/profile', (req, res) => {
         learn_from_sent = COALESCE(?, learn_from_sent),
         auto_draft_enabled = COALESCE(?, auto_draft_enabled),
         auto_triage_enabled = COALESCE(?, auto_triage_enabled),
+        summary_language = COALESCE(?, summary_language),
+        undo_send_seconds = COALESCE(?, undo_send_seconds),
+        auto_sync_interval_sec = COALESCE(?, auto_sync_interval_sec),
         theme = COALESCE(?, theme)
     WHERE id = 'default'
   `).run(
@@ -839,6 +1528,9 @@ app.patch('/api/profile', (req, res) => {
     learnFromSent !== undefined ? (learnFromSent ? 1 : 0) : null,
     autoDraftEnabled !== undefined ? (autoDraftEnabled ? 1 : 0) : null,
     autoTriageEnabled !== undefined ? (autoTriageEnabled ? 1 : 0) : null,
+    summaryLanguage !== undefined ? String(summaryLanguage) : null,
+    undoSendSeconds !== undefined ? Number(undoSendSeconds) : null,
+    autoSyncIntervalSec !== undefined ? Number(autoSyncIntervalSec) : null,
     theme !== undefined ? String(theme) : null
   );
 
@@ -863,17 +1555,20 @@ if (fs.existsSync(distDir)) {
 const host = process.env.HOST || '0.0.0.0';
 app.listen(config.port, host, () => {
   console.log(`Tiiny Mail server running on http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${config.port}`);
+  startBackgroundSchedulers();
 
-  // Auto-resume AI organization for any accounts that still have untriaged emails (e.g. after server restart)
-  const prof = db.prepare('SELECT auto_triage_enabled FROM profile WHERE id = ?').get('default') as
-    | { auto_triage_enabled: number }
-    | undefined;
-  if (prof?.auto_triage_enabled) {
-    const pendingAccounts = db
-      .prepare('SELECT DISTINCT account_id FROM threads WHERE is_archived = 0 AND ai_triaged = 0')
-      .all() as Array<{ account_id: string }>;
-    for (const row of pendingAccounts) {
-      void organizeAccountThreads(row.account_id, false);
+  // Auto-resume AI organization for any accounts that still have untriaged emails
+  if (process.env.DISABLE_BOOT_TRIAGE !== '1') {
+    const prof = db.prepare('SELECT auto_triage_enabled FROM profile WHERE id = ?').get('default') as
+      | { auto_triage_enabled: number }
+      | undefined;
+    if (prof?.auto_triage_enabled) {
+      const pendingAccounts = db
+        .prepare('SELECT DISTINCT account_id FROM threads WHERE is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND ai_triaged = 0')
+        .all() as Array<{ account_id: string }>;
+      for (const row of pendingAccounts) {
+        void organizeAccountThreads(row.account_id, false);
+      }
     }
   }
 });

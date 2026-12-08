@@ -1,11 +1,14 @@
 import React from 'react';
 import {
+  Clock,
   FileEdit,
   Inbox,
+  Layers,
   PanelLeft,
   PenSquare,
   Plus,
   RefreshCw,
+  Send,
   Settings,
   SlidersHorizontal,
   Sparkles,
@@ -72,6 +75,18 @@ export const Sidebar: React.FC<Props> = ({
       icon: <FileEdit size={16} strokeWidth={1.85} />,
       badge: counts.drafts > 0 ? counts.drafts : undefined,
       badgeAccent: counts.drafts > 0,
+    },
+    {
+      id: 'snoozed',
+      label: 'Snoozed',
+      icon: <Clock size={16} strokeWidth={1.85} />,
+      badge: counts.snoozed > 0 ? counts.snoozed : undefined,
+    },
+    {
+      id: 'scheduled',
+      label: 'Scheduled',
+      icon: <Send size={16} strokeWidth={1.85} />,
+      badge: counts.scheduled > 0 ? counts.scheduled : undefined,
     },
     {
       id: 'rules',
@@ -272,6 +287,45 @@ export const Sidebar: React.FC<Props> = ({
             </div>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {accounts.length > 1 && (
+              <button
+                onClick={() => onSelectAccount('all')}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '6px 8px',
+                  borderRadius: 'var(--radius-10)',
+                  border: 'none',
+                  background: activeAccountId === 'all' ? 'var(--fill-hover)' : 'transparent',
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  width: '100%',
+                }}
+              >
+                <span
+                  style={{
+                    width: 24,
+                    height: 24,
+                    borderRadius: 'var(--radius-full)',
+                    background: activeAccountId === 'all' ? 'var(--fill-primary)' : 'var(--border-default)',
+                    color: activeAccountId === 'all' ? 'var(--text-primary-inverse)' : 'var(--text-primary)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <Layers size={12} />
+                </span>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-primary)' }}>All inboxes</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    {accounts.length} mailboxes
+                  </div>
+                </div>
+              </button>
+            )}
             {accounts.map((acc) => {
               const isSelected = acc.id === activeAccountId;
               const initial = (acc.name || acc.email).slice(0, 1).toUpperCase();

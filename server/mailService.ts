@@ -1,9 +1,20 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
-import { db, indexMessageFts, type AccountRow, type MessageRow } from './db.ts';
+import { config } from './config.ts';
+import {
+  db,
+  indexMessageFts,
+  safeJsonParse,
+  type AccountRow,
+  type AttachmentRow,
+  type MessageRow,
+} from './db.ts';
 import { decryptSecret, encryptSecret } from './crypto.ts';
+import { buildIcsRsvpReply, parseIcsContent, type ParsedCalendarInvite } from './icsParser.ts';
 import { refreshOAuthAccessToken, type OAuthProvider } from './oauthService.ts';
 
 interface StoredSecret {
@@ -45,6 +56,77 @@ function formatFriendlyError(err: unknown, stage: 'IMAP' | 'SMTP' | 'API'): stri
   return `${stage} error: ${raw}`;
 }
 
+function sanitizeFilename(name: string): string {
+  const base = path.basename(name || 'attachment').replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_');
+  return base.slice(0, 120) || 'attachment';
+}
+
+export function saveAttachmentBuffer(params: {
+  accountId: string;
+  messageId?: string | null;
+  threadId?: string | null;
+  filename: string;
+  contentType: string;
+  content: Buffer;
+  contentId?: string | null;
+  isInline?: boolean;
+}): AttachmentRow {
+  const id = `att-${crypto.randomUUID().slice(0, 14)}`;
+  const safeName = sanitizeFilename(params.filename);
+  const dir = path.join(config.attachmentsDir, sanitizeFilename(params.accountId));
+  fs.mkdirSync(dir, { recursive: true });
+  const storagePath = path.join(dir, `${id}_${safeName}`);
+  fs.writeFileSync(storagePath, params.content);
+
+  const now = new Date().toISOString();
+  const cleanCid = params.contentId ? params.contentId.replace(/^<|>$/g, '').trim() : null;
+
+  db.prepare(`
+    INSERT INTO attachments (
+      id, message_id, thread_id, account_id, filename, content_type, size,
+      content_id, is_inline, storage_path, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    params.messageId || null,
+    params.threadId || null,
+    params.accountId,
+    params.filename || safeName,
+    params.contentType || 'application/octet-stream',
+    params.content.length,
+    cleanCid,
+    params.isInline ? 1 : 0,
+    storagePath,
+    now
+  );
+
+  return db.prepare('SELECT * FROM attachments WHERE id = ?').get(id) as unknown as AttachmentRow;
+}
+
+export function rewriteInlineCidUrls(
+  html: string | null,
+  cidMap: Map<string, string>
+): string | null {
+  if (!html || cidMap.size === 0) return html;
+  return html.replace(/cid:([^"'\s)>]+)/gi, (match, cid) => {
+    const clean = String(cid).replace(/^<|>$/g, '').trim();
+    const attId = cidMap.get(clean) || cidMap.get(clean.toLowerCase());
+    return attId ? `/api/attachments/${attId}/content` : match;
+  });
+}
+
+function parseListUnsubscribeHeader(raw: unknown): string | null {
+  if (!raw) return null;
+  const str = Array.isArray(raw) ? raw.join(', ') : String(raw);
+  const urls = Array.from(str.matchAll(/<([^>]+)>/g)).map((m) => m[1].trim());
+  const httpUrl = urls.find((u) => /^https?:\/\//i.test(u));
+  if (httpUrl) return httpUrl;
+  const mailto = urls.find((u) => /^mailto:/i.test(u));
+  if (mailto) return mailto;
+  if (/^https?:\/\//i.test(str.trim())) return str.trim();
+  return null;
+}
+
 async function resolveAccountAuth(account: AccountRow): Promise<{
   user: string;
   pass?: string;
@@ -79,10 +161,7 @@ async function resolveAccountAuth(account: AccountRow): Promise<{
     return { user, accessToken };
   }
 
-  if (!secret.password) {
-    throw new Error('Missing password for account.');
-  }
-  return { user, pass: secret.password };
+  return { user, pass: secret.password || '' };
 }
 
 function createImapClient(
@@ -111,13 +190,17 @@ function createSmtpTransport(
   secure: boolean,
   auth: { user: string; pass?: string; accessToken?: string }
 ) {
+  const isLocalHost = host === '127.0.0.1' || host === 'localhost';
   return nodemailer.createTransport({
     host,
     port,
     secure,
-    auth: auth.accessToken
-      ? { type: 'OAuth2', user: auth.user, accessToken: auth.accessToken }
-      : { user: auth.user, pass: auth.pass },
+    ...(isLocalHost && !secure ? { ignoreTLS: true } : {}),
+    ...(auth.accessToken
+      ? { auth: { type: 'OAuth2', user: auth.user, accessToken: auth.accessToken } }
+      : auth.pass
+        ? { auth: { user: auth.user, pass: auth.pass } }
+        : {}),
     connectionTimeout: 15000,
     greetingTimeout: 10000,
   });
@@ -193,10 +276,14 @@ function parseAddressList(raw: string | undefined): Array<{ name: string; email:
     .map(parseAddressString);
 }
 
-function decodeBase64Url(data: string | undefined): string {
-  if (!data) return '';
+function decodeBase64UrlBuffer(data: string | undefined): Buffer {
+  if (!data) return Buffer.alloc(0);
   const b64 = data.replace(/-/g, '+').replace(/_/g, '/');
-  return Buffer.from(b64, 'base64').toString('utf8');
+  return Buffer.from(b64, 'base64');
+}
+
+function decodeBase64Url(data: string | undefined): string {
+  return decodeBase64UrlBuffer(data).toString('utf8');
 }
 
 function stripHtml(html: string): string {
@@ -217,26 +304,51 @@ function stripHtml(html: string): string {
     .trim();
 }
 
-function extractGmailBody(payload: Record<string, unknown> | undefined): {
+interface GmailPartSpec {
+  mimeType: string;
+  filename: string;
+  attachmentId?: string;
+  data?: string;
+  size: number;
+  contentId?: string;
+  isInline: boolean;
+}
+
+function extractGmailParts(payload: Record<string, unknown> | undefined): {
   text: string;
   html: string | null;
-  attachments: Array<{ filename: string; contentType: string; size: number }>;
+  icsRaw: string | null;
+  attachmentParts: GmailPartSpec[];
 } {
   let text = '';
   let html: string | null = null;
-  const attachments: Array<{ filename: string; contentType: string; size: number }> = [];
+  let icsRaw: string | null = null;
+  const attachmentParts: GmailPartSpec[] = [];
 
   const walk = (part: Record<string, unknown> | undefined) => {
     if (!part) return;
-    const mimeType = String(part.mimeType || '');
+    const mimeType = String(part.mimeType || '').toLowerCase();
     const filename = String(part.filename || '');
-    const body = (part.body || {}) as { data?: string; size?: number };
+    const body = (part.body || {}) as { data?: string; attachmentId?: string; size?: number };
+    const headers = (part.headers || []) as Array<{ name: string; value: string }>;
+    const getH = (n: string) => headers.find((h) => h.name.toLowerCase() === n)?.value || '';
+    const contentId = getH('content-id').replace(/^<|>$/g, '').trim() || undefined;
+    const disposition = getH('content-disposition').toLowerCase();
+    const isInline = Boolean(contentId || disposition.startsWith('inline'));
 
-    if (filename) {
-      attachments.push({
-        filename,
-        contentType: mimeType || 'application/octet-stream',
+    if (mimeType === 'text/calendar' && body.data && !icsRaw) {
+      icsRaw = decodeBase64Url(body.data);
+    }
+
+    if (filename || (isInline && mimeType.startsWith('image/'))) {
+      attachmentParts.push({
+        mimeType: mimeType || 'application/octet-stream',
+        filename: filename || `inline_${contentId || 'image'}.${mimeType.split('/')[1] || 'png'}`,
+        attachmentId: body.attachmentId,
+        data: body.data,
         size: Number(body.size || 0),
+        contentId,
+        isInline: isInline && !filename.toLowerCase().endsWith('.ics'),
       });
     } else if (mimeType === 'text/plain' && body.data && !text) {
       text = decodeBase64Url(body.data);
@@ -252,7 +364,7 @@ function extractGmailBody(payload: Record<string, unknown> | undefined): {
 
   walk(payload);
   if (!text && html) text = stripHtml(html);
-  return { text: text.trim(), html, attachments };
+  return { text: text.trim(), html, icsRaw, attachmentParts };
 }
 
 async function syncGmailOAuthAccount(
@@ -318,6 +430,7 @@ async function syncGmailOAuthAccount(
       const from = parseAddressString(getH('From'));
       const toList = parseAddressList(getH('To'));
       const ccList = parseAddressList(getH('Cc'));
+      const listUnsubscribe = parseListUnsubscribeHeader(getH('List-Unsubscribe'));
       const sentAt = m.internalDate
         ? new Date(Number(m.internalDate)).toISOString()
         : new Date().toISOString();
@@ -332,7 +445,7 @@ async function syncGmailOAuthAccount(
       participantsMap.set(from.email, from);
       for (const r of toList) participantsMap.set(r.email, r);
 
-      const { text, html, attachments } = extractGmailBody(m.payload);
+      const { text, html: rawHtml, icsRaw, attachmentParts } = extractGmailParts(m.payload);
       const bodyText = text || m.snippet || '';
       if (sentAt >= latestDate) {
         latestDate = sentAt;
@@ -342,7 +455,6 @@ async function syncGmailOAuthAccount(
       const localMsgId = `gmail-msg-${m.id}`;
       const existingMsg = db.prepare('SELECT id FROM messages WHERE id = ?').get(localMsgId);
       if (!existingMsg) {
-        // Ensure thread exists before inserting message
         const existingThread = db.prepare('SELECT id FROM threads WHERE id = ?').get(localThreadId);
         if (!existingThread) {
           db.prepare(`
@@ -364,12 +476,62 @@ async function syncGmailOAuthAccount(
           );
         }
 
+        // Download & persist attachments (up to 10MB each)
+        const cidMap = new Map<string, string>();
+        let parsedInvite: ParsedCalendarInvite | null = icsRaw ? parseIcsContent(icsRaw) : null;
+        const attMeta: Array<{ filename: string; contentType: string; size: number }> = [];
+
+        for (const ap of attachmentParts.slice(0, 10)) {
+          if (ap.size > 10 * 1024 * 1024) continue;
+          let buf: Buffer | null = null;
+          if (ap.data) {
+            buf = decodeBase64UrlBuffer(ap.data);
+          } else if (ap.attachmentId) {
+            try {
+              const aRes = await fetch(
+                `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(m.id)}/attachments/${encodeURIComponent(ap.attachmentId)}`,
+                { headers: { Authorization: `Bearer ${accessToken}` } }
+              );
+              if (aRes.ok) {
+                const aData = (await aRes.json()) as { data?: string };
+                if (aData.data) buf = decodeBase64UrlBuffer(aData.data);
+              }
+            } catch {
+              // skip failed attachment download
+            }
+          }
+          if (buf && buf.length > 0) {
+            if (!parsedInvite && (ap.mimeType.includes('calendar') || ap.filename.toLowerCase().endsWith('.ics'))) {
+              parsedInvite = parseIcsContent(buf.toString('utf8'));
+            }
+            const saved = saveAttachmentBuffer({
+              accountId: account.id,
+              messageId: localMsgId,
+              threadId: localThreadId,
+              filename: ap.filename,
+              contentType: ap.mimeType,
+              content: buf,
+              contentId: ap.contentId,
+              isInline: ap.isInline,
+            });
+            if (ap.contentId) {
+              cidMap.set(ap.contentId, saved.id);
+              cidMap.set(ap.contentId.toLowerCase(), saved.id);
+            }
+            if (!ap.isInline) {
+              attMeta.push({ filename: ap.filename, contentType: ap.mimeType, size: buf.length });
+            }
+          }
+        }
+
+        const html = rewriteInlineCidUrls(rawHtml, cidMap);
+
         db.prepare(`
           INSERT INTO messages (
             id, thread_id, account_id, message_id_header, in_reply_to,
             from_name, from_email, to_json, cc_json, subject, body_text, body_html,
-            sent_at, is_from_me, attachments_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            list_unsubscribe, calendar_invite_json, sent_at, is_from_me, attachments_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           localMsgId,
           localThreadId,
@@ -383,9 +545,11 @@ async function syncGmailOAuthAccount(
           msgSubject,
           bodyText.slice(0, 40000),
           html ? html.slice(0, 400000) : null,
+          listUnsubscribe,
+          parsedInvite ? JSON.stringify(parsedInvite) : null,
           sentAt,
           isFromMe ? 1 : 0,
-          JSON.stringify(attachments)
+          JSON.stringify(attMeta)
         );
 
         indexMessageFts({
@@ -451,10 +615,7 @@ async function syncOutlookOAuthAccount(
     `$select=id,conversationId,internetMessageId,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments`;
 
   const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      Prefer: 'outlook.body-content-type="text"',
-    },
+    headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!res.ok) {
     throw new Error(`Microsoft Graph error (${res.status}): ${await res.text()}`);
@@ -474,10 +635,11 @@ async function syncOutlookOAuthAccount(
       receivedDateTime?: string;
       isRead?: boolean;
       flag?: { flagStatus?: string };
+      hasAttachments?: boolean;
     }>;
   };
 
-  const items = (data.value || []).reverse(); // chronological
+  const items = (data.value || []).reverse();
   const newThreadIds = new Set<string>();
   let syncedCount = 0;
 
@@ -501,18 +663,16 @@ async function syncOutlookOAuthAccount(
       email: (r.emailAddress?.address || '').toLowerCase(),
     }));
 
-    const rawBody = m.body?.content || m.bodyPreview || '';
-    const bodyText = m.body?.contentType === 'html' ? stripHtml(rawBody) : rawBody.trim();
+    const isHtml = m.body?.contentType?.toLowerCase() === 'html';
+    let bodyHtml = isHtml ? m.body?.content || null : null;
+    const bodyText = isHtml ? stripHtml(bodyHtml || '') : (m.body?.content || m.bodyPreview || '').trim();
     const sentAt = m.receivedDateTime || new Date().toISOString();
     const isFromMe = fromEmail === account.email.toLowerCase();
     const isUnread = m.isRead === false;
     const isStarred = m.flag?.flagStatus === 'flagged';
     const snippet = (m.bodyPreview || bodyText).replace(/\s+/g, ' ').trim().slice(0, 140);
 
-    const existingThread = db.prepare('SELECT id, participants_json FROM threads WHERE id = ?').get(localThreadId) as
-      | { id: string; participants_json: string }
-      | undefined;
-
+    const existingThread = db.prepare('SELECT id FROM threads WHERE id = ?').get(localThreadId);
     if (!existingThread) {
       const participants = [{ name: fromName, email: fromEmail }, ...toList].filter(
         (p, idx, arr) => arr.findIndex((x) => x.email === p.email) === idx
@@ -547,12 +707,66 @@ async function syncOutlookOAuthAccount(
       `).run(sentAt, snippet, sentAt, sentAt, isUnread ? 1 : 0, isStarred ? 1 : 0, localThreadId);
     }
 
+    const cidMap = new Map<string, string>();
+    let parsedInvite: ParsedCalendarInvite | null = null;
+    const attMeta: Array<{ filename: string; contentType: string; size: number }> = [];
+
+    if (m.hasAttachments) {
+      try {
+        const aRes = await fetch(`https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(m.id)}/attachments`, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (aRes.ok) {
+          const aData = (await aRes.json()) as {
+            value?: Array<{
+              name?: string;
+              contentType?: string;
+              contentBytes?: string;
+              contentId?: string;
+              isInline?: boolean;
+              size?: number;
+            }>;
+          };
+          for (const att of (aData.value || []).slice(0, 10)) {
+            if (!att.contentBytes || (att.size || 0) > 10 * 1024 * 1024) continue;
+            const buf = Buffer.from(att.contentBytes, 'base64');
+            const fname = att.name || 'attachment';
+            const ctype = att.contentType || 'application/octet-stream';
+            if (!parsedInvite && (ctype.includes('calendar') || fname.toLowerCase().endsWith('.ics'))) {
+              parsedInvite = parseIcsContent(buf.toString('utf8'));
+            }
+            const saved = saveAttachmentBuffer({
+              accountId: account.id,
+              messageId: localMsgId,
+              threadId: localThreadId,
+              filename: fname,
+              contentType: ctype,
+              content: buf,
+              contentId: att.contentId,
+              isInline: Boolean(att.isInline),
+            });
+            if (att.contentId) {
+              cidMap.set(att.contentId, saved.id);
+              cidMap.set(att.contentId.toLowerCase(), saved.id);
+            }
+            if (!att.isInline) {
+              attMeta.push({ filename: fname, contentType: ctype, size: buf.length });
+            }
+          }
+        }
+      } catch {
+        // non-blocking
+      }
+    }
+
+    bodyHtml = rewriteInlineCidUrls(bodyHtml, cidMap);
+
     db.prepare(`
       INSERT INTO messages (
         id, thread_id, account_id, message_id_header,
-        from_name, from_email, to_json, cc_json, subject, body_text,
-        sent_at, is_from_me, attachments_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')
+        from_name, from_email, to_json, cc_json, subject, body_text, body_html,
+        calendar_invite_json, sent_at, is_from_me, attachments_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       localMsgId,
       localThreadId,
@@ -563,9 +777,12 @@ async function syncOutlookOAuthAccount(
       JSON.stringify(toList),
       JSON.stringify(ccList),
       subject,
-      bodyText.slice(0, 30000),
+      bodyText.slice(0, 40000),
+      bodyHtml ? bodyHtml.slice(0, 400000) : null,
+      parsedInvite ? JSON.stringify(parsedInvite) : null,
       sentAt,
-      isFromMe ? 1 : 0
+      isFromMe ? 1 : 0,
+      JSON.stringify(attMeta)
     );
 
     indexMessageFts({
@@ -676,24 +893,20 @@ async function syncImapMessages(
             : []
           ).map((v) => ({ name: v.name || (v.address || '').split('@')[0], email: (v.address || '').toLowerCase() }));
 
+          const listUnsubscribe = parseListUnsubscribeHeader(parsed.headers?.get('list-unsubscribe'));
+
           const bodyText = (
             parsed.text ||
             (typeof parsed.html === 'string' ? stripHtml(parsed.html) : '') ||
             ''
           ).trim();
-          const bodyHtml = typeof parsed.html === 'string' ? parsed.html : null;
+          let bodyHtml = typeof parsed.html === 'string' ? parsed.html : null;
           const sentAt = (parsed.date || new Date()).toISOString();
           const messageIdHeader = parsed.messageId || null;
           const inReplyTo = parsed.inReplyTo || null;
           const isFromMe = fromEmail === account.email.toLowerCase();
           const isUnread = !(msg.flags && msg.flags.has('\\Seen'));
           const isStarred = Boolean(msg.flags && msg.flags.has('\\Flagged'));
-
-          const attachments = (parsed.attachments || []).map((a) => ({
-            filename: a.filename || 'attachment',
-            contentType: a.contentType || 'application/octet-stream',
-            size: a.size || 0,
-          }));
 
           let threadId: string | null = null;
           if (inReplyTo) {
@@ -749,12 +962,50 @@ async function syncImapMessages(
             `).run(sentAt, snippet, sentAt, sentAt, isUnread ? 1 : 0, isStarred ? 1 : 0, threadId);
           }
 
+          // Save real attachment payloads & rewrite cid: inline image URLs
+          const cidMap = new Map<string, string>();
+          let parsedInvite: ParsedCalendarInvite | null = null;
+          const attMeta: Array<{ filename: string; contentType: string; size: number }> = [];
+
+          for (const a of (parsed.attachments || []).slice(0, 12)) {
+            const fname = a.filename || 'attachment';
+            const ctype = a.contentType || 'application/octet-stream';
+            const buf = Buffer.isBuffer(a.content) ? a.content : Buffer.from(a.content || '');
+            if (buf.length === 0 || buf.length > 10 * 1024 * 1024) continue;
+
+            if (!parsedInvite && (ctype.toLowerCase().includes('calendar') || fname.toLowerCase().endsWith('.ics'))) {
+              parsedInvite = parseIcsContent(buf.toString('utf8'));
+            }
+
+            const isInline = Boolean(a.contentDisposition === 'inline' || a.cid);
+            const saved = saveAttachmentBuffer({
+              accountId: account.id,
+              messageId: msgId,
+              threadId,
+              filename: fname,
+              contentType: ctype,
+              content: buf,
+              contentId: a.cid || null,
+              isInline: isInline && !fname.toLowerCase().endsWith('.ics'),
+            });
+            if (a.cid) {
+              const cleanCid = a.cid.replace(/^<|>$/g, '').trim();
+              cidMap.set(cleanCid, saved.id);
+              cidMap.set(cleanCid.toLowerCase(), saved.id);
+            }
+            if (!saved.is_inline) {
+              attMeta.push({ filename: fname, contentType: ctype, size: buf.length });
+            }
+          }
+
+          bodyHtml = rewriteInlineCidUrls(bodyHtml, cidMap);
+
           db.prepare(`
             INSERT INTO messages (
               id, thread_id, account_id, external_uid, message_id_header, in_reply_to,
               from_name, from_email, to_json, cc_json, subject, body_text, body_html,
-              sent_at, is_from_me, attachments_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              list_unsubscribe, calendar_invite_json, sent_at, is_from_me, attachments_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
             msgId,
             threadId,
@@ -769,9 +1020,11 @@ async function syncImapMessages(
             subject,
             bodyText.slice(0, 40000),
             bodyHtml ? bodyHtml.slice(0, 400000) : null,
+            listUnsubscribe,
+            parsedInvite ? JSON.stringify(parsedInvite) : null,
             sentAt,
             isFromMe ? 1 : 0,
-            JSON.stringify(attachments)
+            JSON.stringify(attMeta)
           );
 
           indexMessageFts({
@@ -798,37 +1051,128 @@ async function syncImapMessages(
   return { syncedCount, newThreads: Array.from(newThreadIds) };
 }
 
+function buildMimeWithAttachments(params: {
+  from: string;
+  to: string;
+  cc?: string;
+  bcc?: string;
+  subject: string;
+  bodyText: string;
+  bodyHtml?: string | null;
+  inReplyTo?: string;
+  attachments: AttachmentRow[];
+}): string {
+  const boundary = `tiiny_${crypto.randomBytes(10).toString('hex')}`;
+  const headers = [
+    `From: ${params.from}`,
+    `To: ${params.to}`,
+    ...(params.cc ? [`Cc: ${params.cc}`] : []),
+    ...(params.bcc ? [`Bcc: ${params.bcc}`] : []),
+    `Subject: ${params.subject}`,
+    ...(params.inReplyTo ? [`In-Reply-To: ${params.inReplyTo}`, `References: ${params.inReplyTo}`] : []),
+    'MIME-Version: 1.0',
+  ];
+
+  if (params.attachments.length === 0 && !params.bodyHtml) {
+    return [...headers, 'Content-Type: text/plain; charset="UTF-8"', '', params.bodyText].join('\r\n');
+  }
+
+  const parts: string[] = [];
+  if (params.bodyHtml) {
+    const altBoundary = `alt_${crypto.randomBytes(8).toString('hex')}`;
+    parts.push(
+      [
+        `--${boundary}`,
+        `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+        '',
+        `--${altBoundary}`,
+        'Content-Type: text/plain; charset="UTF-8"',
+        '',
+        params.bodyText,
+        `--${altBoundary}`,
+        'Content-Type: text/html; charset="UTF-8"',
+        '',
+        params.bodyHtml,
+        `--${altBoundary}--`,
+      ].join('\r\n')
+    );
+  } else {
+    parts.push(
+      [`--${boundary}`, 'Content-Type: text/plain; charset="UTF-8"', '', params.bodyText].join('\r\n')
+    );
+  }
+
+  for (const att of params.attachments) {
+    if (!fs.existsSync(att.storage_path)) continue;
+    const b64 = fs.readFileSync(att.storage_path).toString('base64');
+    parts.push(
+      [
+        `--${boundary}`,
+        `Content-Type: ${att.content_type}; name="${att.filename}"`,
+        `Content-Disposition: attachment; filename="${att.filename}"`,
+        'Content-Transfer-Encoding: base64',
+        '',
+        b64,
+      ].join('\r\n')
+    );
+  }
+
+  return [
+    ...headers,
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    '',
+    ...parts,
+    `--${boundary}--`,
+  ].join('\r\n');
+}
+
 export async function sendEmailMessage(params: {
   accountId: string;
   to: Array<{ name?: string; email: string }>;
   cc?: Array<{ name?: string; email: string }>;
+  bcc?: Array<{ name?: string; email: string }>;
   subject: string;
   bodyText: string;
-  threadId?: string;
-  inReplyTo?: string;
+  bodyHtml?: string | null;
+  threadId?: string | null;
+  inReplyTo?: string | null;
+  attachmentIds?: string[];
+  remindIfNoReplyDays?: number | null;
 }): Promise<{ threadId: string; messageId: string }> {
   const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(params.accountId) as unknown as AccountRow | undefined;
   if (!account) throw new Error('Account not found');
 
+  const attachmentRows: AttachmentRow[] = [];
+  for (const aid of params.attachmentIds || []) {
+    const row = db.prepare('SELECT * FROM attachments WHERE id = ?').get(aid) as unknown as AttachmentRow | undefined;
+    if (row && fs.existsSync(row.storage_path)) attachmentRows.push(row);
+  }
+
   const auth = await resolveAccountAuth(account);
   let messageIdHeader = `<${crypto.randomUUID()}@tiiny.mail>`;
 
+  const fromStr = account.name ? `"${account.name}" <${account.email}>` : account.email;
+  const toStr = params.to.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', ');
+  const ccStr = params.cc?.length
+    ? params.cc.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', ')
+    : undefined;
+  const bccStr = params.bcc?.length
+    ? params.bcc.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', ')
+    : undefined;
+
   if (account.auth_type === 'oauth2' && account.provider === 'gmail' && auth.accessToken) {
-    const toHeader = params.to.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', ');
-    const ccHeader = params.cc?.length
-      ? params.cc.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', ')
-      : '';
-    const rawLines = [
-      `From: ${account.name ? `"${account.name}" <${account.email}>` : account.email}`,
-      `To: ${toHeader}`,
-      ...(ccHeader ? [`Cc: ${ccHeader}`] : []),
-      `Subject: ${params.subject}`,
-      ...(params.inReplyTo ? [`In-Reply-To: ${params.inReplyTo}`, `References: ${params.inReplyTo}`] : []),
-      'Content-Type: text/plain; charset="UTF-8"',
-      '',
-      params.bodyText,
-    ];
-    const encodedRaw = Buffer.from(rawLines.join('\r\n'), 'utf8')
+    const rawMime = buildMimeWithAttachments({
+      from: fromStr,
+      to: toStr,
+      cc: ccStr,
+      bcc: bccStr,
+      subject: params.subject,
+      bodyText: params.bodyText,
+      bodyHtml: params.bodyHtml,
+      inReplyTo: params.inReplyTo || undefined,
+      attachments: attachmentRows,
+    });
+    const encodedRaw = Buffer.from(rawMime, 'utf8')
       .toString('base64')
       .replace(/\+/g, '-')
       .replace(/\//g, '_')
@@ -855,6 +1199,13 @@ export async function sendEmailMessage(params: {
     const sentData = (await sendRes.json()) as { id?: string };
     if (sentData.id) messageIdHeader = sentData.id;
   } else if (account.auth_type === 'oauth2' && account.provider === 'outlook' && auth.accessToken) {
+    const graphAttachments = attachmentRows.map((a) => ({
+      '@odata.type': '#microsoft.graph.fileAttachment',
+      name: a.filename,
+      contentType: a.content_type,
+      contentBytes: fs.readFileSync(a.storage_path).toString('base64'),
+    }));
+
     const sendRes = await fetch('https://graph.microsoft.com/v1.0/me/sendMail', {
       method: 'POST',
       headers: {
@@ -864,11 +1215,18 @@ export async function sendEmailMessage(params: {
       body: JSON.stringify({
         message: {
           subject: params.subject,
-          body: { contentType: 'Text', content: params.bodyText },
+          body: {
+            contentType: params.bodyHtml ? 'HTML' : 'Text',
+            content: params.bodyHtml || params.bodyText,
+          },
           toRecipients: params.to.map((r) => ({ emailAddress: { address: r.email, name: r.name } })),
           ...(params.cc?.length
             ? { ccRecipients: params.cc.map((r) => ({ emailAddress: { address: r.email, name: r.name } })) }
             : {}),
+          ...(params.bcc?.length
+            ? { bccRecipients: params.bcc.map((r) => ({ emailAddress: { address: r.email, name: r.name } })) }
+            : {}),
+          ...(graphAttachments.length > 0 ? { attachments: graphAttachments } : {}),
         },
         saveToSentItems: true,
       }),
@@ -880,15 +1238,20 @@ export async function sendEmailMessage(params: {
     if (!account.smtp_host) throw new Error('Account is missing SMTP host configuration.');
     const transport = createSmtpTransport(account.smtp_host, account.smtp_port, Boolean(account.smtp_secure), auth);
     const info = await transport.sendMail({
-      from: account.name ? `"${account.name}" <${account.email}>` : account.email,
-      to: params.to.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', '),
-      cc: params.cc?.length
-        ? params.cc.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', ')
-        : undefined,
+      from: fromStr,
+      to: toStr,
+      cc: ccStr,
+      bcc: bccStr,
       subject: params.subject,
       text: params.bodyText,
-      inReplyTo: params.inReplyTo,
+      html: params.bodyHtml || undefined,
+      inReplyTo: params.inReplyTo || undefined,
       references: params.inReplyTo ? [params.inReplyTo] : undefined,
+      attachments: attachmentRows.map((a) => ({
+        filename: a.filename,
+        path: a.storage_path,
+        contentType: a.content_type,
+      })),
     });
     if (info.messageId) messageIdHeader = info.messageId;
   }
@@ -902,19 +1265,30 @@ export async function sendEmailMessage(params: {
     name: r.name || r.email.split('@')[0],
     email: r.email.toLowerCase(),
   }));
+  const normalizedBcc = (params.bcc || []).map((r) => ({
+    name: r.name || r.email.split('@')[0],
+    email: r.email.toLowerCase(),
+  }));
 
-  let threadId = params.threadId;
+  const remindAt =
+    params.remindIfNoReplyDays && params.remindIfNoReplyDays > 0
+      ? new Date(Date.now() + params.remindIfNoReplyDays * 24 * 3600 * 1000).toISOString()
+      : null;
+
+  let threadId = params.threadId || null;
   const snippet = params.bodyText.replace(/\s+/g, ' ').trim().slice(0, 140);
 
   if (!threadId) {
     threadId = `thr-${crypto.randomUUID()}`;
-    const participants = [{ name: account.name, email: account.email }, ...normalizedTo];
+    const participants = [{ name: account.name, email: account.email }, ...normalizedTo, ...normalizedCc].filter(
+      (p, idx, arr) => arr.findIndex((x) => x.email === p.email) === idx
+    );
     db.prepare(`
       INSERT INTO threads (
         id, account_id, subject, participants_json, snippet, last_message_at,
         message_count, is_unread, is_starred, is_archived, is_sent_only,
-        ai_triaged, ai_category, ai_urgency, ai_needs_reply, ai_summary
-      ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 1, 1, 'waiting', 'normal', 0, ?)
+        remind_if_no_reply_at, ai_triaged, ai_category, ai_urgency, ai_needs_reply, ai_summary
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 1, ?, 1, 'waiting', 'normal', 0, ?)
     `).run(
       threadId,
       account.id,
@@ -922,6 +1296,7 @@ export async function sendEmailMessage(params: {
       JSON.stringify(participants),
       snippet,
       now,
+      remindAt,
       `Sent to ${normalizedTo[0]?.name || normalizedTo[0]?.email}: ${snippet.slice(0, 80)}`
     );
   } else {
@@ -933,18 +1308,25 @@ export async function sendEmailMessage(params: {
           is_unread = 0,
           ai_needs_reply = 0,
           ai_draft = NULL,
+          remind_if_no_reply_at = COALESCE(?, remind_if_no_reply_at),
           ai_category = CASE WHEN ai_category = 'priority' THEN 'waiting' ELSE ai_category END
       WHERE id = ?
-    `).run(snippet, now, threadId);
+    `).run(snippet, now, remindAt, threadId);
   }
 
   const msgId = `msg-${crypto.randomUUID()}`;
+  const attMeta = attachmentRows.map((a) => ({
+    filename: a.filename,
+    contentType: a.content_type,
+    size: a.size,
+  }));
+
   db.prepare(`
     INSERT INTO messages (
       id, thread_id, account_id, message_id_header, in_reply_to,
-      from_name, from_email, to_json, cc_json, subject, body_text,
+      from_name, from_email, to_json, cc_json, bcc_json, subject, body_text, body_html,
       sent_at, is_from_me, attachments_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]')
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
   `).run(
     msgId,
     threadId,
@@ -955,10 +1337,18 @@ export async function sendEmailMessage(params: {
     account.email,
     JSON.stringify(normalizedTo),
     JSON.stringify(normalizedCc),
+    JSON.stringify(normalizedBcc),
     params.subject,
     params.bodyText,
-    now
+    params.bodyHtml || null,
+    now,
+    JSON.stringify(attMeta)
   );
+
+  // Bind uploaded attachments to this sent message & thread
+  for (const att of attachmentRows) {
+    db.prepare('UPDATE attachments SET message_id = ?, thread_id = ? WHERE id = ?').run(msgId, threadId, att.id);
+  }
 
   indexMessageFts({
     id: msgId,
@@ -975,10 +1365,65 @@ export async function sendEmailMessage(params: {
   return { threadId, messageId: msgId };
 }
 
+export async function respondToCalendarInvite(params: {
+  threadId: string;
+  messageId: string;
+  status: 'accepted' | 'tentative' | 'declined';
+}): Promise<ParsedCalendarInvite> {
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(params.messageId) as unknown as
+    | MessageRow
+    | undefined;
+  if (!msg) throw new Error('Message not found');
+  const invite = safeJsonParse<ParsedCalendarInvite | null>(msg.calendar_invite_json, null);
+  if (!invite) throw new Error('No calendar invitation found on this message');
+
+  const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(msg.account_id) as unknown as
+    | AccountRow
+    | undefined;
+  if (!account) throw new Error('Account not found');
+
+  const updated: ParsedCalendarInvite = { ...invite, rsvpStatus: params.status };
+  db.prepare('UPDATE messages SET calendar_invite_json = ? WHERE id = ?').run(JSON.stringify(updated), msg.id);
+
+  // Send standard RSVP reply to organizer if organizer email is available
+  const recipientEmail = invite.organizerEmail || msg.from_email;
+  if (recipientEmail && recipientEmail.toLowerCase() !== account.email.toLowerCase()) {
+    const icsReply = buildIcsRsvpReply({
+      invite: updated,
+      attendeeEmail: account.email,
+      attendeeName: account.name,
+      status: params.status,
+    });
+    const att = saveAttachmentBuffer({
+      accountId: account.id,
+      filename: 'invite.ics',
+      contentType: 'text/calendar; method=REPLY',
+      content: Buffer.from(icsReply, 'utf8'),
+    });
+    const statusLabel =
+      params.status === 'accepted' ? 'Accepted' : params.status === 'tentative' ? 'Tentative' : 'Declined';
+    try {
+      await sendEmailMessage({
+        accountId: account.id,
+        to: [{ name: invite.organizerName, email: recipientEmail }],
+        subject: `${statusLabel}: ${invite.summary}`,
+        bodyText: `${account.name} has ${params.status} your invitation to "${invite.summary}".`,
+        threadId: params.threadId,
+        inReplyTo: msg.message_id_header,
+        attachmentIds: [att.id],
+      });
+    } catch (err) {
+      console.warn('[Calendar RSVP send warning]', err instanceof Error ? err.message : err);
+    }
+  }
+
+  return updated;
+}
+
 export async function syncThreadFlagToServerIfEnabled(
   accountId: string,
   threadId: string,
-  action: { read?: boolean; starred?: boolean; archived?: boolean }
+  action: { read?: boolean; starred?: boolean; archived?: boolean; trashed?: boolean }
 ): Promise<void> {
   const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId) as unknown as AccountRow | undefined;
   if (!account || !account.two_way_sync) {
@@ -992,6 +1437,13 @@ export async function syncThreadFlagToServerIfEnabled(
       const prefix = `gmail-${account.id}-`;
       if (!threadId.startsWith(prefix)) return;
       const gmailThreadId = threadId.slice(prefix.length);
+      if (action.trashed === true) {
+        await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(gmailThreadId)}/trash`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${auth.accessToken}` },
+        });
+        return;
+      }
       const addLabelIds: string[] = [];
       const removeLabelIds: string[] = [];
       if (action.read === true) removeLabelIds.push('UNREAD');
@@ -1033,7 +1485,16 @@ export async function syncThreadFlagToServerIfEnabled(
             body: JSON.stringify(patch),
           });
         }
-        if (action.archived === true) {
+        if (action.trashed === true) {
+          await fetch(`https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(graphId)}/move`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${auth.accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ destinationId: 'deleteditems' }),
+          });
+        } else if (action.archived === true) {
           await fetch(`https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(graphId)}/move`, {
             method: 'POST',
             headers: {
@@ -1063,6 +1524,7 @@ export async function syncThreadFlagToServerIfEnabled(
         if (action.read === false) await client.messageFlagsRemove(uids, ['\\Seen'], { uid: true });
         if (action.starred === true) await client.messageFlagsAdd(uids, ['\\Flagged'], { uid: true });
         if (action.starred === false) await client.messageFlagsRemove(uids, ['\\Flagged'], { uid: true });
+        if (action.trashed === true) await client.messageFlagsAdd(uids, ['\\Deleted'], { uid: true });
       } finally {
         lock.release();
       }

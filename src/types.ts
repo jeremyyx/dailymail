@@ -1,5 +1,15 @@
-export type NavSection = 'today' | 'inbox' | 'drafts' | 'rules' | 'settings';
-export type InboxSplit = 'priority' | 'waiting' | 'fyi' | 'digest' | 'all' | 'starred' | 'sent' | 'archived';
+export type NavSection = 'today' | 'inbox' | 'drafts' | 'snoozed' | 'scheduled' | 'rules' | 'settings';
+export type InboxSplit =
+  | 'priority'
+  | 'waiting'
+  | 'fyi'
+  | 'digest'
+  | 'all'
+  | 'starred'
+  | 'sent'
+  | 'archived'
+  | 'trash'
+  | 'spam';
 
 export interface ProviderPreset {
   id: string;
@@ -80,6 +90,34 @@ export interface MatchedRule {
   action: string;
 }
 
+export interface MailAttachment {
+  id: string;
+  messageId: string | null;
+  threadId: string | null;
+  filename: string;
+  contentType: string;
+  size: number;
+  contentId: string | null;
+  isInline: boolean;
+  aiSummary: string | null;
+  downloadUrl: string | null;
+}
+
+export interface CalendarInvite {
+  uid: string;
+  summary: string;
+  start: string;
+  end?: string;
+  location?: string;
+  organizerName?: string;
+  organizerEmail?: string;
+  attendees: Array<{ name?: string; email: string; status?: string }>;
+  description?: string;
+  meetingUrl?: string;
+  method?: string;
+  rsvpStatus?: 'accepted' | 'tentative' | 'declined' | 'pending';
+}
+
 export interface MailThread {
   id: string;
   accountId: string;
@@ -91,8 +129,14 @@ export interface MailThread {
   isUnread: boolean;
   isStarred: boolean;
   isArchived: boolean;
+  isTrashed: boolean;
+  isSpam: boolean;
+  unsubscribed: boolean;
   isSentOnly: boolean;
   snoozedUntil: string | null;
+  remindIfNoReplyAt: string | null;
+  hasAttachments: boolean;
+  hasCalendarInvite: boolean;
   aiTriaged: boolean;
   aiCategory: 'priority' | 'waiting' | 'fyi' | 'digest';
   aiUrgency: 'high' | 'normal' | 'low';
@@ -119,12 +163,15 @@ export interface MailMessage {
   fromEmail: string;
   to: Array<{ name: string; email: string }>;
   cc: Array<{ name: string; email: string }>;
+  bcc: Array<{ name: string; email: string }>;
   subject: string;
   bodyText: string;
   bodyHtml: string | null;
+  listUnsubscribe: string | null;
+  calendarInvite: CalendarInvite | null;
   sentAt: string;
   isFromMe: boolean;
-  attachments: Array<{ filename: string; contentType: string; size: number }>;
+  attachments: MailAttachment[];
 }
 
 export interface ThreadCounts {
@@ -137,6 +184,55 @@ export interface ThreadCounts {
   drafts: number;
   starred: number;
   untriaged: number;
+  snoozed: number;
+  scheduled: number;
+  trash: number;
+  spam: number;
+}
+
+export interface ScheduledSend {
+  id: string;
+  accountId: string;
+  threadId: string | null;
+  inReplyTo: string | null;
+  to: Array<{ name?: string; email: string }>;
+  cc: Array<{ name?: string; email: string }>;
+  bcc: Array<{ name?: string; email: string }>;
+  subject: string;
+  bodyText: string;
+  bodyHtml: string | null;
+  attachmentIds: string[];
+  sendAt: string;
+  isUndoWindow: boolean;
+  remindIfNoReplyDays: number | null;
+  status: string;
+  error: string | null;
+  createdAt: string;
+}
+
+export interface ContactItem {
+  name: string;
+  email: string;
+  count: number;
+  lastSeen: string;
+}
+
+export interface SenderPreference {
+  id: string;
+  emailOrDomain: string;
+  matchType: 'email' | 'domain';
+  forcedCategory: 'priority' | 'fyi' | 'digest' | 'spam' | null;
+  isVip: boolean;
+  isMuted: boolean;
+  updatedAt: string;
+}
+
+export interface ReplySnippet {
+  id: string;
+  shortcut: string;
+  title: string;
+  content: string;
+  createdAt: string;
 }
 
 export interface AiRule {
@@ -160,6 +256,9 @@ export interface PersonalProfile {
   learnFromSent: boolean;
   autoDraftEnabled: boolean;
   autoTriageEnabled: boolean;
+  summaryLanguage: 'auto' | 'en' | 'zh';
+  undoSendSeconds: number;
+  autoSyncIntervalSec: number;
   theme: 'system' | 'light' | 'dark';
 }
 
