@@ -1,0 +1,1075 @@
+import crypto from 'node:crypto';
+import { ImapFlow } from 'imapflow';
+import { simpleParser } from 'mailparser';
+import nodemailer from 'nodemailer';
+import { db, indexMessageFts, type AccountRow, type MessageRow } from './db.ts';
+import { decryptSecret, encryptSecret } from './crypto.ts';
+import { refreshOAuthAccessToken, type OAuthProvider } from './oauthService.ts';
+
+interface StoredSecret {
+  password?: string;
+  accessToken?: string;
+  refreshToken?: string;
+  expiresAt?: number;
+}
+
+export interface ConnectionTestInput {
+  email: string;
+  username?: string;
+  password: string;
+  imapHost: string;
+  imapPort: number;
+  imapSecure: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+}
+
+function formatFriendlyError(err: unknown, stage: 'IMAP' | 'SMTP' | 'API'): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('invalid credentials') ||
+    lower.includes('authentication failed') ||
+    lower.includes('535') ||
+    lower.includes('login')
+  ) {
+    return `${stage} authentication failed. For Gmail, iCloud, Yahoo, or QQ, please use an App Password (not your regular login password).`;
+  }
+  if (lower.includes('enotfound') || lower.includes('getaddrinfo')) {
+    return `${stage} server host could not be found. Double-check the hostname.`;
+  }
+  if (lower.includes('etimedout') || lower.includes('econnrefused') || lower.includes('timeout')) {
+    return `Could not reach the ${stage} server on that port. Check host, port, and TLS setting.`;
+  }
+  return `${stage} error: ${raw}`;
+}
+
+async function resolveAccountAuth(account: AccountRow): Promise<{
+  user: string;
+  pass?: string;
+  accessToken?: string;
+}> {
+  const secret = decryptSecret<StoredSecret>(account.encrypted_secret);
+  if (!secret) {
+    throw new Error('Stored credentials could not be decrypted. Please reconnect this account.');
+  }
+  const user = account.username || account.email;
+
+  if (account.auth_type === 'oauth2') {
+    let accessToken = secret.accessToken;
+    if (
+      secret.refreshToken &&
+      (!accessToken || !secret.expiresAt || secret.expiresAt < Date.now() + 60_000) &&
+      (account.provider === 'gmail' || account.provider === 'outlook')
+    ) {
+      const refreshed = await refreshOAuthAccessToken(account.provider as OAuthProvider, secret.refreshToken);
+      accessToken = refreshed.accessToken;
+      const updated = encryptSecret({
+        ...secret,
+        accessToken: refreshed.accessToken,
+        refreshToken: refreshed.refreshToken || secret.refreshToken,
+        expiresAt: refreshed.expiresAt,
+      });
+      db.prepare('UPDATE accounts SET encrypted_secret = ? WHERE id = ?').run(updated, account.id);
+    }
+    if (!accessToken) {
+      throw new Error('OAuth session expired. Please reconnect this account.');
+    }
+    return { user, accessToken };
+  }
+
+  if (!secret.password) {
+    throw new Error('Missing password for account.');
+  }
+  return { user, pass: secret.password };
+}
+
+function createImapClient(
+  host: string,
+  port: number,
+  secure: boolean,
+  auth: { user: string; pass?: string; accessToken?: string }
+) {
+  return new ImapFlow({
+    host,
+    port,
+    secure,
+    auth: auth.accessToken
+      ? { user: auth.user, accessToken: auth.accessToken }
+      : { user: auth.user, pass: auth.pass },
+    logger: false,
+    connectionTimeout: 15000,
+    greetingTimeout: 10000,
+    socketTimeout: 30000,
+  });
+}
+
+function createSmtpTransport(
+  host: string,
+  port: number,
+  secure: boolean,
+  auth: { user: string; pass?: string; accessToken?: string }
+) {
+  return nodemailer.createTransport({
+    host,
+    port,
+    secure,
+    auth: auth.accessToken
+      ? { type: 'OAuth2', user: auth.user, accessToken: auth.accessToken }
+      : { user: auth.user, pass: auth.pass },
+    connectionTimeout: 15000,
+    greetingTimeout: 10000,
+  });
+}
+
+export async function testImapSmtpConnection(input: ConnectionTestInput): Promise<{
+  ok: boolean;
+  imapOk: boolean;
+  smtpOk: boolean;
+  message: string;
+}> {
+  const user = input.username?.trim() || input.email.trim();
+  const auth = { user, pass: input.password };
+
+  const imap = createImapClient(input.imapHost.trim(), input.imapPort, input.imapSecure, auth);
+  try {
+    await imap.connect();
+    await imap.logout();
+  } catch (err) {
+    return {
+      ok: false,
+      imapOk: false,
+      smtpOk: false,
+      message: formatFriendlyError(err, 'IMAP'),
+    };
+  }
+
+  const smtp = createSmtpTransport(input.smtpHost.trim(), input.smtpPort, input.smtpSecure, auth);
+  try {
+    await smtp.verify();
+  } catch (err) {
+    return {
+      ok: false,
+      imapOk: true,
+      smtpOk: false,
+      message: formatFriendlyError(err, 'SMTP'),
+    };
+  }
+
+  return {
+    ok: true,
+    imapOk: true,
+    smtpOk: true,
+    message: 'IMAP and SMTP verified successfully.',
+  };
+}
+
+function normalizeSubjectForThread(subject: string): string {
+  return subject
+    .replace(/^(re|fwd|fw)\s*:\s*/gi, '')
+    .replace(/^(re|fwd|fw)\s*:\s*/gi, '')
+    .trim()
+    .toLowerCase();
+}
+
+function parseAddressString(raw: string): { name: string; email: string } {
+  const match = raw.match(/^(?:"?([^"<]*)"?\s*)?<([^>]+)>$/);
+  if (match) {
+    const email = match[2].trim().toLowerCase();
+    const name = (match[1] || '').trim() || email.split('@')[0];
+    return { name, email };
+  }
+  const email = raw.trim().toLowerCase();
+  return { name: email.split('@')[0] || 'Unknown', email };
+}
+
+function parseAddressList(raw: string | undefined): Array<{ name: string; email: string }> {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map(parseAddressString);
+}
+
+function decodeBase64Url(data: string | undefined): string {
+  if (!data) return '';
+  const b64 = data.replace(/-/g, '+').replace(/_/g, '/');
+  return Buffer.from(b64, 'base64').toString('utf8');
+}
+
+function stripHtml(html: string): string {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>/gi, '\n\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#39;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function extractGmailBody(payload: Record<string, unknown> | undefined): {
+  text: string;
+  html: string | null;
+  attachments: Array<{ filename: string; contentType: string; size: number }>;
+} {
+  let text = '';
+  let html: string | null = null;
+  const attachments: Array<{ filename: string; contentType: string; size: number }> = [];
+
+  const walk = (part: Record<string, unknown> | undefined) => {
+    if (!part) return;
+    const mimeType = String(part.mimeType || '');
+    const filename = String(part.filename || '');
+    const body = (part.body || {}) as { data?: string; size?: number };
+
+    if (filename) {
+      attachments.push({
+        filename,
+        contentType: mimeType || 'application/octet-stream',
+        size: Number(body.size || 0),
+      });
+    } else if (mimeType === 'text/plain' && body.data && !text) {
+      text = decodeBase64Url(body.data);
+    } else if (mimeType === 'text/html' && body.data && !html) {
+      html = decodeBase64Url(body.data);
+    }
+
+    const parts = part.parts as Array<Record<string, unknown>> | undefined;
+    if (Array.isArray(parts)) {
+      for (const child of parts) walk(child);
+    }
+  };
+
+  walk(payload);
+  if (!text && html) text = stripHtml(html);
+  return { text: text.trim(), html, attachments };
+}
+
+async function syncGmailOAuthAccount(
+  account: AccountRow,
+  accessToken: string
+): Promise<{ syncedCount: number; newThreads: string[] }> {
+  const days = account.sync_days || 30;
+  const maxResults = Math.max(10, Math.min(account.sync_limit || 50, 100));
+  const query = `newer_than:${days}d`;
+
+  const listRes = await fetch(
+    `https://gmail.googleapis.com/gmail/v1/users/me/threads?q=${encodeURIComponent(query)}&maxResults=${maxResults}`,
+    { headers: { Authorization: `Bearer ${accessToken}` } }
+  );
+  if (!listRes.ok) {
+    throw new Error(`Gmail API error (${listRes.status}): ${await listRes.text()}`);
+  }
+  const listData = (await listRes.json()) as { threads?: Array<{ id: string }> };
+  const threadRefs = listData.threads || [];
+
+  const newThreadIds: string[] = [];
+  let syncedCount = 0;
+
+  for (const ref of threadRefs) {
+    const localThreadId = `gmail-${account.id}-${ref.id}`;
+    const tRes = await fetch(
+      `https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(ref.id)}?format=full`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (!tRes.ok) continue;
+    const tData = (await tRes.json()) as {
+      id: string;
+      messages?: Array<{
+        id: string;
+        labelIds?: string[];
+        snippet?: string;
+        internalDate?: string;
+        payload?: Record<string, unknown> & { headers?: Array<{ name: string; value: string }> };
+      }>;
+    };
+
+    const apiMsgs = tData.messages || [];
+    if (apiMsgs.length === 0) continue;
+
+    let addedAnyInThread = false;
+    const participantsMap = new Map<string, { name: string; email: string }>();
+    let subject = '(No subject)';
+    let latestDate = new Date(0).toISOString();
+    let latestSnippet = '';
+    let isUnread = false;
+    let isStarred = false;
+    let inInbox = false;
+    let allFromMe = true;
+
+    for (const m of apiMsgs) {
+      const headers = m.payload?.headers || [];
+      const getH = (name: string) =>
+        headers.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
+
+      const msgSubject = getH('Subject').trim() || '(No subject)';
+      if (subject === '(No subject)') subject = msgSubject;
+
+      const from = parseAddressString(getH('From'));
+      const toList = parseAddressList(getH('To'));
+      const ccList = parseAddressList(getH('Cc'));
+      const sentAt = m.internalDate
+        ? new Date(Number(m.internalDate)).toISOString()
+        : new Date().toISOString();
+      const isFromMe = from.email === account.email.toLowerCase();
+      if (!isFromMe) allFromMe = false;
+
+      const labels = m.labelIds || [];
+      if (labels.includes('UNREAD')) isUnread = true;
+      if (labels.includes('STARRED')) isStarred = true;
+      if (labels.includes('INBOX')) inInbox = true;
+
+      participantsMap.set(from.email, from);
+      for (const r of toList) participantsMap.set(r.email, r);
+
+      const { text, html, attachments } = extractGmailBody(m.payload);
+      const bodyText = text || m.snippet || '';
+      if (sentAt >= latestDate) {
+        latestDate = sentAt;
+        latestSnippet = (m.snippet || bodyText).replace(/\s+/g, ' ').trim().slice(0, 140);
+      }
+
+      const localMsgId = `gmail-msg-${m.id}`;
+      const existingMsg = db.prepare('SELECT id FROM messages WHERE id = ?').get(localMsgId);
+      if (!existingMsg) {
+        // Ensure thread exists before inserting message
+        const existingThread = db.prepare('SELECT id FROM threads WHERE id = ?').get(localThreadId);
+        if (!existingThread) {
+          db.prepare(`
+            INSERT INTO threads (
+              id, account_id, subject, participants_json, snippet, last_message_at,
+              message_count, is_unread, is_starred, is_archived, is_sent_only,
+              ai_triaged, ai_category, ai_urgency, ai_needs_reply
+            ) VALUES (?, ?, ?, '[]', ?, ?, 0, ?, ?, ?, ?, 0, 'priority', 'normal', 0)
+          `).run(
+            localThreadId,
+            account.id,
+            subject,
+            latestSnippet,
+            latestDate,
+            isUnread ? 1 : 0,
+            isStarred ? 1 : 0,
+            inInbox ? 0 : 1,
+            allFromMe ? 1 : 0
+          );
+        }
+
+        db.prepare(`
+          INSERT INTO messages (
+            id, thread_id, account_id, message_id_header, in_reply_to,
+            from_name, from_email, to_json, cc_json, subject, body_text, body_html,
+            sent_at, is_from_me, attachments_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          localMsgId,
+          localThreadId,
+          account.id,
+          getH('Message-ID') || m.id,
+          getH('In-Reply-To') || null,
+          from.name,
+          from.email,
+          JSON.stringify(toList),
+          JSON.stringify(ccList),
+          msgSubject,
+          bodyText.slice(0, 40000),
+          html ? html.slice(0, 400000) : null,
+          sentAt,
+          isFromMe ? 1 : 0,
+          JSON.stringify(attachments)
+        );
+
+        indexMessageFts({
+          id: localMsgId,
+          thread_id: localThreadId,
+          account_id: account.id,
+          subject: msgSubject,
+          from_name: from.name,
+          from_email: from.email,
+          body_text: bodyText.slice(0, 15000),
+        });
+
+        addedAnyInThread = true;
+        syncedCount++;
+      }
+    }
+
+    if (addedAnyInThread) {
+      db.prepare(`
+        UPDATE threads
+        SET subject = ?,
+            participants_json = ?,
+            snippet = ?,
+            last_message_at = ?,
+            message_count = ?,
+            is_unread = ?,
+            is_starred = ?,
+            is_archived = ?,
+            is_sent_only = ?,
+            ai_triaged = 0
+        WHERE id = ?
+      `).run(
+        subject,
+        JSON.stringify(Array.from(participantsMap.values())),
+        latestSnippet,
+        latestDate,
+        apiMsgs.length,
+        isUnread ? 1 : 0,
+        isStarred ? 1 : 0,
+        inInbox ? 0 : 1,
+        allFromMe ? 1 : 0,
+        localThreadId
+      );
+      newThreadIds.push(localThreadId);
+    }
+  }
+
+  return { syncedCount, newThreads: newThreadIds };
+}
+
+async function syncOutlookOAuthAccount(
+  account: AccountRow,
+  accessToken: string
+): Promise<{ syncedCount: number; newThreads: string[] }> {
+  const days = account.sync_days || 30;
+  const limit = Math.max(10, Math.min(account.sync_limit || 50, 100));
+  const sinceIso = new Date(Date.now() - days * 24 * 3600 * 1000).toISOString();
+
+  const url =
+    `https://graph.microsoft.com/v1.0/me/messages?` +
+    `$top=${limit}&$orderby=receivedDateTime desc&` +
+    `$filter=receivedDateTime ge ${sinceIso}&` +
+    `$select=id,conversationId,internetMessageId,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments`;
+
+  const res = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Prefer: 'outlook.body-content-type="text"',
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`Microsoft Graph error (${res.status}): ${await res.text()}`);
+  }
+
+  const data = (await res.json()) as {
+    value?: Array<{
+      id: string;
+      conversationId?: string;
+      internetMessageId?: string;
+      subject?: string;
+      bodyPreview?: string;
+      body?: { content?: string; contentType?: string };
+      from?: { emailAddress?: { name?: string; address?: string } };
+      toRecipients?: Array<{ emailAddress?: { name?: string; address?: string } }>;
+      ccRecipients?: Array<{ emailAddress?: { name?: string; address?: string } }>;
+      receivedDateTime?: string;
+      isRead?: boolean;
+      flag?: { flagStatus?: string };
+    }>;
+  };
+
+  const items = (data.value || []).reverse(); // chronological
+  const newThreadIds = new Set<string>();
+  let syncedCount = 0;
+
+  for (const m of items) {
+    const localMsgId = `ms-msg-${m.id}`;
+    const existingMsg = db.prepare('SELECT id FROM messages WHERE id = ?').get(localMsgId);
+    if (existingMsg) continue;
+
+    const convKey = m.conversationId || m.id;
+    const localThreadId = `ms-${account.id}-${crypto.createHash('sha1').update(convKey).digest('hex').slice(0, 16)}`;
+
+    const subject = (m.subject || '(No subject)').trim();
+    const fromEmail = (m.from?.emailAddress?.address || 'unknown@unknown').toLowerCase();
+    const fromName = m.from?.emailAddress?.name || fromEmail.split('@')[0];
+    const toList = (m.toRecipients || []).map((r) => ({
+      name: r.emailAddress?.name || (r.emailAddress?.address || '').split('@')[0],
+      email: (r.emailAddress?.address || '').toLowerCase(),
+    }));
+    const ccList = (m.ccRecipients || []).map((r) => ({
+      name: r.emailAddress?.name || (r.emailAddress?.address || '').split('@')[0],
+      email: (r.emailAddress?.address || '').toLowerCase(),
+    }));
+
+    const rawBody = m.body?.content || m.bodyPreview || '';
+    const bodyText = m.body?.contentType === 'html' ? stripHtml(rawBody) : rawBody.trim();
+    const sentAt = m.receivedDateTime || new Date().toISOString();
+    const isFromMe = fromEmail === account.email.toLowerCase();
+    const isUnread = m.isRead === false;
+    const isStarred = m.flag?.flagStatus === 'flagged';
+    const snippet = (m.bodyPreview || bodyText).replace(/\s+/g, ' ').trim().slice(0, 140);
+
+    const existingThread = db.prepare('SELECT id, participants_json FROM threads WHERE id = ?').get(localThreadId) as
+      | { id: string; participants_json: string }
+      | undefined;
+
+    if (!existingThread) {
+      const participants = [{ name: fromName, email: fromEmail }, ...toList].filter(
+        (p, idx, arr) => arr.findIndex((x) => x.email === p.email) === idx
+      );
+      db.prepare(`
+        INSERT INTO threads (
+          id, account_id, subject, participants_json, snippet, last_message_at,
+          message_count, is_unread, is_starred, is_archived, is_sent_only,
+          ai_triaged, ai_category, ai_urgency, ai_needs_reply
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, 0, 'priority', 'normal', 0)
+      `).run(
+        localThreadId,
+        account.id,
+        subject,
+        JSON.stringify(participants),
+        snippet,
+        sentAt,
+        isUnread ? 1 : 0,
+        isStarred ? 1 : 0,
+        isFromMe ? 1 : 0
+      );
+    } else {
+      db.prepare(`
+        UPDATE threads
+        SET message_count = message_count + 1,
+            snippet = CASE WHEN ? > last_message_at THEN ? ELSE snippet END,
+            last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END,
+            is_unread = CASE WHEN ? = 1 THEN 1 ELSE is_unread END,
+            is_starred = CASE WHEN ? = 1 THEN 1 ELSE is_starred END,
+            ai_triaged = 0
+        WHERE id = ?
+      `).run(sentAt, snippet, sentAt, sentAt, isUnread ? 1 : 0, isStarred ? 1 : 0, localThreadId);
+    }
+
+    db.prepare(`
+      INSERT INTO messages (
+        id, thread_id, account_id, message_id_header,
+        from_name, from_email, to_json, cc_json, subject, body_text,
+        sent_at, is_from_me, attachments_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')
+    `).run(
+      localMsgId,
+      localThreadId,
+      account.id,
+      m.internetMessageId || m.id,
+      fromName,
+      fromEmail,
+      JSON.stringify(toList),
+      JSON.stringify(ccList),
+      subject,
+      bodyText.slice(0, 30000),
+      sentAt,
+      isFromMe ? 1 : 0
+    );
+
+    indexMessageFts({
+      id: localMsgId,
+      thread_id: localThreadId,
+      account_id: account.id,
+      subject,
+      from_name: fromName,
+      from_email: fromEmail,
+      body_text: bodyText.slice(0, 15000),
+    });
+
+    newThreadIds.add(localThreadId);
+    syncedCount++;
+  }
+
+  return { syncedCount, newThreads: Array.from(newThreadIds) };
+}
+
+export async function syncMailAccount(accountId: string): Promise<{ syncedCount: number; newThreads: string[] }> {
+  const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId) as unknown as AccountRow | undefined;
+  if (!account) throw new Error('Account not found');
+
+  db.prepare('UPDATE accounts SET sync_status = ?, sync_error = NULL WHERE id = ?').run('syncing', accountId);
+
+  try {
+    const auth = await resolveAccountAuth(account);
+    let result: { syncedCount: number; newThreads: string[] };
+
+    if (account.auth_type === 'oauth2' && account.provider === 'gmail' && auth.accessToken) {
+      result = await syncGmailOAuthAccount(account, auth.accessToken);
+    } else if (account.auth_type === 'oauth2' && account.provider === 'outlook' && auth.accessToken) {
+      result = await syncOutlookOAuthAccount(account, auth.accessToken);
+    } else {
+      if (!account.imap_host) {
+        throw new Error('Account is missing IMAP host configuration.');
+      }
+      result = await syncImapMessages(account, auth);
+    }
+
+    db.prepare('UPDATE accounts SET sync_status = ?, last_synced_at = ?, sync_error = NULL WHERE id = ?').run(
+      'idle',
+      new Date().toISOString(),
+      accountId
+    );
+    return result;
+  } catch (err) {
+    const stage = account.auth_type === 'oauth2' ? 'API' : 'IMAP';
+    const message = formatFriendlyError(err, stage);
+    db.prepare('UPDATE accounts SET sync_status = ?, sync_error = ? WHERE id = ?').run('error', message, accountId);
+    throw new Error(message);
+  }
+}
+
+async function syncImapMessages(
+  account: AccountRow,
+  auth: { user: string; pass?: string; accessToken?: string }
+): Promise<{ syncedCount: number; newThreads: string[] }> {
+  const client = createImapClient(account.imap_host!, account.imap_port, Boolean(account.imap_secure), auth);
+  await client.connect();
+
+  const newThreadIds = new Set<string>();
+  let syncedCount = 0;
+
+  try {
+    const lock = await client.getMailboxLock('INBOX');
+    try {
+      const sinceDate = new Date(Date.now() - (account.sync_days || 30) * 24 * 3600 * 1000);
+      const searchResult = await client.search({ since: sinceDate }, { uid: true });
+      const allUids = Array.isArray(searchResult) ? searchResult : [];
+      const limit = Math.max(10, Math.min(account.sync_limit || 50, 200));
+      const targetUids = allUids.slice(-limit);
+
+      const existingUids = new Set<number>(
+        (
+          db
+            .prepare('SELECT external_uid FROM messages WHERE account_id = ? AND external_uid IS NOT NULL')
+            .all(account.id) as unknown as Array<{ external_uid: number }>
+        ).map((r) => r.external_uid)
+      );
+
+      const missingUids = targetUids.filter((u) => !existingUids.has(u));
+
+      if (missingUids.length > 0) {
+        for await (const msg of client.fetch(
+          missingUids,
+          { uid: true, flags: true, source: true, envelope: true },
+          { uid: true }
+        )) {
+          if (!msg.source) continue;
+          const parsed = await simpleParser(msg.source);
+          const subject = (parsed.subject || '(No subject)').trim();
+          const fromAddr = parsed.from?.value?.[0];
+          const fromEmail = (fromAddr?.address || 'unknown@unknown').toLowerCase();
+          const fromName = fromAddr?.name || fromEmail.split('@')[0];
+
+          const toList = (parsed.to
+            ? Array.isArray(parsed.to)
+              ? parsed.to.flatMap((t) => t.value)
+              : parsed.to.value
+            : []
+          ).map((v) => ({ name: v.name || (v.address || '').split('@')[0], email: (v.address || '').toLowerCase() }));
+
+          const ccList = (parsed.cc
+            ? Array.isArray(parsed.cc)
+              ? parsed.cc.flatMap((t) => t.value)
+              : parsed.cc.value
+            : []
+          ).map((v) => ({ name: v.name || (v.address || '').split('@')[0], email: (v.address || '').toLowerCase() }));
+
+          const bodyText = (
+            parsed.text ||
+            (typeof parsed.html === 'string' ? stripHtml(parsed.html) : '') ||
+            ''
+          ).trim();
+          const bodyHtml = typeof parsed.html === 'string' ? parsed.html : null;
+          const sentAt = (parsed.date || new Date()).toISOString();
+          const messageIdHeader = parsed.messageId || null;
+          const inReplyTo = parsed.inReplyTo || null;
+          const isFromMe = fromEmail === account.email.toLowerCase();
+          const isUnread = !(msg.flags && msg.flags.has('\\Seen'));
+          const isStarred = Boolean(msg.flags && msg.flags.has('\\Flagged'));
+
+          const attachments = (parsed.attachments || []).map((a) => ({
+            filename: a.filename || 'attachment',
+            contentType: a.contentType || 'application/octet-stream',
+            size: a.size || 0,
+          }));
+
+          let threadId: string | null = null;
+          if (inReplyTo) {
+            const parent = db
+              .prepare('SELECT thread_id FROM messages WHERE account_id = ? AND message_id_header = ? LIMIT 1')
+              .get(account.id, inReplyTo) as { thread_id: string } | undefined;
+            if (parent) threadId = parent.thread_id;
+          }
+          if (!threadId) {
+            const normSubj = normalizeSubjectForThread(subject);
+            const recentThreads = db
+              .prepare('SELECT id, subject FROM threads WHERE account_id = ? ORDER BY last_message_at DESC LIMIT 120')
+              .all(account.id) as unknown as Array<{ id: string; subject: string }>;
+            const matched = recentThreads.find((t) => normalizeSubjectForThread(t.subject) === normSubj);
+            if (matched) threadId = matched.id;
+          }
+
+          const snippet = bodyText.replace(/\s+/g, ' ').trim().slice(0, 140);
+          const msgId = `msg-${crypto.randomUUID()}`;
+
+          if (!threadId) {
+            threadId = `thr-${crypto.randomUUID()}`;
+            const participants = [{ name: fromName, email: fromEmail }, ...toList].filter(
+              (p, idx, arr) => arr.findIndex((x) => x.email === p.email) === idx
+            );
+            db.prepare(`
+              INSERT INTO threads (
+                id, account_id, subject, participants_json, snippet, last_message_at,
+                message_count, is_unread, is_starred, is_archived, is_sent_only,
+                ai_triaged, ai_category, ai_urgency, ai_needs_reply
+              ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, 0, 'priority', 'normal', 0)
+            `).run(
+              threadId,
+              account.id,
+              subject,
+              JSON.stringify(participants),
+              snippet,
+              sentAt,
+              isUnread ? 1 : 0,
+              isStarred ? 1 : 0,
+              isFromMe ? 1 : 0
+            );
+          } else {
+            db.prepare(`
+              UPDATE threads
+              SET message_count = message_count + 1,
+                  snippet = CASE WHEN ? > last_message_at THEN ? ELSE snippet END,
+                  last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END,
+                  is_unread = CASE WHEN ? = 1 THEN 1 ELSE is_unread END,
+                  is_starred = CASE WHEN ? = 1 THEN 1 ELSE is_starred END,
+                  ai_triaged = 0
+              WHERE id = ?
+            `).run(sentAt, snippet, sentAt, sentAt, isUnread ? 1 : 0, isStarred ? 1 : 0, threadId);
+          }
+
+          db.prepare(`
+            INSERT INTO messages (
+              id, thread_id, account_id, external_uid, message_id_header, in_reply_to,
+              from_name, from_email, to_json, cc_json, subject, body_text, body_html,
+              sent_at, is_from_me, attachments_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            msgId,
+            threadId,
+            account.id,
+            msg.uid,
+            messageIdHeader,
+            inReplyTo,
+            fromName,
+            fromEmail,
+            JSON.stringify(toList),
+            JSON.stringify(ccList),
+            subject,
+            bodyText.slice(0, 40000),
+            bodyHtml ? bodyHtml.slice(0, 400000) : null,
+            sentAt,
+            isFromMe ? 1 : 0,
+            JSON.stringify(attachments)
+          );
+
+          indexMessageFts({
+            id: msgId,
+            thread_id: threadId,
+            account_id: account.id,
+            subject,
+            from_name: fromName,
+            from_email: fromEmail,
+            body_text: bodyText.slice(0, 15000),
+          });
+
+          newThreadIds.add(threadId);
+          syncedCount++;
+        }
+      }
+    } finally {
+      lock.release();
+    }
+  } finally {
+    await client.logout().catch(() => {});
+  }
+
+  return { syncedCount, newThreads: Array.from(newThreadIds) };
+}
+
+export async function sendEmailMessage(params: {
+  accountId: string;
+  to: Array<{ name?: string; email: string }>;
+  cc?: Array<{ name?: string; email: string }>;
+  subject: string;
+  bodyText: string;
+  threadId?: string;
+  inReplyTo?: string;
+}): Promise<{ threadId: string; messageId: string }> {
+  const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(params.accountId) as unknown as AccountRow | undefined;
+  if (!account) throw new Error('Account not found');
+
+  const auth = await resolveAccountAuth(account);
+  let messageIdHeader = `<${crypto.randomUUID()}@tiiny.mail>`;
+
+  if (account.auth_type === 'oauth2' && account.provider === 'gmail' && auth.accessToken) {
+    const toHeader = params.to.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', ');
+    const ccHeader = params.cc?.length
+      ? params.cc.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', ')
+      : '';
+    const rawLines = [
+      `From: ${account.name ? `"${account.name}" <${account.email}>` : account.email}`,
+      `To: ${toHeader}`,
+      ...(ccHeader ? [`Cc: ${ccHeader}`] : []),
+      `Subject: ${params.subject}`,
+      ...(params.inReplyTo ? [`In-Reply-To: ${params.inReplyTo}`, `References: ${params.inReplyTo}`] : []),
+      'Content-Type: text/plain; charset="UTF-8"',
+      '',
+      params.bodyText,
+    ];
+    const encodedRaw = Buffer.from(rawLines.join('\r\n'), 'utf8')
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+
+    const gmailThreadId = params.threadId?.startsWith(`gmail-${account.id}-`)
+      ? params.threadId.slice(`gmail-${account.id}-`.length)
+      : undefined;
+
+    const sendRes = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        raw: encodedRaw,
+        ...(gmailThreadId ? { threadId: gmailThreadId } : {}),
+      }),
+    });
+    if (!sendRes.ok) {
+      throw new Error(`Gmail send failed: ${await sendRes.text()}`);
+    }
+    const sentData = (await sendRes.json()) as { id?: string };
+    if (sentData.id) messageIdHeader = sentData.id;
+  } else if (account.auth_type === 'oauth2' && account.provider === 'outlook' && auth.accessToken) {
+    const sendRes = await fetch('https://graph.microsoft.com/v1.0/me/sendMail', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        message: {
+          subject: params.subject,
+          body: { contentType: 'Text', content: params.bodyText },
+          toRecipients: params.to.map((r) => ({ emailAddress: { address: r.email, name: r.name } })),
+          ...(params.cc?.length
+            ? { ccRecipients: params.cc.map((r) => ({ emailAddress: { address: r.email, name: r.name } })) }
+            : {}),
+        },
+        saveToSentItems: true,
+      }),
+    });
+    if (!sendRes.ok) {
+      throw new Error(`Outlook send failed: ${await sendRes.text()}`);
+    }
+  } else {
+    if (!account.smtp_host) throw new Error('Account is missing SMTP host configuration.');
+    const transport = createSmtpTransport(account.smtp_host, account.smtp_port, Boolean(account.smtp_secure), auth);
+    const info = await transport.sendMail({
+      from: account.name ? `"${account.name}" <${account.email}>` : account.email,
+      to: params.to.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', '),
+      cc: params.cc?.length
+        ? params.cc.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', ')
+        : undefined,
+      subject: params.subject,
+      text: params.bodyText,
+      inReplyTo: params.inReplyTo,
+      references: params.inReplyTo ? [params.inReplyTo] : undefined,
+    });
+    if (info.messageId) messageIdHeader = info.messageId;
+  }
+
+  const now = new Date().toISOString();
+  const normalizedTo = params.to.map((r) => ({
+    name: r.name || r.email.split('@')[0],
+    email: r.email.toLowerCase(),
+  }));
+  const normalizedCc = (params.cc || []).map((r) => ({
+    name: r.name || r.email.split('@')[0],
+    email: r.email.toLowerCase(),
+  }));
+
+  let threadId = params.threadId;
+  const snippet = params.bodyText.replace(/\s+/g, ' ').trim().slice(0, 140);
+
+  if (!threadId) {
+    threadId = `thr-${crypto.randomUUID()}`;
+    const participants = [{ name: account.name, email: account.email }, ...normalizedTo];
+    db.prepare(`
+      INSERT INTO threads (
+        id, account_id, subject, participants_json, snippet, last_message_at,
+        message_count, is_unread, is_starred, is_archived, is_sent_only,
+        ai_triaged, ai_category, ai_urgency, ai_needs_reply, ai_summary
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 1, 1, 'waiting', 'normal', 0, ?)
+    `).run(
+      threadId,
+      account.id,
+      params.subject,
+      JSON.stringify(participants),
+      snippet,
+      now,
+      `Sent to ${normalizedTo[0]?.name || normalizedTo[0]?.email}: ${snippet.slice(0, 80)}`
+    );
+  } else {
+    db.prepare(`
+      UPDATE threads
+      SET message_count = message_count + 1,
+          snippet = ?,
+          last_message_at = ?,
+          is_unread = 0,
+          ai_needs_reply = 0,
+          ai_draft = NULL,
+          ai_category = CASE WHEN ai_category = 'priority' THEN 'waiting' ELSE ai_category END
+      WHERE id = ?
+    `).run(snippet, now, threadId);
+  }
+
+  const msgId = `msg-${crypto.randomUUID()}`;
+  db.prepare(`
+    INSERT INTO messages (
+      id, thread_id, account_id, message_id_header, in_reply_to,
+      from_name, from_email, to_json, cc_json, subject, body_text,
+      sent_at, is_from_me, attachments_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]')
+  `).run(
+    msgId,
+    threadId,
+    account.id,
+    messageIdHeader,
+    params.inReplyTo || null,
+    account.name,
+    account.email,
+    JSON.stringify(normalizedTo),
+    JSON.stringify(normalizedCc),
+    params.subject,
+    params.bodyText,
+    now
+  );
+
+  indexMessageFts({
+    id: msgId,
+    thread_id: threadId,
+    account_id: account.id,
+    subject: params.subject,
+    from_name: account.name,
+    from_email: account.email,
+    body_text: params.bodyText,
+  });
+
+  db.prepare('DELETE FROM briefings WHERE account_id = ?').run(account.id);
+
+  return { threadId, messageId: msgId };
+}
+
+export async function syncThreadFlagToServerIfEnabled(
+  accountId: string,
+  threadId: string,
+  action: { read?: boolean; starred?: boolean; archived?: boolean }
+): Promise<void> {
+  const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId) as unknown as AccountRow | undefined;
+  if (!account || !account.two_way_sync) {
+    return;
+  }
+
+  try {
+    const auth = await resolveAccountAuth(account);
+
+    if (account.auth_type === 'oauth2' && account.provider === 'gmail' && auth.accessToken) {
+      const prefix = `gmail-${account.id}-`;
+      if (!threadId.startsWith(prefix)) return;
+      const gmailThreadId = threadId.slice(prefix.length);
+      const addLabelIds: string[] = [];
+      const removeLabelIds: string[] = [];
+      if (action.read === true) removeLabelIds.push('UNREAD');
+      if (action.read === false) addLabelIds.push('UNREAD');
+      if (action.starred === true) addLabelIds.push('STARRED');
+      if (action.starred === false) removeLabelIds.push('STARRED');
+      if (action.archived === true) removeLabelIds.push('INBOX');
+      if (action.archived === false) addLabelIds.push('INBOX');
+      if (addLabelIds.length === 0 && removeLabelIds.length === 0) return;
+
+      await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(gmailThreadId)}/modify`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${auth.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ addLabelIds, removeLabelIds }),
+      });
+      return;
+    }
+
+    if (account.auth_type === 'oauth2' && account.provider === 'outlook' && auth.accessToken) {
+      const msgs = db.prepare('SELECT id FROM messages WHERE thread_id = ?').all(threadId) as unknown as Array<{
+        id: string;
+      }>;
+      for (const m of msgs) {
+        if (!m.id.startsWith('ms-msg-')) continue;
+        const graphId = m.id.slice('ms-msg-'.length);
+        const patch: Record<string, unknown> = {};
+        if (action.read !== undefined) patch.isRead = action.read;
+        if (action.starred !== undefined) patch.flag = { flagStatus: action.starred ? 'flagged' : 'notFlagged' };
+        if (Object.keys(patch).length > 0) {
+          await fetch(`https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(graphId)}`, {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${auth.accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(patch),
+          });
+        }
+        if (action.archived === true) {
+          await fetch(`https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(graphId)}/move`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${auth.accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ destinationId: 'archive' }),
+          });
+        }
+      }
+      return;
+    }
+
+    if (!account.imap_host) return;
+    const msgs = db
+      .prepare('SELECT external_uid FROM messages WHERE thread_id = ? AND external_uid IS NOT NULL')
+      .all(threadId) as unknown as Array<Pick<MessageRow, 'external_uid'>>;
+    const uids = msgs.map((m) => m.external_uid).filter((u): u is number => typeof u === 'number');
+    if (uids.length === 0) return;
+
+    const client = createImapClient(account.imap_host, account.imap_port, Boolean(account.imap_secure), auth);
+    await client.connect();
+    try {
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        if (action.read === true) await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
+        if (action.read === false) await client.messageFlagsRemove(uids, ['\\Seen'], { uid: true });
+        if (action.starred === true) await client.messageFlagsAdd(uids, ['\\Flagged'], { uid: true });
+        if (action.starred === false) await client.messageFlagsRemove(uids, ['\\Flagged'], { uid: true });
+      } finally {
+        lock.release();
+      }
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  } catch (err) {
+    console.warn('[Two-way sync warning]', err instanceof Error ? err.message : err);
+  }
+}

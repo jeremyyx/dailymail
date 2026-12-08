@@ -1,0 +1,786 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { ArrowRight, Mail, ShieldCheck } from 'lucide-react';
+import { api } from './api';
+import type {
+  AiRule,
+  BriefingData,
+  InboxSplit,
+  MailAccount,
+  MailMessage,
+  MailThread,
+  NavSection,
+  OAuthCapabilities,
+  OrganizeStatus,
+  PersonalProfile,
+  ThreadCounts,
+} from './types';
+import { Sidebar } from './components/Sidebar';
+import { TodayView } from './components/TodayView';
+import { InboxView } from './components/InboxView';
+import { RulesView } from './components/RulesView';
+import { SettingsView } from './components/SettingsView';
+import { AskInboxDrawer } from './components/AskInboxDrawer';
+import { ConnectModal } from './components/ConnectModal';
+import { ComposeModal } from './components/ComposeModal';
+import { ToastStack, type ToastMessage } from './components/ToastStack';
+
+const EMPTY_COUNTS: ThreadCounts = {
+  all: 0,
+  unread: 0,
+  priority: 0,
+  waiting: 0,
+  fyi: 0,
+  digest: 0,
+  drafts: 0,
+  starred: 0,
+  untriaged: 0,
+};
+
+export function App() {
+  const [initializing, setInitializing] = useState(true);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [activeNav, setActiveNav] = useState<NavSection>('today');
+  const [inboxSplit, setInboxSplit] = useState<InboxSplit>('priority');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const [accounts, setAccounts] = useState<MailAccount[]>([]);
+  const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
+  const [profile, setProfile] = useState<PersonalProfile | null>(null);
+
+  const [threads, setThreads] = useState<MailThread[]>([]);
+  const [loadingThreads, setLoadingThreads] = useState(false);
+  const [archivingBulk, setArchivingBulk] = useState(false);
+  const [counts, setCounts] = useState<ThreadCounts>(EMPTY_COUNTS);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [selectedThread, setSelectedThread] = useState<MailThread | null>(null);
+  const [selectedMessages, setSelectedMessages] = useState<MailMessage[]>([]);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+
+  const [briefing, setBriefing] = useState<BriefingData | null>(null);
+  const [loadingBriefing, setLoadingBriefing] = useState(false);
+  const [rules, setRules] = useState<AiRule[]>([]);
+
+  const [organizeStatus, setOrganizeStatus] = useState<OrganizeStatus | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [oauthCaps, setOauthCaps] = useState<OAuthCapabilities | null>(null);
+
+  const [askOpen, setAskOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [connectProvider, setConnectProvider] = useState<string | null>('gmail');
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const pushToast = useCallback((text: string, actionLabel?: string, onAction?: () => void) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [{ id, text, actionLabel, onAction }, ...prev].slice(0, 2));
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // Theme application
+  useEffect(() => {
+    const theme = profile?.theme || 'light';
+    const resolved =
+      theme === 'system'
+        ? window.matchMedia('(prefers-color-scheme: dark)').matches
+          ? 'dark'
+          : 'light'
+        : theme;
+    document.documentElement.setAttribute('data-theme', resolved);
+  }, [profile?.theme]);
+
+  const loadAccounts = useCallback(async (preferredId?: string) => {
+    const res = await api.getAccounts();
+    setAccounts(res.accounts);
+    if (preferredId && res.accounts.some((a) => a.id === preferredId)) {
+      setActiveAccountId(preferredId);
+    } else if (res.accounts.length > 0) {
+      setActiveAccountId((curr) => (curr && res.accounts.some((a) => a.id === curr) ? curr : res.accounts[0].id));
+    } else {
+      setActiveAccountId(null);
+    }
+    return res.accounts;
+  }, []);
+
+  const loadRules = useCallback(async () => {
+    try {
+      const res = await api.getRules();
+      setRules(res.rules);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Initial boot
+  useEffect(() => {
+    (async () => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const oauthConnected = params.get('connected');
+        const oauthError = params.get('oauth_error');
+        if (oauthError) {
+          pushToast(`Sign-in error: ${oauthError}`);
+          window.history.replaceState({}, '', '/');
+        } else if (oauthConnected) {
+          pushToast('Mailbox connected');
+          window.history.replaceState({}, '', '/');
+        }
+
+        const [profRes, oauthRes] = await Promise.all([
+          api.getProfile(),
+          api.getOAuthConfig().catch(() => null),
+          loadAccounts(oauthConnected || undefined),
+          loadRules(),
+        ]);
+        setProfile(profRes.profile);
+        setOauthCaps(oauthRes);
+      } finally {
+        setInitializing(false);
+      }
+    })();
+  }, [loadAccounts, loadRules, pushToast]);
+
+  const currentViewParam = activeNav === 'drafts' ? 'drafts' : inboxSplit;
+
+  const loadThreads = useCallback(
+    async (accId: string, view: string, q: string) => {
+      setLoadingThreads(true);
+      try {
+        const res = await api.getThreads(accId, view, q);
+        setThreads(res.threads);
+        setCounts(res.counts);
+      } catch {
+        // ignore
+      } finally {
+        setLoadingThreads(false);
+      }
+    },
+    []
+  );
+
+  const loadBriefing = useCallback(async (accId: string, refresh = false) => {
+    setLoadingBriefing(true);
+    try {
+      const res = await api.getBriefing(accId, refresh);
+      setBriefing(res.briefing);
+    } catch {
+      // ignore
+    } finally {
+      setLoadingBriefing(false);
+    }
+  }, []);
+
+  const openThreadDetail = useCallback(
+    async (threadId: string) => {
+      setSelectedThreadId(threadId);
+      setLoadingDetail(true);
+      try {
+        const res = await api.getThread(threadId);
+        const displayThread = res.thread.isUnread ? { ...res.thread, isUnread: false } : res.thread;
+        setSelectedThread(displayThread);
+        setSelectedMessages(res.messages);
+        setLoadingDetail(false);
+
+        // Mark as read optimistically in the background so opening never blocks
+        if (res.thread.isUnread) {
+          setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, isUnread: false } : t)));
+          setCounts((c) => ({ ...c, unread: Math.max(0, c.unread - 1) }));
+          void api.updateThread(threadId, { isUnread: false }).catch(() => {});
+        }
+      } catch (err) {
+        setLoadingDetail(false);
+        pushToast(err instanceof Error ? err.message : 'Failed to load conversation');
+      }
+    },
+    [pushToast]
+  );
+
+  // Load threads & briefing when active account or view changes
+  useEffect(() => {
+    if (!activeAccountId) return;
+    void loadThreads(activeAccountId, currentViewParam, searchQuery);
+  }, [activeAccountId, currentViewParam, searchQuery, loadThreads]);
+
+  useEffect(() => {
+    if (!activeAccountId) return;
+    if (activeNav === 'today') {
+      void loadBriefing(activeAccountId, false);
+    }
+  }, [activeAccountId, activeNav, loadBriefing]);
+
+  // Poll account syncStatus when backend is actively syncing (e.g. right after connecting a mailbox)
+  useEffect(() => {
+    if (!activeAccountId) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let wasSyncing = false;
+
+    const checkSync = async () => {
+      try {
+        const res = await api.getAccounts();
+        if (!alive) return;
+        const curr = res.accounts.find((a) => a.id === activeAccountId);
+        if (curr?.syncStatus === 'syncing') {
+          wasSyncing = true;
+          setSyncing(true);
+          setAccounts(res.accounts);
+          timer = setTimeout(checkSync, 1500);
+        } else if (wasSyncing) {
+          wasSyncing = false;
+          setSyncing(false);
+          setAccounts(res.accounts);
+          await loadThreads(activeAccountId, currentViewParam, searchQuery);
+          void loadBriefing(activeAccountId, true);
+          if (curr?.syncError) {
+            pushToast(curr.syncError);
+          } else {
+            pushToast('Emails synced — organizing with Personal AI…');
+          }
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    void checkSync();
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [activeAccountId, currentViewParam, searchQuery, loadThreads, loadBriefing, pushToast]);
+
+  // Poll organize job status while running
+  useEffect(() => {
+    if (!activeAccountId) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let wasRunning = false;
+
+    const poll = async () => {
+      try {
+        const { status } = await api.getOrganizeStatus(activeAccountId);
+        if (!active) return;
+        setOrganizeStatus(status);
+        if (status.running) {
+          wasRunning = true;
+          void loadThreads(activeAccountId, currentViewParam, searchQuery);
+          timer = setTimeout(poll, 1400);
+        } else if (wasRunning) {
+          wasRunning = false;
+          void loadThreads(activeAccountId, currentViewParam, searchQuery);
+          void loadBriefing(activeAccountId, true);
+          void loadRules();
+          if (selectedThreadId) {
+            void api.getThread(selectedThreadId).then((r) => {
+              setSelectedThread(r.thread);
+              setSelectedMessages(r.messages);
+            });
+          }
+          if (status.error) {
+            pushToast(status.error);
+          } else {
+            pushToast('Inbox organized by Personal AI');
+          }
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    void poll();
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, loadBriefing, loadRules, pushToast]);
+
+  // Trigger organize helper
+  const handleRunOrganize = useCallback(
+    async (forceAll = false) => {
+      if (!activeAccountId) return;
+      try {
+        const res = await api.organizeAccount(activeAccountId, forceAll);
+        setOrganizeStatus(res.status);
+        // Kick off polling loop
+        const pollLoop = async () => {
+          const { status } = await api.getOrganizeStatus(activeAccountId);
+          setOrganizeStatus(status);
+          void loadThreads(activeAccountId, currentViewParam, searchQuery);
+          if (status.running) {
+            setTimeout(pollLoop, 1300);
+          } else {
+            void loadBriefing(activeAccountId, true);
+            void loadRules();
+            if (selectedThreadId) {
+              const r = await api.getThread(selectedThreadId);
+              setSelectedThread(r.thread);
+              setSelectedMessages(r.messages);
+            }
+            if (status.error) {
+              pushToast(status.error);
+            } else {
+              pushToast('Inbox organized');
+            }
+          }
+        };
+        setTimeout(pollLoop, 900);
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : 'Could not organize inbox');
+      }
+    },
+    [activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, loadBriefing, loadRules, pushToast]
+  );
+
+  const openConnectFor = (provider: string | null = null) => {
+    setConnectProvider(provider);
+    setConnectOpen(true);
+  };
+
+  const handleQuickOAuthOrModal = async (provider: 'gmail' | 'outlook') => {
+    const ready = provider === 'gmail' ? oauthCaps?.gmail : oauthCaps?.outlook;
+    if (ready) {
+      try {
+        const { url } = await api.startOAuth(provider);
+        window.location.href = url;
+        return;
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : 'Sign-in failed');
+      }
+    }
+    openConnectFor(provider);
+  };
+
+  const handleSync = async () => {
+    if (!activeAccountId) return;
+    setSyncing(true);
+    try {
+      const res = await api.syncAccount(activeAccountId);
+      await loadThreads(activeAccountId, currentViewParam, searchQuery);
+      if (res.syncedCount && res.syncedCount > 0) {
+        pushToast(`Synced ${res.syncedCount} new emails`);
+        void handleRunOrganize(false);
+      } else {
+        pushToast('Inbox is up to date');
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Sync failed');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleArchive = useCallback(
+    async (threadId: string) => {
+      const target = threads.find((t) => t.id === threadId) || selectedThread;
+      const nextArchived = target ? !target.isArchived : true;
+      await api.updateThread(threadId, { isArchived: nextArchived, isUnread: false });
+      if (activeAccountId) {
+        await loadThreads(activeAccountId, currentViewParam, searchQuery);
+        if (activeNav === 'today') void loadBriefing(activeAccountId, true);
+      }
+      if (selectedThreadId === threadId && nextArchived) {
+        setSelectedThreadId(null);
+        setSelectedThread(null);
+        setSelectedMessages([]);
+      }
+      pushToast(
+        nextArchived ? 'Conversation archived' : 'Moved back to inbox',
+        nextArchived ? 'Undo' : undefined,
+        nextArchived
+          ? () => {
+              void api.updateThread(threadId, { isArchived: false }).then(() => {
+                if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery);
+              });
+            }
+          : undefined
+      );
+    },
+    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, activeNav, selectedThreadId, loadThreads, loadBriefing, pushToast]
+  );
+
+  const handleBulkArchive = async (ids: string[]) => {
+    if (!activeAccountId || ids.length === 0) return;
+    setArchivingBulk(true);
+    try {
+      await api.bulkArchive(activeAccountId, ids);
+      if (selectedThreadId && ids.includes(selectedThreadId)) {
+        setSelectedThreadId(null);
+        setSelectedThread(null);
+        setSelectedMessages([]);
+      }
+      // Optimistically clear digest cards in Today immediately
+      setBriefing((prev) =>
+        prev
+          ? {
+              ...prev,
+              digestSummary: [],
+              digestThreadIds: [],
+              counts: { ...prev.counts, digest: 0 },
+            }
+          : prev
+      );
+      await loadThreads(activeAccountId, currentViewParam, searchQuery);
+      pushToast(`Archived ${ids.length} email${ids.length === 1 ? '' : 's'}`);
+      void loadBriefing(activeAccountId, true);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to archive digests');
+    } finally {
+      setArchivingBulk(false);
+    }
+  };
+
+  const handleJumpToThread = async (threadId: string) => {
+    // Transition immediately into Inbox with skeleton so the click never feels stuck
+    setActiveNav('inbox');
+    setSelectedThreadId(threadId);
+    setSelectedThread(null);
+    setSelectedMessages([]);
+    setLoadingDetail(true);
+    try {
+      const res = await api.getThread(threadId);
+      if (res.thread.isArchived) {
+        setInboxSplit('archived');
+      } else if (res.thread.aiTriaged) {
+        setInboxSplit(res.thread.aiCategory);
+      } else {
+        setInboxSplit('all');
+      }
+      const displayThread = res.thread.isUnread ? { ...res.thread, isUnread: false } : res.thread;
+      setSelectedThread(displayThread);
+      setSelectedMessages(res.messages);
+      setLoadingDetail(false);
+
+      if (res.thread.isUnread) {
+        void api.updateThread(threadId, { isUnread: false }).catch(() => {});
+      }
+    } catch (err) {
+      setLoadingDetail(false);
+      pushToast(err instanceof Error ? err.message : 'Failed to open conversation');
+    }
+  };
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setAskOpen((v) => !v);
+        return;
+      }
+      if (e.key === 'Escape') {
+        setAskOpen(false);
+        setConnectOpen(false);
+        setComposeOpen(false);
+        return;
+      }
+      // Ignore shortcuts while typing in inputs
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.key.toLowerCase() === 'c' && activeAccountId) {
+        e.preventDefault();
+        setComposeOpen(true);
+      } else if ((activeNav === 'inbox' || activeNav === 'drafts') && threads.length > 0) {
+        const idx = threads.findIndex((t) => t.id === selectedThreadId);
+        if (e.key.toLowerCase() === 'j') {
+          e.preventDefault();
+          const next = threads[Math.min(threads.length - 1, idx + 1)] || threads[0];
+          if (next) void openThreadDetail(next.id);
+        } else if (e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          const prev = threads[Math.max(0, idx - 1)] || threads[0];
+          if (prev) void openThreadDetail(prev.id);
+        } else if (e.key.toLowerCase() === 'e' && selectedThreadId) {
+          e.preventDefault();
+          void handleArchive(selectedThreadId);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeAccountId, activeNav, threads, selectedThreadId, openThreadDetail, handleArchive]);
+
+  const activeAccount = accounts.find((a) => a.id === activeAccountId) || null;
+
+  // Welcome / Direct Mailbox Connect screen when no account is connected yet
+  if (!initializing && accounts.length === 0) {
+    return (
+      <div className="app-shell" style={{ padding: 12 }}>
+        <div
+          className="workspace"
+          style={{
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 32,
+          }}
+        >
+          <div
+            style={{
+              maxWidth: 460,
+              width: '100%',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              textAlign: 'center',
+              gap: 18,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <img src="/tiiny-logo.png" alt="Tiiny" className="tiiny-wordmark" style={{ height: 24 }} />
+              <span style={{ font: 'var(--Large-Title-regular)', color: 'var(--text-secondary)' }}>Mail</span>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <h1 style={{ font: 'var(--Large-Title-Emphasized)', margin: 0 }}>Connect your personal inbox</h1>
+              <p style={{ font: 'var(--Body1)', color: 'var(--text-secondary)', margin: 0 }}>
+                Organize emails, surface what matters, and draft replies in your own voice.
+              </p>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, width: '100%', maxWidth: 320, marginTop: 6 }}>
+              <button
+                className="btn btn-solid btn-lg"
+                style={{ width: '100%', justifyContent: 'space-between', padding: '0 20px' }}
+                onClick={() => handleQuickOAuthOrModal('gmail')}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                  <Mail size={17} />
+                  <span>Continue with Gmail</span>
+                </span>
+                <ArrowRight size={16} />
+              </button>
+
+              <button
+                className="btn btn-secondary btn-lg"
+                style={{ width: '100%', justifyContent: 'space-between', padding: '0 20px' }}
+                onClick={() => handleQuickOAuthOrModal('outlook')}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                  <Mail size={17} />
+                  <span>Continue with Outlook</span>
+                </span>
+                <ArrowRight size={16} />
+              </button>
+
+              <button
+                className="btn btn-outline btn-lg"
+                style={{ width: '100%', height: 42, fontSize: 14 }}
+                onClick={() => openConnectFor('icloud')}
+              >
+                iCloud, Fastmail, Yahoo, QQ &amp; Custom IMAP
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 6, marginTop: 4 }}>
+              {[
+                { id: 'icloud', label: 'iCloud Mail' },
+                { id: 'fastmail', label: 'Fastmail' },
+                { id: 'yahoo', label: 'Yahoo' },
+                { id: 'zoho', label: 'Zoho' },
+                { id: 'qq', label: 'QQ Mail' },
+                { id: '163', label: '163 Mail' },
+                { id: 'custom', label: 'Custom IMAP' },
+              ].map((p) => (
+                <button
+                  key={p.id}
+                  className="chip-btn"
+                  onClick={() => openConnectFor(p.id)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            <div
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                font: 'var(--Label-regular)',
+                color: 'var(--text-tertiary)',
+                marginTop: 4,
+              }}
+            >
+              <ShieldCheck size={14} style={{ color: 'var(--state-success)' }} />
+              <span>Encrypted locally · Read-only sync by default · Never sends without your click</span>
+            </div>
+          </div>
+        </div>
+
+        <ConnectModal
+          open={connectOpen}
+          initialProvider={connectProvider}
+          onClose={() => {
+            setConnectOpen(false);
+            void api.getOAuthConfig().then(setOauthCaps).catch(() => {});
+          }}
+          onConnected={(acc) => {
+            void loadAccounts(acc.id);
+            setActiveNav('today');
+          }}
+          onToast={pushToast}
+        />
+        <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <Sidebar
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        activeNav={activeNav}
+        onSelectNav={(nav) => {
+          setActiveNav(nav);
+          if (nav === 'drafts') {
+            setSelectedThreadId(null);
+            setSelectedThread(null);
+          }
+        }}
+        counts={counts}
+        accounts={accounts}
+        activeAccountId={activeAccountId}
+        onSelectAccount={(id) => {
+          setActiveAccountId(id);
+          setSelectedThreadId(null);
+          setSelectedThread(null);
+          setBriefing(null);
+        }}
+        onOpenConnect={() => openConnectFor(null)}
+        onOpenCompose={() => setComposeOpen(true)}
+        onOpenAsk={() => setAskOpen(true)}
+        onSync={handleSync}
+        syncing={syncing}
+        organizeStatus={organizeStatus}
+      />
+
+      <main className="workspace">
+        {activeNav === 'today' && (
+          <TodayView
+            briefing={briefing}
+            loading={loadingBriefing}
+            syncing={syncing}
+            archivingDigests={archivingBulk}
+            organizeStatus={organizeStatus}
+            untriagedCount={counts.untriaged}
+            onSync={handleSync}
+            onRefreshBriefing={() => activeAccountId && void loadBriefing(activeAccountId, true)}
+            onRunOrganize={handleRunOrganize}
+            onOpenThread={handleJumpToThread}
+            onArchiveDigests={handleBulkArchive}
+            onOpenAsk={() => setAskOpen(true)}
+            onOpenInbox={() => {
+              setActiveNav('inbox');
+              setInboxSplit('priority');
+            }}
+          />
+        )}
+
+        {(activeNav === 'inbox' || activeNav === 'drafts') && (
+          <InboxView
+            mode={activeNav}
+            split={inboxSplit}
+            onSelectSplit={(s) => {
+              setInboxSplit(s);
+              setSelectedThreadId(null);
+              setSelectedThread(null);
+            }}
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            threads={threads}
+            loadingThreads={loadingThreads}
+            archivingBulk={archivingBulk}
+            counts={counts}
+            selectedThreadId={selectedThreadId}
+            selectedThread={selectedThread}
+            selectedMessages={selectedMessages}
+            loadingDetail={loadingDetail}
+            accountEmail={activeAccount?.email || ''}
+            syncing={syncing}
+            organizeStatus={organizeStatus}
+            onSync={handleSync}
+            onSelectThread={openThreadDetail}
+            onUpdateThread={(updated) => {
+              setSelectedThread(updated);
+              setThreads((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+            }}
+            onSent={(updatedThread, updatedMsgs) => {
+              setSelectedThread(updatedThread);
+              setSelectedMessages(updatedMsgs);
+              if (activeAccountId) {
+                void loadThreads(activeAccountId, currentViewParam, searchQuery);
+              }
+            }}
+            onArchive={handleArchive}
+            onBulkArchive={handleBulkArchive}
+            onRunOrganize={handleRunOrganize}
+            onToast={pushToast}
+          />
+        )}
+
+        {activeNav === 'rules' && (
+          <RulesView
+            rules={rules}
+            onRefreshRules={loadRules}
+            onApplyRules={() => handleRunOrganize(true)}
+            organizing={Boolean(organizeStatus?.running)}
+            onToast={pushToast}
+          />
+        )}
+
+        {activeNav === 'settings' && (
+          <SettingsView
+            accounts={accounts}
+            profile={profile}
+            onProfileUpdated={setProfile}
+            onAccountsChanged={() => void loadAccounts()}
+            onOpenConnect={(prov) => openConnectFor(prov || null)}
+            onToast={pushToast}
+          />
+        )}
+      </main>
+
+      <AskInboxDrawer
+        open={askOpen}
+        accountId={activeAccountId}
+        onClose={() => setAskOpen(false)}
+        onOpenThread={handleJumpToThread}
+      />
+
+      <ConnectModal
+        open={connectOpen}
+        initialProvider={connectProvider}
+        onClose={() => {
+          setConnectOpen(false);
+          void api.getOAuthConfig().then(setOauthCaps).catch(() => {});
+        }}
+        onConnected={(acc) => {
+          void loadAccounts(acc.id);
+          setActiveNav('today');
+        }}
+        onToast={pushToast}
+      />
+
+      <ComposeModal
+        open={composeOpen}
+        accountId={activeAccountId}
+        onClose={() => setComposeOpen(false)}
+        onSent={(thread) => {
+          if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery);
+          void handleJumpToThread(thread.id);
+        }}
+        onToast={pushToast}
+      />
+
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}
+
+export default App;

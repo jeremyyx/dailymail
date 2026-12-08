@@ -1,0 +1,27 @@
+services:
+  tiiny-mail:
+    build: .
+    container_name: tiiny-mail
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3001}:3001"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3001
+      APP_URL: ${APP_URL:-http://127.0.0.1:3001}
+      AI_BASE_URL: ${AI_BASE_URL:-http://host.docker.internal:60000/v1}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-Qwen/Qwen3.6-35B-A3B-Turbo}
+      CREDENTIAL_SECRET: ${CREDENTIAL_SECRET:-change-me-32-char-secret}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      MICROSOFT_CLIENT_ID: ${MICROSOFT_CLIENT_ID:-}
+      MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - tiiny_mail_data:/app/data
+
+volumes:
+  tiiny_mail_data:

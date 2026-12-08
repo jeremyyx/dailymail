@@ -1,0 +1,641 @@
+import React, { useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  KeyRound,
+  Mail,
+  Moon,
+  Plus,
+  RefreshCw,
+  Server,
+  Shield,
+  Sparkles,
+  Sun,
+  Trash2,
+  User,
+} from 'lucide-react';
+import { api } from '../api';
+import type { AiProviderConfig, MailAccount, OAuthCapabilities, PersonalProfile } from '../types';
+
+interface Props {
+  accounts: MailAccount[];
+  profile: PersonalProfile | null;
+  onProfileUpdated: (p: PersonalProfile) => void;
+  onAccountsChanged: () => void;
+  onOpenConnect: (provider?: string) => void;
+  onToast: (msg: string) => void;
+}
+
+export const SettingsView: React.FC<Props> = ({
+  accounts,
+  profile,
+  onProfileUpdated,
+  onAccountsChanged,
+  onOpenConnect,
+  onToast,
+}) => {
+  const [form, setForm] = useState<PersonalProfile | null>(profile);
+  const [oauth, setOauth] = useState<OAuthCapabilities | null>(null);
+  const [aiCfg, setAiCfg] = useState<AiProviderConfig | null>(null);
+  const [aiExpanded, setAiExpanded] = useState(false);
+  const [aiBaseUrl, setAiBaseUrl] = useState('');
+  const [aiApiKey, setAiApiKey] = useState('');
+  const [aiModel, setAiModel] = useState('');
+  const [aiModelsList, setAiModelsList] = useState<string[]>([]);
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiSaving, setAiSaving] = useState(false);
+  const [aiTestMsg, setAiTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setForm(profile);
+  }, [profile]);
+
+  useEffect(() => {
+    void api.getOAuthConfig().then(setOauth).catch(() => {});
+    void api
+      .getAiConfig()
+      .then((res) => {
+        setAiCfg(res.config);
+        setAiBaseUrl(res.config.baseUrl);
+        setAiModel(res.config.model);
+      })
+      .catch(() => {});
+  }, []);
+
+  if (!form) return null;
+
+  const saveProfile = async (patch: Partial<PersonalProfile>, silent = false) => {
+    setSaving(true);
+    try {
+      const res = await api.updateProfile(patch);
+      setForm(res.profile);
+      onProfileUpdated(res.profile);
+      if (!silent) onToast('Settings saved');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to save settings');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const toggleTwoWay = async (acc: MailAccount) => {
+    try {
+      await api.updateAccount(acc.id, { twoWaySync: !acc.twoWaySync });
+      onAccountsChanged();
+      onToast(acc.twoWaySync ? 'Switched to safe read-only sync' : 'Two-way server sync enabled');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not update account');
+    }
+  };
+
+  const removeAccount = async (acc: MailAccount) => {
+    try {
+      await api.deleteAccount(acc.id);
+      onAccountsChanged();
+      onToast(`Removed ${acc.email}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not remove account');
+    }
+  };
+
+  return (
+    <div style={{ flex: 1, overflowY: 'auto', padding: '28px 36px 56px 36px' }}>
+      <div style={{ maxWidth: 680, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 28 }}>
+        <h1 style={{ font: 'var(--Large-Title-Emphasized)', margin: 0 }}>Settings</h1>
+
+        {/* Connected Mailboxes */}
+        <section>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+            <div className="setting-group-title" style={{ margin: 0, marginLeft: 6 }}>
+              Connected mailboxes
+            </div>
+            <button className="btn btn-outline btn-xs" onClick={() => onOpenConnect()}>
+              <Plus size={12} />
+              <span>Add account</span>
+            </button>
+          </div>
+          <div className="setting-list">
+            {accounts.map((acc) => (
+              <div key={acc.id} className="setting-row" style={{ flexWrap: 'wrap' }}>
+                <div className="setting-row-left">
+                  <span className="setting-row-icon">
+                    <Mail size={18} />
+                  </span>
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span style={{ font: 'var(--Body2)', fontWeight: 500 }}>{acc.email}</span>
+                      <span className="pill pill-neutral">{acc.provider}</span>
+                      {acc.authType === 'oauth2' && <span className="pill pill-green">OAuth</span>}
+                    </div>
+                    <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                      Syncs last {acc.syncDays} days (up to {acc.syncLimit} emails) ·{' '}
+                      {acc.twoWaySync ? 'Two-way sync' : 'Read-only sync'}
+                    </div>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <select
+                    className="input input-compact"
+                    style={{ width: 96, height: 26, fontSize: 12 }}
+                    value={acc.syncDays}
+                    onChange={async (e) => {
+                      await api.updateAccount(acc.id, { syncDays: Number(e.target.value) });
+                      onAccountsChanged();
+                      onToast(`Sync window set to ${e.target.value} days`);
+                    }}
+                    title="Days of mail to fetch"
+                  >
+                    <option value={7}>Last 7d</option>
+                    <option value={30}>Last 30d</option>
+                    <option value={90}>Last 90d</option>
+                    <option value={365}>Last 1y</option>
+                  </select>
+
+                  <select
+                    className="input input-compact"
+                    style={{ width: 104, height: 26, fontSize: 12 }}
+                    value={acc.syncLimit}
+                    onChange={async (e) => {
+                      await api.updateAccount(acc.id, { syncLimit: Number(e.target.value) });
+                      onAccountsChanged();
+                      onToast(`Sync limit set to ${e.target.value} emails`);
+                    }}
+                    title="Max emails per sync"
+                  >
+                    <option value={50}>Up to 50</option>
+                    <option value={100}>Up to 100</option>
+                    <option value={200}>Up to 200</option>
+                  </select>
+
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>
+                    <span>Two-way sync</span>
+                    <button
+                      type="button"
+                      className={`tiiny-switch ${acc.twoWaySync ? 'on' : ''}`}
+                      onClick={() => toggleTwoWay(acc)}
+                      role="switch"
+                      aria-checked={acc.twoWaySync}
+                    >
+                      <span className="tiiny-switch-thumb" />
+                    </button>
+                  </label>
+
+                  <button
+                    className="icon-btn"
+                    onClick={() => removeAccount(acc)}
+                    title="Remove mailbox"
+                    aria-label={`Remove ${acc.email}`}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* 1-Click OAuth Providers */}
+        <section>
+          <div className="setting-group-title">1-click sign-in providers (Gmail &amp; Outlook)</div>
+          <div className="setting-list">
+            {(['gmail', 'outlook'] as const).map((prov) => {
+              const info = oauth?.details[prov];
+              const label = prov === 'gmail' ? 'Google (Gmail API)' : 'Microsoft (Outlook & M365)';
+              return (
+                <div key={prov} className="setting-row">
+                  <div className="setting-row-left">
+                    <span className="setting-row-icon">
+                      <KeyRound size={18} />
+                    </span>
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ font: 'var(--Body2)' }}>{label}</span>
+                        <span className={`pill ${info?.configured ? 'pill-green' : 'pill-neutral'}`}>
+                          {info?.configured ? 'Ready' : 'Not configured'}
+                        </span>
+                      </div>
+                      <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                        {info?.configured
+                          ? `Client ID: ${info.clientIdPreview} (${info.source})`
+                          : 'Configure once to allow 1-click sign-in without App Passwords'}
+                      </div>
+                    </div>
+                  </div>
+                  <button className="btn btn-outline btn-xs" onClick={() => onOpenConnect(prov)}>
+                    {info?.configured ? 'Manage' : 'Configure'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Personal AI Persona & Voice */}
+        <section>
+          <div className="setting-group-title">Personal AI</div>
+          <div className="setting-list">
+            <div className="setting-row">
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  <Sparkles size={18} />
+                </span>
+                <div>
+                  <div style={{ font: 'var(--Body2)' }}>Proactive reply drafts</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Automatically prepare editable replies for emails that need a response
+                  </div>
+                </div>
+              </div>
+              <button
+                className={`tiiny-switch ${form.autoDraftEnabled ? 'on' : ''}`}
+                onClick={() => saveProfile({ autoDraftEnabled: !form.autoDraftEnabled }, true)}
+                role="switch"
+                aria-checked={form.autoDraftEnabled}
+              >
+                <span className="tiiny-switch-thumb" />
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  <RefreshCw size={18} />
+                </span>
+                <div>
+                  <div style={{ font: 'var(--Body2)' }}>Auto-organize new mail</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Sort incoming threads into Priority, Waiting, FYI, and Digests
+                  </div>
+                </div>
+              </div>
+              <button
+                className={`tiiny-switch ${form.autoTriageEnabled ? 'on' : ''}`}
+                onClick={() => saveProfile({ autoTriageEnabled: !form.autoTriageEnabled }, true)}
+                role="switch"
+                aria-checked={form.autoTriageEnabled}
+              >
+                <span className="tiiny-switch-thumb" />
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  <User size={18} />
+                </span>
+                <div>
+                  <div style={{ font: 'var(--Body2)' }}>Match my writing voice</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Learn phrasing and brevity from your previously sent emails
+                  </div>
+                </div>
+              </div>
+              <button
+                className={`tiiny-switch ${form.learnFromSent ? 'on' : ''}`}
+                onClick={() => saveProfile({ learnFromSent: !form.learnFromSent }, true)}
+                role="switch"
+                aria-checked={form.learnFromSent}
+              >
+                <span className="tiiny-switch-thumb" />
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  <Shield size={18} />
+                </span>
+                <div>
+                  <div style={{ font: 'var(--Body2)' }}>Default writing style</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Tone used for new replies and shorthand expansion
+                  </div>
+                </div>
+              </div>
+              <div className="segment-control">
+                {(['concise', 'warm', 'direct', 'formal'] as const).map((style) => (
+                  <button
+                    key={style}
+                    className={`segment-item ${form.writingStyle === style ? 'selected' : ''}`}
+                    onClick={() => saveProfile({ writingStyle: style }, true)}
+                  >
+                    {style.charAt(0).toUpperCase() + style.slice(1)}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Identity & Personal Context */}
+        <section>
+          <div className="setting-group-title">Your profile & context</div>
+          <div
+            style={{
+              background: 'var(--fill-bg)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: 'var(--radius-16)',
+              padding: 16,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+            }}
+          >
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div>
+                <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>
+                  Display name
+                </label>
+                <input
+                  className="input input-compact"
+                  value={form.displayName}
+                  onChange={(e) => setForm({ ...form, displayName: e.target.value })}
+                />
+              </div>
+              <div>
+                <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>
+                  About you
+                </label>
+                <input
+                  className="input input-compact"
+                  value={form.roleBio}
+                  onChange={(e) => setForm({ ...form, roleBio: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>
+                Signature / sign-off
+              </label>
+              <textarea
+                className="textarea"
+                rows={2}
+                value={form.signOff}
+                onChange={(e) => setForm({ ...form, signOff: e.target.value })}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>
+                Personal facts & scheduling preferences
+              </label>
+              <textarea
+                className="textarea"
+                rows={3}
+                placeholder="e.g. Timezone, preferred meeting hours, booking link, FAQ notes…"
+                value={form.customFacts}
+                onChange={(e) => setForm({ ...form, customFacts: e.target.value })}
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                className="btn btn-solid btn-sm"
+                disabled={saving}
+                onClick={() =>
+                  saveProfile({
+                    displayName: form.displayName,
+                    roleBio: form.roleBio,
+                    signOff: form.signOff,
+                    customFacts: form.customFacts,
+                  })
+                }
+              >
+                {saving ? 'Saving…' : 'Save changes'}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Advanced: Custom AI Provider (OpenAI-compatible) */}
+        <section>
+          <div className="setting-group-title">Advanced · AI provider</div>
+          <div className="setting-list">
+            <div className="setting-row">
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  <Server size={18} />
+                </span>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ font: 'var(--Body2)' }}>OpenAI-compatible endpoint</span>
+                    {aiCfg?.source === 'database' && <span className="pill pill-blue">Custom</span>}
+                  </div>
+                  <div
+                    style={{
+                      font: 'var(--Label-regular)',
+                      color: 'var(--text-tertiary)',
+                      fontFamily: 'var(--font-family-code)',
+                      fontSize: 11,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {aiCfg?.baseUrl || 'Loading…'}
+                  </div>
+                </div>
+              </div>
+              <button
+                className="btn btn-outline btn-xs"
+                onClick={() => {
+                  setAiExpanded((v) => !v);
+                  setAiTestMsg(null);
+                }}
+              >
+                {aiExpanded ? 'Close' : 'Configure'}
+              </button>
+            </div>
+
+            {aiExpanded && (
+              <div style={{ padding: '12px 0 14px 0', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div>
+                  <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>
+                    Base URL
+                  </label>
+                  <input
+                    className="input input-compact"
+                    placeholder="http://10.77.25.25/v1"
+                    value={aiBaseUrl}
+                    onChange={(e) => setAiBaseUrl(e.target.value)}
+                  />
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <div>
+                    <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>
+                      API Key {aiCfg?.hasApiKey ? `(${aiCfg.apiKeyPreview})` : '(optional)'}
+                    </label>
+                    <input
+                      className="input input-compact"
+                      type="password"
+                      placeholder={aiCfg?.hasApiKey ? 'Leave blank to keep current key' : 'sk-...'}
+                      value={aiApiKey}
+                      onChange={(e) => setAiApiKey(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>
+                      Model ID
+                    </label>
+                    {aiModelsList.length > 0 ? (
+                      <select
+                        className="input input-compact"
+                        value={aiModel}
+                        onChange={(e) => setAiModel(e.target.value)}
+                      >
+                        {aiModelsList.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        className="input input-compact"
+                        placeholder="Qwen/Qwen3.6-35B-A3B-Turbo"
+                        value={aiModel}
+                        onChange={(e) => setAiModel(e.target.value)}
+                      />
+                    )}
+                  </div>
+                </div>
+
+                {aiTestMsg && (
+                  <div
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 'var(--radius-8)',
+                      background: aiTestMsg.ok ? 'var(--green-10)' : 'var(--red-10)',
+                      color: aiTestMsg.ok ? 'var(--state-success)' : 'var(--state-error)',
+                      font: 'var(--Label-Emphasized)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                    }}
+                  >
+                    {aiTestMsg.ok && <CheckCircle2 size={13} />}
+                    <span>{aiTestMsg.text}</span>
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-xs"
+                      style={{ height: 28 }}
+                      disabled={aiTesting || !aiBaseUrl.trim()}
+                      onClick={async () => {
+                        setAiTesting(true);
+                        setAiTestMsg(null);
+                        try {
+                          const res = await api.testAiConfig({
+                            baseUrl: aiBaseUrl.trim(),
+                            apiKey: aiApiKey.trim() || undefined,
+                            model: aiModel.trim() || undefined,
+                          });
+                          setAiTestMsg({ ok: res.ok, text: res.message });
+                          if (res.models.length > 0) {
+                            setAiModelsList(res.models);
+                            if (!res.models.includes(aiModel)) {
+                              setAiModel(res.models[0]);
+                            }
+                          }
+                        } catch (err) {
+                          setAiTestMsg({ ok: false, text: err instanceof Error ? err.message : 'Test failed' });
+                        } finally {
+                          setAiTesting(false);
+                        }
+                      }}
+                    >
+                      {aiTesting ? 'Testing…' : 'Test & detect models'}
+                    </button>
+                    {aiCfg?.source === 'database' && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        style={{ height: 28 }}
+                        onClick={async () => {
+                          const res = await api.resetAiConfig();
+                          setAiCfg(res.config);
+                          setAiBaseUrl(res.config.baseUrl);
+                          setAiModel(res.config.model);
+                          setAiApiKey('');
+                          setAiModelsList([]);
+                          setAiTestMsg(null);
+                          onToast('Reset to default AI endpoint');
+                        }}
+                      >
+                        Reset default
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn btn-solid btn-xs"
+                    style={{ height: 28, padding: '0 12px' }}
+                    disabled={aiSaving || !aiBaseUrl.trim()}
+                    onClick={async () => {
+                      setAiSaving(true);
+                      try {
+                        const res = await api.saveAiConfig({
+                          baseUrl: aiBaseUrl.trim(),
+                          apiKey: aiApiKey.trim() !== '' ? aiApiKey.trim() : undefined,
+                          model: aiModel.trim() || undefined,
+                        });
+                        setAiCfg(res.config);
+                        setAiApiKey('');
+                        onToast('AI provider saved');
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : 'Failed to save AI provider');
+                      } finally {
+                        setAiSaving(false);
+                      }
+                    }}
+                  >
+                    {aiSaving ? 'Saving…' : 'Save provider'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Appearance */}
+        <section>
+          <div className="setting-group-title">Appearance</div>
+          <div className="setting-list">
+            <div className="setting-row">
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  {form.theme === 'dark' ? <Moon size={18} /> : <Sun size={18} />}
+                </span>
+                <div>
+                  <div style={{ font: 'var(--Body2)' }}>Theme</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Switch between Light and Dark mode
+                  </div>
+                </div>
+              </div>
+              <div className="segment-control">
+                {(['light', 'dark', 'system'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    className={`segment-item ${form.theme === mode ? 'selected' : ''}`}
+                    onClick={() => saveProfile({ theme: mode }, true)}
+                  >
+                    {mode.charAt(0).toUpperCase() + mode.slice(1)}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+};

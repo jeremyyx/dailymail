@@ -1,0 +1,219 @@
+/* Tiiny Design System v3 — Primitive & Semantic Tokens (Light / Dark) */
+
+:root {
+  /* Primitive / Accent (theme-invariant) */
+  --blue: #0088FF;
+  --blue-20: rgba(0, 136, 255, 0.2);
+  --blue-10: rgba(0, 136, 255, 0.1);
+  --blue-05: rgba(0, 136, 255, 0.05);
+
+  --green: #17C964;
+  --green-20: rgba(23, 201, 100, 0.2);
+  --green-10: rgba(23, 201, 100, 0.1);
+  --green-05: rgba(23, 201, 100, 0.05);
+
+  --orange: #FF8D28;
+  --orange-20: rgba(255, 141, 40, 0.2);
+  --orange-10: rgba(255, 141, 40, 0.1);
+  --orange-05: rgba(255, 141, 40, 0.05);
+
+  --red: #FF383C;
+  --red-20: rgba(255, 56, 60, 0.2);
+  --red-10: rgba(255, 56, 60, 0.1);
+  --red-05: rgba(255, 56, 60, 0.05);
+
+  --pink: #E83D7F;
+  --pink-10: rgba(232, 61, 127, 0.1);
+
+  --purple: #AF52DE;
+  --purple-10: rgba(175, 82, 222, 0.1);
+
+  --teal: #14B8A6;
+  --teal-10: rgba(20, 184, 166, 0.1);
+
+  --brown: #D76E00;
+  --brown-10: rgba(215, 110, 0, 0.1);
+
+  /* Primitive / Neutral (theme-invariant) */
+  --black: #000000;
+  --black-80: rgba(0, 0, 0, 0.8);
+  --black-60: rgba(0, 0, 0, 0.6);
+  --black-40: rgba(0, 0, 0, 0.4);
+  --black-25: rgba(0, 0, 0, 0.25);
+  --black-10: rgba(0, 0, 0, 0.1);
+  --black-05: rgba(0, 0, 0, 0.05);
+  --black-03: rgba(0, 0, 0, 0.03);
+
+  --white: #FFFFFF;
+  --white-80: rgba(255, 255, 255, 0.8);
+  --white-60: rgba(255, 255, 255, 0.6);
+  --white-40: rgba(255, 255, 255, 0.4);
+  --white-25: rgba(255, 255, 255, 0.25);
+  --white-10: rgba(255, 255, 255, 0.1);
+  --white-05: rgba(255, 255, 255, 0.05);
+  --white-03: rgba(255, 255, 255, 0.03);
+
+  --gray-70: rgba(198, 198, 198, 0.7);
+  --neutral: #FDFDFD;
+
+  /* Semantic / Fill (Light) */
+  --fill-app: var(--neutral);
+  --fill-bg: var(--black-03);
+  --fill-container: var(--white-80);
+  --fill-popover: rgba(255, 255, 255, 0.92);
+  --fill-input: var(--white);
+  --fill-hover: var(--black-05);
+  --fill-primary: var(--black);
+  --fill-control-selected: var(--blue);
+  --fill-control-surface: var(--white);
+  --fill-icon-selected-emphasis: var(--blue-10);
+  --fill-placeholder: var(--black-25);
+  --fill-disabled: var(--black-40);
+  --fill-shell: rgba(235, 241, 247, 0.58);
+  --switch-thumb-fill: var(--white);
+
+  /* Semantic / Text (Light) */
+  --text-primary: var(--black);
+  --text-secondary: var(--black-60);
+  --text-tertiary: var(--black-40);
+  --text-placeholder: var(--black-25);
+  --text-disabled: var(--black-40);
+  --text-primary-inverse: var(--white);
+
+  /* Semantic / Icon (Light) */
+  --icon-primary: var(--black);
+  --icon-secondary: var(--black-60);
+  --icon-selected: var(--black);
+  --icon-emphasis: var(--blue);
+  --icon-arrow: var(--black-40);
+  --icon-primary-inverse: var(--white);
+
+  /* Semantic / Border (Light) */
+  --border-default: var(--black-10);
+  --border-subtle: var(--black-05);
+  --border-inverse: var(--white-10);
+  --border-inverse-strong: var(--white-25);
+  --border-focus: var(--blue);
+
+  /* Semantic / State */
+  --state-info: var(--blue);
+  --state-success: var(--green);
+  --state-warning: var(--orange);
+  --state-error: var(--red);
+  --state-category-llm: var(--purple);
+  --state-category-agent: var(--teal);
+  --state-category-system: var(--black-60);
+
+  /* Semantic / Overlay */
+  --overlay-mask: rgba(198, 198, 198, 0.55);
+
+  /* Elevation & Depth */
+  --line-elevation-shadow: 0 0 1px 0 rgba(0, 0, 0, 0.25);
+  --shadow-popover-inner: 0 8px 12px rgba(0, 0, 0, 0.12);
+  --shadow-popover-outer: 0 4px 22px rgba(0, 0, 0, 0.25);
+  --shadow-dropdown: var(--line-elevation-shadow), var(--shadow-popover-inner);
+  --shadow-floating-double: var(--shadow-popover-outer), var(--shadow-popover-inner);
+  --shadow-composer-lift: 0 4px 36px rgba(0, 0, 0, 0.05), 0 8px 16px rgba(0, 0, 0, 0.08);
+  --shadow-list-selected: 0 1px 2px var(--fill-hover);
+
+  /* Glass recipes */
+  --nav-selected-bg:
+    linear-gradient(0deg, rgba(255, 255, 255, 0.88) 0%, rgba(255, 255, 255, 0.88) 100%),
+    linear-gradient(
+      180deg,
+      rgba(0, 82, 153, 0.4) 0%,
+      rgba(0, 136, 255, 0.4) 26.48%,
+      rgba(0, 136, 255, 0.4) 74.63%,
+      rgba(204, 231, 255, 0.4) 100%
+    );
+  --nav-selected-border: 1px solid #ffffff;
+  --nav-selected-shadow: 0 0 1px rgba(0, 0, 0, 0.2);
+
+  --floating-glass-bg:
+    linear-gradient(0deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0.92) 100%),
+    linear-gradient(0deg, var(--blue-20) 0%, var(--blue-20) 100%),
+    var(--white);
+
+  --window-backdrop: linear-gradient(135deg, #eef3f8 0%, #f5f7fa 45%, #edf2f8 100%);
+
+  /* Typography */
+  --font-family: "-apple-system-body", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", Helvetica, Arial, sans-serif;
+  --font-family-code: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+
+  --Large-Title-Emphasized: 700 24px/36px var(--font-family);
+  --Large-Title-regular: 500 24px/36px var(--font-family);
+  --Title1-Emphasized: 600 16px/24px var(--font-family);
+  --Title1-regular: 500 16px/24px var(--font-family);
+  --Title2-Emphasized: 600 14px/22px var(--font-family);
+  --Title2-regular: 500 14px/22px var(--font-family);
+  --Title3-regular: 500 13px/20px var(--font-family);
+  --Body1: 400 16px/24px var(--font-family);
+  --Body2: 400 14px/22px var(--font-family);
+  --Label-Emphasized: 600 12px/18px var(--font-family);
+  --Label-regular: 400 12px/18px var(--font-family);
+  --Label-button3: 500 12px/18px var(--font-family);
+
+  /* Shapes / Radii */
+  --radius-4: 4px;
+  --radius-6: 6px;
+  --radius-8: 8px;
+  --radius-10: 10px;
+  --radius-12: 12px;
+  --radius-16: 16px;
+  --radius-24: 24px;
+  --radius-full: 9999px;
+
+  /* Motion */
+  --motion-duration-fast: 160ms;
+  --motion-duration-base: 220ms;
+  --motion-duration-panel: 260ms;
+  --motion-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --motion-ease-emphasized: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+[data-theme="dark"] {
+  --fill-app: #1A1A1A;
+  --fill-bg: var(--white-03);
+  --fill-container: #2D2D2D;
+  --fill-popover: #2D2D2D;
+  --fill-input: #2D2D2D;
+  --fill-control-surface: #2D2D2D;
+  --fill-hover: var(--white-05);
+  --fill-primary: var(--white);
+  --fill-placeholder: var(--white-25);
+  --fill-disabled: var(--white-40);
+  --fill-shell: rgba(26, 26, 26, 0.72);
+
+  --text-primary: var(--white);
+  --text-secondary: var(--white-60);
+  --text-tertiary: var(--white-40);
+  --text-placeholder: var(--white-25);
+  --text-disabled: var(--white-40);
+  --text-primary-inverse: var(--black);
+
+  --icon-primary: var(--white);
+  --icon-secondary: var(--white-60);
+  --icon-selected: var(--white);
+  --icon-arrow: var(--white-40);
+  --icon-primary-inverse: var(--black);
+
+  --border-default: var(--white-10);
+  --border-subtle: var(--white-05);
+  --border-inverse: var(--black-10);
+
+  --state-category-system: var(--white-60);
+  --overlay-mask: rgba(0, 0, 0, 0.55);
+
+  --line-elevation-shadow: 0 0 1px 0 rgba(255, 255, 255, 0.25);
+  --shadow-composer-lift: 0 4px 32px rgba(0, 0, 0, 0.35), 0 8px 16px rgba(0, 0, 0, 0.4);
+
+  --nav-selected-bg:
+    linear-gradient(0deg, rgba(255, 255, 255, 0.1) 0%, rgba(255, 255, 255, 0.1) 100%),
+    linear-gradient(0deg, rgba(0, 0, 0, 0.6) 0%, rgba(0, 0, 0, 0.6) 100%),
+    linear-gradient(0deg, rgba(0, 0, 255, 0.15) 0%, rgba(0, 0, 255, 0.15) 100%);
+  --nav-selected-border: 1px solid rgba(255, 255, 255, 0.24);
+  --nav-selected-shadow: 0 0 1px rgba(0, 0, 0, 0.2);
+
+  --floating-glass-bg: #2D2D2D;
+  --window-backdrop: linear-gradient(135deg, #111317 0%, #14161a 50%, #101318 100%);
+}
