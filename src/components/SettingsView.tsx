@@ -154,28 +154,56 @@ export const SettingsView: React.FC<Props> = ({
           </div>
           <div className="setting-list">
             {accounts.map((acc) => (
-              <div key={acc.id} className="setting-row" style={{ flexWrap: 'wrap' }}>
-                <div className="setting-row-left">
-                  <span className="setting-row-icon">
-                    <Mail size={18} />
-                  </span>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span style={{ font: 'var(--Body2)', fontWeight: 500 }}>{acc.email}</span>
-                      <span className="pill pill-neutral">{acc.provider}</span>
-                      {acc.authType === 'oauth2' && <span className="pill pill-green">OAuth</span>}
-                    </div>
-                    <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
-                      Syncs last {acc.syncDays} days (up to {acc.syncLimit} emails) ·{' '}
-                      {acc.twoWaySync ? 'Two-way sync' : 'Read-only sync'}
+              <div
+                key={acc.id}
+                className="setting-row"
+                style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10, padding: '12px 0' }}
+              >
+                {/* Row 1: Identity + badges + remove */}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                  <div className="setting-row-left">
+                    <span className="setting-row-icon">
+                      <Mail size={18} />
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ font: 'var(--Body2)', fontWeight: 500, color: 'var(--text-primary)' }}>
+                          {acc.email}
+                        </span>
+                        <span className="pill pill-neutral">{acc.provider}</span>
+                        {acc.authType === 'oauth2' && <span className="pill pill-green">OAuth</span>}
+                      </div>
+                      <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                        Syncs last {acc.syncDays} days (up to {acc.syncLimit} emails) ·{' '}
+                        {acc.twoWaySync ? 'Two-way sync' : 'Read-only sync'}
+                      </div>
                     </div>
                   </div>
+
+                  <button
+                    className="icon-btn"
+                    style={{ flexShrink: 0 }}
+                    onClick={() => removeAccount(acc)}
+                    title="Remove mailbox"
+                    aria-label={`Remove ${acc.email}`}
+                  >
+                    <Trash2 size={14} />
+                  </button>
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                {/* Row 2: Sync controls cleanly aligned */}
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    paddingLeft: 28,
+                  }}
+                >
                   <select
                     className="input input-compact"
-                    style={{ width: 96, height: 26, fontSize: 12 }}
+                    style={{ width: 96, height: 28, fontSize: 12 }}
                     value={acc.syncDays}
                     onChange={async (e) => {
                       await api.updateAccount(acc.id, { syncDays: Number(e.target.value) });
@@ -192,7 +220,7 @@ export const SettingsView: React.FC<Props> = ({
 
                   <select
                     className="input input-compact"
-                    style={{ width: 104, height: 26, fontSize: 12 }}
+                    style={{ width: 104, height: 28, fontSize: 12 }}
                     value={acc.syncLimit}
                     onChange={async (e) => {
                       await api.updateAccount(acc.id, { syncLimit: Number(e.target.value) });
@@ -206,7 +234,16 @@ export const SettingsView: React.FC<Props> = ({
                     <option value={200}>Up to 200</option>
                   </select>
 
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>
+                  <label
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      font: 'var(--Label-regular)',
+                      color: 'var(--text-secondary)',
+                      marginLeft: 'auto',
+                    }}
+                  >
                     <span>Two-way sync</span>
                     <button
                       type="button"
@@ -218,15 +255,6 @@ export const SettingsView: React.FC<Props> = ({
                       <span className="tiiny-switch-thumb" />
                     </button>
                   </label>
-
-                  <button
-                    className="icon-btn"
-                    onClick={() => removeAccount(acc)}
-                    title="Remove mailbox"
-                    aria-label={`Remove ${acc.email}`}
-                  >
-                    <Trash2 size={14} />
-                  </button>
                 </div>
               </div>
             ))}
