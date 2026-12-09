@@ -102,12 +102,17 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
   const [viewMode, setViewMode] = useState<'html' | 'text'>(hasHtml ? 'html' : 'text');
   const [iframeHeight, setIframeHeight] = useState<number>(240);
   const [iframeLoaded, setIframeLoaded] = useState<boolean>(false);
+  const [showSkeleton, setShowSkeleton] = useState<boolean>(false);
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
   useEffect(() => {
     setViewMode(hasHtml ? 'html' : 'text');
-    setIframeHeight(240);
     setIframeLoaded(false);
+    setShowSkeleton(false);
+    if (!hasHtml) return;
+    // Delay skeleton so fast local srcDoc loads never blink gray bars
+    const t = setTimeout(() => setShowSkeleton(true), 180);
+    return () => clearTimeout(t);
   }, [hasHtml, bodyHtml]);
 
   const srcDoc = useMemo(() => (hasHtml && bodyHtml ? sanitizeEmailHtml(bodyHtml) : ''), [hasHtml, bodyHtml]);
@@ -142,7 +147,7 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
             minHeight: iframeLoaded ? undefined : 160,
           }}
         >
-          {!iframeLoaded && (
+          {!iframeLoaded && showSkeleton && (
             <div style={{ padding: '12px 10px', display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div className="tiiny-skeleton" style={{ height: 14, width: '55%' }} />
               <div className="tiiny-skeleton" style={{ height: 12, width: '92%' }} />
@@ -156,8 +161,9 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
             sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
             srcDoc={srcDoc}
             onLoad={() => {
-              setIframeLoaded(true);
               measureIframe();
+              setIframeLoaded(true);
+              setShowSkeleton(false);
               // Re-measure after external images finish loading
               const doc = iframeRef.current?.contentDocument;
               if (doc) {
@@ -170,13 +176,13 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
             }}
             style={{
               width: '100%',
-              height: iframeLoaded ? iframeHeight : 0,
+              height: iframeLoaded ? iframeHeight : showSkeleton ? 0 : iframeHeight,
               border: 'none',
               display: 'block',
               background: '#ffffff',
               colorScheme: 'light',
               opacity: iframeLoaded ? 1 : 0,
-              transition: 'opacity 160ms ease',
+              transition: showSkeleton ? 'opacity 140ms ease' : 'none',
             }}
           />
         </div>

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, Mail, ShieldCheck } from 'lucide-react';
 import { api } from './api';
 import type {
@@ -56,6 +56,7 @@ export function App() {
   const [profile, setProfile] = useState<PersonalProfile | null>(null);
 
   const [threads, setThreads] = useState<MailThread[]>([]);
+  const [loadedViewKey, setLoadedViewKey] = useState<string>('');
   const [loadingThreads, setLoadingThreads] = useState(false);
   const [archivingBulk, setArchivingBulk] = useState(false);
   const [counts, setCounts] = useState<ThreadCounts>(EMPTY_COUNTS);
@@ -63,6 +64,13 @@ export function App() {
   const [selectedThread, setSelectedThread] = useState<MailThread | null>(null);
   const [selectedMessages, setSelectedMessages] = useState<MailMessage[]>([]);
   const [loadingDetail, setLoadingDetail] = useState(false);
+
+  const threadsCacheRef = useRef<Map<string, MailThread[]>>(new Map());
+  const threadsReqSeqRef = useRef(0);
+  const threadsSkeletonTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const detailReqSeqRef = useRef(0);
+  const detailSkeletonTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const threadDetailCacheRef = useRef<Map<string, { thread: MailThread; messages: MailMessage[] }>>(new Map());
 
   const [scheduledItems, setScheduledItems] = useState<ScheduledSend[]>([]);
   const [briefing, setBriefing] = useState<BriefingData | null>(null);
@@ -168,23 +176,66 @@ export function App() {
   const currentViewParam =
     activeNav === 'drafts' ? 'drafts' : activeNav === 'snoozed' ? 'snoozed' : inboxSplit;
 
+  const makeViewKey = useCallback(
+    (accId: string, view: string, q: string) =>
+      `${accId}|${view}|${q}|${filterHasAttachment ? 1 : 0}|${filterUnreadOnly ? 1 : 0}`,
+    [filterHasAttachment, filterUnreadOnly]
+  );
+
+  const currentViewKey = activeAccountId ? makeViewKey(activeAccountId, currentViewParam, searchQuery) : '';
+  const threadsViewReady = !currentViewKey || loadedViewKey === currentViewKey;
+
   const loadThreads = useCallback(
-    async (accId: string, view: string, q: string) => {
-      setLoadingThreads(true);
+    async (accId: string, view: string, q: string, options?: { silent?: boolean }) => {
+      const viewKey = makeViewKey(accId, view, q);
+      const reqSeq = ++threadsReqSeqRef.current;
+
+      if (threadsSkeletonTimerRef.current) {
+        clearTimeout(threadsSkeletonTimerRef.current);
+        threadsSkeletonTimerRef.current = null;
+      }
+
+      const cached = threadsCacheRef.current.get(viewKey);
+      if (cached && !options?.silent) {
+        // Stale-while-revalidate: render cached threads immediately with zero flicker
+        setThreads(cached);
+        setLoadedViewKey(viewKey);
+        setLoadingThreads(false);
+      } else if (!options?.silent) {
+        // Delay showing skeleton by 160ms so fast local SQLite queries swap cleanly in 1 frame
+        threadsSkeletonTimerRef.current = setTimeout(() => {
+          if (threadsReqSeqRef.current === reqSeq) {
+            setLoadingThreads(true);
+          }
+        }, 160);
+      }
+
       try {
         const res = await api.getThreads(accId, view, q, {
           hasAttachment: filterHasAttachment,
           unreadOnly: filterUnreadOnly,
         });
+        if (threadsReqSeqRef.current !== reqSeq) return;
+        if (threadsSkeletonTimerRef.current) {
+          clearTimeout(threadsSkeletonTimerRef.current);
+          threadsSkeletonTimerRef.current = null;
+        }
+        threadsCacheRef.current.set(viewKey, res.threads);
         setThreads(res.threads);
+        setLoadedViewKey(viewKey);
         setCounts(res.counts);
-      } catch {
-        // ignore
-      } finally {
         setLoadingThreads(false);
+      } catch {
+        if (threadsReqSeqRef.current === reqSeq) {
+          if (threadsSkeletonTimerRef.current) {
+            clearTimeout(threadsSkeletonTimerRef.current);
+            threadsSkeletonTimerRef.current = null;
+          }
+          setLoadingThreads(false);
+        }
       }
     },
-    [filterHasAttachment, filterUnreadOnly]
+    [filterHasAttachment, filterUnreadOnly, makeViewKey]
   );
 
   const loadBriefing = useCallback(async (accId: string, refresh = false) => {
@@ -201,11 +252,38 @@ export function App() {
 
   const openThreadDetail = useCallback(
     async (threadId: string) => {
+      const reqSeq = ++detailReqSeqRef.current;
       setSelectedThreadId(threadId);
-      setLoadingDetail(true);
+
+      if (detailSkeletonTimerRef.current) {
+        clearTimeout(detailSkeletonTimerRef.current);
+        detailSkeletonTimerRef.current = null;
+      }
+
+      // Show cached detail immediately if previously opened, avoiding any flicker
+      const cached = threadDetailCacheRef.current.get(threadId);
+      if (cached) {
+        setSelectedThread(cached.thread);
+        setSelectedMessages(cached.messages);
+        setLoadingDetail(false);
+      } else {
+        // Only display skeleton if fetch takes longer than 160ms
+        detailSkeletonTimerRef.current = setTimeout(() => {
+          if (detailReqSeqRef.current === reqSeq) {
+            setLoadingDetail(true);
+          }
+        }, 160);
+      }
+
       try {
         const res = await api.getThread(threadId);
+        if (detailReqSeqRef.current !== reqSeq) return;
+        if (detailSkeletonTimerRef.current) {
+          clearTimeout(detailSkeletonTimerRef.current);
+          detailSkeletonTimerRef.current = null;
+        }
         const displayThread = res.thread.isUnread ? { ...res.thread, isUnread: false } : res.thread;
+        threadDetailCacheRef.current.set(threadId, { thread: displayThread, messages: res.messages });
         setSelectedThread(displayThread);
         setSelectedMessages(res.messages);
         setLoadingDetail(false);
@@ -216,12 +294,37 @@ export function App() {
           void api.updateThread(threadId, { isUnread: false }).catch(() => {});
         }
       } catch (err) {
+        if (detailReqSeqRef.current !== reqSeq) return;
+        if (detailSkeletonTimerRef.current) {
+          clearTimeout(detailSkeletonTimerRef.current);
+          detailSkeletonTimerRef.current = null;
+        }
         setLoadingDetail(false);
         pushToast(err instanceof Error ? err.message : 'Failed to load conversation');
       }
     },
     [pushToast]
   );
+
+  // Keep latest state in a ref so background status pollers don't re-fire on every tab/thread click
+  const latestQueryRef = useRef({
+    currentViewParam,
+    searchQuery,
+    selectedThreadId,
+    loadThreads,
+    loadBriefing,
+    loadRules,
+    pushToast,
+  });
+  latestQueryRef.current = {
+    currentViewParam,
+    searchQuery,
+    selectedThreadId,
+    loadThreads,
+    loadBriefing,
+    loadRules,
+    pushToast,
+  };
 
   useEffect(() => {
     if (!activeAccountId) return;
@@ -237,7 +340,7 @@ export function App() {
     }
   }, [activeAccountId, activeNav, loadBriefing, loadScheduled]);
 
-  // Poll account syncStatus when backend is actively syncing
+  // Poll account syncStatus when backend is actively syncing (only re-binds when account changes)
   useEffect(() => {
     if (!activeAccountId || activeAccountId === 'all') return;
     let alive = true;
@@ -258,12 +361,13 @@ export function App() {
           wasSyncing = false;
           setSyncing(false);
           setAccounts(res.accounts);
-          await loadThreads(activeAccountId, currentViewParam, searchQuery);
-          void loadBriefing(activeAccountId, true);
+          const q = latestQueryRef.current;
+          await q.loadThreads(activeAccountId, q.currentViewParam, q.searchQuery, { silent: true });
+          void q.loadBriefing(activeAccountId, true);
           if (curr?.syncError) {
-            pushToast(curr.syncError);
+            q.pushToast(curr.syncError);
           } else {
-            pushToast('Emails synced — organizing with Personal AI…');
+            q.pushToast('Emails synced — organizing with Personal AI…');
           }
         }
       } catch {
@@ -276,9 +380,9 @@ export function App() {
       alive = false;
       if (timer) clearTimeout(timer);
     };
-  }, [activeAccountId, currentViewParam, searchQuery, loadThreads, loadBriefing, pushToast]);
+  }, [activeAccountId]);
 
-  // Poll organize job status while running
+  // Poll organize job status while running (only re-binds when account changes)
   useEffect(() => {
     if (!activeAccountId) return;
     let active = true;
@@ -290,25 +394,27 @@ export function App() {
         const { status } = await api.getOrganizeStatus(activeAccountId);
         if (!active) return;
         setOrganizeStatus(status);
+        const q = latestQueryRef.current;
         if (status.running) {
           wasRunning = true;
-          void loadThreads(activeAccountId, currentViewParam, searchQuery);
+          void q.loadThreads(activeAccountId, q.currentViewParam, q.searchQuery, { silent: true });
           timer = setTimeout(poll, 1400);
         } else if (wasRunning) {
           wasRunning = false;
-          void loadThreads(activeAccountId, currentViewParam, searchQuery);
-          void loadBriefing(activeAccountId, true);
-          void loadRules();
-          if (selectedThreadId) {
-            void api.getThread(selectedThreadId).then((r) => {
+          void q.loadThreads(activeAccountId, q.currentViewParam, q.searchQuery, { silent: true });
+          void q.loadBriefing(activeAccountId, true);
+          void q.loadRules();
+          if (q.selectedThreadId) {
+            void api.getThread(q.selectedThreadId).then((r) => {
+              threadDetailCacheRef.current.set(r.thread.id, { thread: r.thread, messages: r.messages });
               setSelectedThread(r.thread);
               setSelectedMessages(r.messages);
             });
           }
           if (status.error) {
-            pushToast(status.error);
+            q.pushToast(status.error);
           } else {
-            pushToast('Inbox organized by Personal AI');
+            q.pushToast('Inbox organized by Personal AI');
           }
         }
       } catch {
@@ -321,7 +427,7 @@ export function App() {
       active = false;
       if (timer) clearTimeout(timer);
     };
-  }, [activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, loadBriefing, loadRules, pushToast]);
+  }, [activeAccountId]);
 
   const handleRunOrganize = useCallback(
     async (forceAll = false) => {
@@ -447,13 +553,20 @@ export function App() {
     [profile?.undoSendSeconds, activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadScheduled, loadThreads, openThreadDetail, pushToast]
   );
 
+  const invalidateCaches = useCallback((threadId?: string) => {
+    threadsCacheRef.current.clear();
+    if (threadId) threadDetailCacheRef.current.delete(threadId);
+    else threadDetailCacheRef.current.clear();
+  }, []);
+
   const handleArchive = useCallback(
     async (threadId: string) => {
       const target = threads.find((t) => t.id === threadId) || selectedThread;
       const nextArchived = target ? !target.isArchived : true;
       await api.updateThread(threadId, { isArchived: nextArchived, isUnread: false });
+      invalidateCaches(threadId);
       if (activeAccountId) {
-        await loadThreads(activeAccountId, currentViewParam, searchQuery);
+        await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
         if (activeNav === 'today') void loadBriefing(activeAccountId, true);
       }
       if (selectedThreadId === threadId && nextArchived) {
@@ -467,13 +580,14 @@ export function App() {
         nextArchived
           ? () => {
               void api.updateThread(threadId, { isArchived: false }).then(() => {
-                if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery);
+                invalidateCaches(threadId);
+                if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
               });
             }
           : undefined
       );
     },
-    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, activeNav, selectedThreadId, loadThreads, loadBriefing, pushToast]
+    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, activeNav, selectedThreadId, loadThreads, loadBriefing, pushToast, invalidateCaches]
   );
 
   const handleTrash = useCallback(
@@ -481,7 +595,8 @@ export function App() {
       const target = threads.find((t) => t.id === threadId) || selectedThread;
       const nextTrashed = target ? !target.isTrashed : true;
       await api.updateThread(threadId, { isTrashed: nextTrashed, isUnread: false });
-      if (activeAccountId) await loadThreads(activeAccountId, currentViewParam, searchQuery);
+      invalidateCaches(threadId);
+      if (activeAccountId) await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
       if (selectedThreadId === threadId) {
         setSelectedThreadId(null);
         setSelectedThread(null);
@@ -493,13 +608,14 @@ export function App() {
         nextTrashed
           ? () => {
               void api.updateThread(threadId, { isTrashed: false }).then(() => {
-                if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery);
+                invalidateCaches(threadId);
+                if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
               });
             }
           : undefined
       );
     },
-    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, pushToast]
+    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, pushToast, invalidateCaches]
   );
 
   const handleSpam = useCallback(
@@ -507,7 +623,8 @@ export function App() {
       const target = threads.find((t) => t.id === threadId) || selectedThread;
       const nextSpam = target ? !target.isSpam : true;
       await api.updateThread(threadId, { isSpam: nextSpam, isUnread: false });
-      if (activeAccountId) await loadThreads(activeAccountId, currentViewParam, searchQuery);
+      invalidateCaches(threadId);
+      if (activeAccountId) await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
       if (selectedThreadId === threadId) {
         setSelectedThreadId(null);
         setSelectedThread(null);
@@ -515,14 +632,15 @@ export function App() {
       }
       pushToast(nextSpam ? 'Reported as spam' : 'Moved out of spam');
     },
-    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, pushToast]
+    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, pushToast, invalidateCaches]
   );
 
   const handleSnooze = useCallback(
     async (threadId: string, snoozedUntil: string | null) => {
       await api.snoozeThread(threadId, snoozedUntil);
+      invalidateCaches(threadId);
       if (activeAccountId) {
-        await loadThreads(activeAccountId, currentViewParam, searchQuery);
+        await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
         if (activeNav === 'today') void loadBriefing(activeAccountId, true);
       }
       if (selectedThreadId === threadId && snoozedUntil) {
@@ -538,13 +656,14 @@ export function App() {
         snoozedUntil
           ? () => {
               void api.snoozeThread(threadId, null).then(() => {
-                if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery);
+                invalidateCaches(threadId);
+                if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
               });
             }
           : undefined
       );
     },
-    [activeAccountId, currentViewParam, searchQuery, activeNav, selectedThreadId, loadThreads, loadBriefing, pushToast]
+    [activeAccountId, currentViewParam, searchQuery, activeNav, selectedThreadId, loadThreads, loadBriefing, pushToast, invalidateCaches]
   );
 
   const handleBulkArchive = async (ids: string[]) => {
@@ -552,6 +671,7 @@ export function App() {
     setArchivingBulk(true);
     try {
       await api.bulkArchive(activeAccountId, ids);
+      invalidateCaches();
       if (selectedThreadId && ids.includes(selectedThreadId)) {
         setSelectedThreadId(null);
         setSelectedThread(null);
@@ -562,7 +682,7 @@ export function App() {
           ? { ...prev, digestSummary: [], digestThreadIds: [], counts: { ...prev.counts, digest: 0 } }
           : prev
       );
-      await loadThreads(activeAccountId, currentViewParam, searchQuery);
+      await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
       pushToast(`Archived ${ids.length} email${ids.length === 1 ? '' : 's'}`);
       void loadBriefing(activeAccountId, true);
     } catch (err) {
@@ -579,30 +699,42 @@ export function App() {
   ) => {
     if (!activeAccountId || ids.length === 0) return;
     await api.bulkAction({ threadIds: ids, action, category });
+    invalidateCaches();
     if (selectedThreadId && ids.includes(selectedThreadId) && ['archive', 'trash', 'spam'].includes(action)) {
       setSelectedThreadId(null);
       setSelectedThread(null);
       setSelectedMessages([]);
     }
-    await loadThreads(activeAccountId, currentViewParam, searchQuery);
+    await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
     pushToast(`Updated ${ids.length} email${ids.length === 1 ? '' : 's'}`);
   };
 
   const handleJumpToThread = async (threadId: string) => {
-    setActiveNav('inbox');
-    setSelectedThreadId(threadId);
-    setSelectedThread(null);
-    setSelectedMessages([]);
-    setLoadingDetail(true);
+    const reqSeq = ++detailReqSeqRef.current;
+    if (detailSkeletonTimerRef.current) {
+      clearTimeout(detailSkeletonTimerRef.current);
+      detailSkeletonTimerRef.current = null;
+    }
     try {
       const res = await api.getThread(threadId);
-      if (res.thread.isTrashed) setInboxSplit('trash');
-      else if (res.thread.isSpam) setInboxSplit('spam');
-      else if (res.thread.isArchived) setInboxSplit('archived');
-      else if (res.thread.aiTriaged) setInboxSplit(res.thread.aiCategory);
-      else setInboxSplit('all');
+      if (detailReqSeqRef.current !== reqSeq) return;
+      const targetSplit: InboxSplit = res.thread.isTrashed
+        ? 'trash'
+        : res.thread.isSpam
+          ? 'spam'
+          : res.thread.isArchived
+            ? 'archived'
+            : res.thread.aiTriaged
+              ? res.thread.aiCategory
+              : 'all';
 
       const displayThread = res.thread.isUnread ? { ...res.thread, isUnread: false } : res.thread;
+      threadDetailCacheRef.current.set(threadId, { thread: displayThread, messages: res.messages });
+
+      // Update nav, split, and detail together in one batch so the list never flashes the wrong tab
+      setActiveNav('inbox');
+      setInboxSplit(targetSplit);
+      setSelectedThreadId(threadId);
       setSelectedThread(displayThread);
       setSelectedMessages(res.messages);
       setLoadingDetail(false);
@@ -840,6 +972,7 @@ export function App() {
             filterUnreadOnly={filterUnreadOnly}
             onToggleUnreadOnly={() => setFilterUnreadOnly((v) => !v)}
             threads={threads}
+            threadsReady={threadsViewReady}
             loadingThreads={loadingThreads}
             archivingBulk={archivingBulk}
             counts={counts}
@@ -856,6 +989,9 @@ export function App() {
             onUpdateThread={(updated) => {
               setSelectedThread(updated);
               setThreads((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+              const cached = threadDetailCacheRef.current.get(updated.id);
+              if (cached) threadDetailCacheRef.current.set(updated.id, { ...cached, thread: updated });
+              threadsCacheRef.current.clear();
             }}
             onMessagesUpdated={(msgs) => setSelectedMessages(msgs)}
             onQueuedSend={handleQueuedSend}

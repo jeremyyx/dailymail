@@ -30,6 +30,7 @@ interface Props {
   filterUnreadOnly: boolean;
   onToggleUnreadOnly: () => void;
   threads: MailThread[];
+  threadsReady: boolean;
   loadingThreads: boolean;
   archivingBulk: boolean;
   counts: ThreadCounts;
@@ -85,6 +86,7 @@ export const InboxView: React.FC<Props> = ({
   filterUnreadOnly,
   onToggleUnreadOnly,
   threads,
+  threadsReady,
   loadingThreads,
   archivingBulk,
   counts,
@@ -366,7 +368,7 @@ export const InboxView: React.FC<Props> = ({
         {/* Thread list column */}
         <div className="thread-list-col">
           <div style={{ flex: 1, overflowY: 'auto' }}>
-            {loadingThreads && threads.length === 0 ? (
+            {loadingThreads && (!threadsReady || threads.length === 0) ? (
               <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 14 }}>
                 {[0, 1, 2, 3, 4].map((i) => (
                   <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingBottom: 12, borderBottom: '1px solid var(--border-subtle)' }}>
@@ -379,7 +381,7 @@ export const InboxView: React.FC<Props> = ({
                   </div>
                 ))}
               </div>
-            ) : threads.length === 0 ? (
+            ) : !threadsReady ? null : threads.length === 0 ? (
               <div
                 style={{
                   padding: '48px 20px',
