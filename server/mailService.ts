@@ -810,41 +810,55 @@ async function syncOutlookOAuthAccount(
   return { syncedCount, newThreads: Array.from(newThreadIds) };
 }
 
+const inFlightSyncs = new Map<string, Promise<{ syncedCount: number; newThreads: string[] }>>();
+
 export async function syncMailAccount(accountId: string): Promise<{ syncedCount: number; newThreads: string[] }> {
-  const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId) as unknown as AccountRow | undefined;
-  if (!account) throw new Error('Account not found');
-
-  db.prepare('UPDATE accounts SET sync_status = ?, sync_error = NULL WHERE id = ?').run('syncing', accountId);
-
-  try {
-    const auth = await resolveAccountAuth(account);
-    let result: { syncedCount: number; newThreads: string[] };
-
-    if (account.provider === 'demo') {
-      result = { syncedCount: 0, newThreads: [] };
-    } else if (account.auth_type === 'oauth2' && account.provider === 'gmail' && auth.accessToken) {
-      result = await syncGmailOAuthAccount(account, auth.accessToken);
-    } else if (account.auth_type === 'oauth2' && account.provider === 'outlook' && auth.accessToken) {
-      result = await syncOutlookOAuthAccount(account, auth.accessToken);
-    } else {
-      if (!account.imap_host) {
-        throw new Error('Account is missing IMAP host configuration.');
-      }
-      result = await syncImapMessages(account, auth);
-    }
-
-    db.prepare('UPDATE accounts SET sync_status = ?, last_synced_at = ?, sync_error = NULL WHERE id = ?').run(
-      'idle',
-      new Date().toISOString(),
-      accountId
-    );
-    return result;
-  } catch (err) {
-    const stage = account.auth_type === 'oauth2' ? 'API' : 'IMAP';
-    const message = formatFriendlyError(err, stage);
-    db.prepare('UPDATE accounts SET sync_status = ?, sync_error = ? WHERE id = ?').run('error', message, accountId);
-    throw new Error(message);
+  const existing = inFlightSyncs.get(accountId);
+  if (existing) {
+    return existing;
   }
+
+  const job = (async () => {
+    const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId) as unknown as AccountRow | undefined;
+    if (!account) throw new Error('Account not found');
+
+    db.prepare('UPDATE accounts SET sync_status = ?, sync_error = NULL WHERE id = ?').run('syncing', accountId);
+
+    try {
+      const auth = await resolveAccountAuth(account);
+      let result: { syncedCount: number; newThreads: string[] };
+
+      if (account.provider === 'demo') {
+        result = { syncedCount: 0, newThreads: [] };
+      } else if (account.auth_type === 'oauth2' && account.provider === 'gmail' && auth.accessToken) {
+        result = await syncGmailOAuthAccount(account, auth.accessToken);
+      } else if (account.auth_type === 'oauth2' && account.provider === 'outlook' && auth.accessToken) {
+        result = await syncOutlookOAuthAccount(account, auth.accessToken);
+      } else {
+        if (!account.imap_host) {
+          throw new Error('Account is missing IMAP host configuration.');
+        }
+        result = await syncImapMessages(account, auth);
+      }
+
+      db.prepare('UPDATE accounts SET sync_status = ?, last_synced_at = ?, sync_error = NULL WHERE id = ?').run(
+        'idle',
+        new Date().toISOString(),
+        accountId
+      );
+      return result;
+    } catch (err) {
+      const stage = account.auth_type === 'oauth2' ? 'API' : 'IMAP';
+      const message = formatFriendlyError(err, stage);
+      db.prepare('UPDATE accounts SET sync_status = ?, sync_error = ? WHERE id = ?').run('error', message, accountId);
+      throw new Error(message);
+    } finally {
+      inFlightSyncs.delete(accountId);
+    }
+  })();
+
+  inFlightSyncs.set(accountId, job);
+  return job;
 }
 
 async function syncImapMessages(
@@ -852,12 +866,23 @@ async function syncImapMessages(
   auth: { user: string; pass?: string; accessToken?: string }
 ): Promise<{ syncedCount: number; newThreads: string[] }> {
   const client = createImapClient(account.imap_host!, account.imap_port, Boolean(account.imap_secure), auth);
-  await client.connect();
+
+  // Hard 45s safety ceiling so a stalled IMAP socket/TLS close can never leave sync stuck forever
+  let timedOut = false;
+  const hardTimeout = setTimeout(() => {
+    timedOut = true;
+    try {
+      client.close();
+    } catch {
+      // ignore
+    }
+  }, 45000);
 
   const newThreadIds = new Set<string>();
   let syncedCount = 0;
 
   try {
+    await client.connect();
     const lock = await client.getMailboxLock('INBOX');
     try {
       const sinceDate = new Date(Date.now() - (account.sync_days || 30) * 24 * 3600 * 1000);
@@ -1054,8 +1079,26 @@ async function syncImapMessages(
     } finally {
       lock.release();
     }
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('IMAP sync timed out after 45s. Please try again.');
+    }
+    throw err;
   } finally {
-    await client.logout().catch(() => {});
+    clearTimeout(hardTimeout);
+    await Promise.race([
+      client.logout().catch(() => {}),
+      new Promise<void>((resolve) =>
+        setTimeout(() => {
+          try {
+            client.close();
+          } catch {
+            // ignore
+          }
+          resolve();
+        }, 3000)
+      ),
+    ]);
   }
 
   return { syncedCount, newThreads: Array.from(newThreadIds) };

@@ -85,6 +85,7 @@ export function App() {
 
   const [organizeStatus, setOrganizeStatus] = useState<OrganizeStatus | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const manualSyncInFlightRef = useRef(false);
   const [oauthCaps, setOauthCaps] = useState<OAuthCapabilities | null>(null);
 
   const [askOpen, setAskOpen] = useState(false);
@@ -401,15 +402,20 @@ export function App() {
 
   // Poll account syncStatus when backend is actively syncing (only re-binds when account changes)
   useEffect(() => {
-    if (!activeAccountId || activeAccountId === 'all') return;
+    if (!activeAccountId || activeAccountId === 'all') {
+      if (!manualSyncInFlightRef.current) setSyncing(false);
+      return;
+    }
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let wasSyncing = false;
+    let consecutiveErrors = 0;
 
     const checkSync = async () => {
       try {
         const res = await api.getAccounts();
         if (!alive) return;
+        consecutiveErrors = 0;
         const curr = res.accounts.find((a) => a.id === activeAccountId);
         if (curr?.syncStatus === 'syncing') {
           wasSyncing = true;
@@ -418,7 +424,7 @@ export function App() {
           timer = setTimeout(checkSync, 1500);
         } else if (wasSyncing) {
           wasSyncing = false;
-          setSyncing(false);
+          if (!manualSyncInFlightRef.current) setSyncing(false);
           setAccounts(res.accounts);
           const q = latestQueryRef.current;
           await q.loadThreads(activeAccountId, q.currentViewParam, q.searchQuery, { silent: true });
@@ -426,11 +432,21 @@ export function App() {
           if (curr?.syncError) {
             q.pushToast(curr.syncError);
           } else {
-            q.pushToast('Emails synced — organizing with Personal AI…');
+            q.pushToast('Emails synced');
           }
+        } else {
+          // Reconcile stale syncing UI if effect re-mounted after account switch or backend finished
+          if (!manualSyncInFlightRef.current) setSyncing(false);
         }
       } catch {
-        // ignore
+        if (!alive) return;
+        consecutiveErrors++;
+        if (wasSyncing && consecutiveErrors < 3) {
+          timer = setTimeout(checkSync, 2000);
+        } else if (!manualSyncInFlightRef.current) {
+          wasSyncing = false;
+          setSyncing(false);
+        }
       }
     };
 
@@ -438,6 +454,7 @@ export function App() {
     return () => {
       alive = false;
       if (timer) clearTimeout(timer);
+      if (!manualSyncInFlightRef.current) setSyncing(false);
     };
   }, [activeAccountId]);
 
@@ -543,11 +560,15 @@ export function App() {
   };
 
   const handleSync = async () => {
-    if (!activeAccountId) return;
+    if (!activeAccountId || manualSyncInFlightRef.current) return;
+    manualSyncInFlightRef.current = true;
     setSyncing(true);
     try {
       const res = await api.syncAccount(activeAccountId);
-      await loadThreads(activeAccountId, currentViewParam, searchQuery);
+      await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
+      if (activeNav === 'today') {
+        void loadBriefing(activeAccountId, true);
+      }
       if (res.syncedCount && res.syncedCount > 0) {
         pushToast(`Synced ${res.syncedCount} new emails`);
         void handleRunOrganize(false);
@@ -555,8 +576,15 @@ export function App() {
         pushToast('Inbox is up to date');
       }
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Sync failed');
+      const msg =
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Sync timed out — please try again'
+          : err instanceof Error
+            ? err.message
+            : 'Sync failed';
+      pushToast(msg);
     } finally {
+      manualSyncInFlightRef.current = false;
       setSyncing(false);
     }
   };

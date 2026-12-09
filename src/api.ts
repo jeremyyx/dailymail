@@ -109,8 +109,14 @@ export const api = {
 
   deleteAccount: (id: string) => request<{ ok: boolean }>(`/api/accounts/${id}`, { method: 'DELETE' }),
 
-  syncAccount: (id: string) =>
-    request<{ ok: boolean; syncedCount?: number }>(`/api/accounts/${id}/sync`, { method: 'POST' }),
+  syncAccount: (id: string) => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 50000);
+    return request<{ ok: boolean; syncedCount?: number }>(`/api/accounts/${id}/sync`, {
+      method: 'POST',
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timeout));
+  },
 
   startOAuth: (provider: 'gmail' | 'outlook') => request<{ url: string }>(`/api/oauth/${provider}/start`),
 
