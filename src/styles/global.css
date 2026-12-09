@@ -345,7 +345,8 @@ select:focus-visible,
 .segment-control {
   display: inline-flex;
   align-items: center;
-  padding: 2px;
+  flex-shrink: 0;
+  padding: 3px;
   gap: 2px;
   background: var(--fill-hover);
   border-radius: var(--radius-12);
@@ -359,9 +360,12 @@ select:focus-visible,
   background: transparent;
   color: var(--text-secondary);
   font: var(--Label-button3);
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   transition: background var(--motion-duration-fast), color var(--motion-duration-fast), box-shadow var(--motion-duration-fast);
 }
@@ -451,6 +455,7 @@ select:focus-visible,
   display: flex;
   align-items: center;
   gap: 10px;
+  flex: 1;
   min-width: 0;
 }
 
