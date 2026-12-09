@@ -351,28 +351,63 @@ export async function runAiChat(
   const { temperature = 0.25, maxTokens = 900, thinking = false } = options;
   const aiCfg = await getRuntimeAiConfig();
 
-  const body: Record<string, unknown> = {
-    model: aiCfg.model,
-    messages,
-    temperature,
-    max_tokens: maxTokens,
-    chat_template_kwargs: {
-      enable_thinking: thinking,
-    },
+  const sendRequest = async (modelId: string) => {
+    const body: Record<string, unknown> = {
+      model: modelId,
+      messages,
+      temperature,
+      max_tokens: maxTokens,
+      chat_template_kwargs: {
+        enable_thinking: thinking,
+      },
+    };
+    return fetch(`${aiCfg.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(aiCfg.apiKey ? { Authorization: `Bearer ${aiCfg.apiKey}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
   };
 
-  const res = await fetch(`${aiCfg.baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(aiCfg.apiKey ? { Authorization: `Bearer ${aiCfg.apiKey}` } : {}),
-    },
-    body: JSON.stringify(body),
-  });
+  let activeModel = aiCfg.model;
+  let res = await sendRequest(activeModel);
 
+  // Auto-heal when the Tiiny box switched its loaded model while an old model ID was pinned in DB
   if (!res.ok) {
     const errText = await res.text().catch(() => res.statusText);
-    throw new Error(`Personal AI request failed (${res.status}): ${errText.slice(0, 200)}`);
+    const isStaleModel =
+      res.status === 404 && /model_not_found|is not loaded|does not exist|not found/i.test(errText);
+
+    if (isStaleModel) {
+      try {
+        const { models } = await listAiModels({ baseUrl: aiCfg.baseUrl, apiKey: aiCfg.apiKey });
+        const liveModel = models.find((m) => m.supports_chat !== false)?.id || models[0]?.id || '';
+        if (liveModel && liveModel !== activeModel) {
+          console.warn(`[AI auto-heal] Model "${activeModel}" not loaded; switching to live model "${liveModel}"`);
+          // Unpin stale model in DB so future calls follow whatever model the box loads
+          db.prepare("UPDATE ai_config SET model = '', updated_at = ? WHERE id = 'default'").run(
+            new Date().toISOString()
+          );
+          activeModel = liveModel;
+          res = await sendRequest(activeModel);
+          if (!res.ok) {
+            const retryErr = await res.text().catch(() => res.statusText);
+            throw new Error(`Personal AI request failed (${res.status}): ${retryErr.slice(0, 200)}`);
+          }
+        } else {
+          throw new Error(`Personal AI request failed (${res.status}): ${errText.slice(0, 200)}`);
+        }
+      } catch (healErr) {
+        if (healErr instanceof Error && healErr.message.startsWith('Personal AI request failed')) {
+          throw healErr;
+        }
+        throw new Error(`Personal AI request failed (${res.status}): ${errText.slice(0, 200)}`);
+      }
+    } else {
+      throw new Error(`Personal AI request failed (${res.status}): ${errText.slice(0, 200)}`);
+    }
   }
 
   const data = (await res.json()) as {
@@ -384,7 +419,7 @@ export async function runAiChat(
   content = content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   return {
     content,
-    model: typeof data.model === 'string' && data.model ? data.model : aiCfg.model,
+    model: typeof data.model === 'string' && data.model ? data.model : activeModel,
     baseUrl: aiCfg.baseUrl,
     provider: 'tiiny',
   };

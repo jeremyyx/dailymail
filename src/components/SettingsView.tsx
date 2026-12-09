@@ -1017,6 +1017,7 @@ export const SettingsView: React.FC<Props> = ({
                         value={aiModel}
                         onChange={(e) => setAiModel(e.target.value)}
                       >
+                        <option value="">Auto-detect loaded model (recommended)</option>
                         {aiModelsList
                           .filter((m) => m.supports_chat !== false)
                           .map((m) => (
