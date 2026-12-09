@@ -324,7 +324,9 @@ export const ThreadDetail: React.FC<Props> = ({
     fyi: { label: 'FYI', cls: 'pill-teal' },
     digest: { label: 'Digest', cls: 'pill-neutral' },
   };
-  const cat = categoryLabel[thread.aiCategory] || categoryLabel.priority;
+  const cat = !thread.aiTriaged
+    ? { label: 'New', cls: 'pill-neutral' }
+    : categoryLabel[thread.aiCategory] || categoryLabel.priority;
 
   return (
     <div className="thread-reader-col">

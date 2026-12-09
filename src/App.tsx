@@ -46,7 +46,7 @@ export function App() {
   const [initializing, setInitializing] = useState(true);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activeNav, setActiveNav] = useState<NavSection>('today');
-  const [inboxSplit, setInboxSplit] = useState<InboxSplit>('priority');
+  const [inboxSplit, setInboxSplit] = useState<InboxSplit>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [filterHasAttachment, setFilterHasAttachment] = useState(false);
   const [filterUnreadOnly, setFilterUnreadOnly] = useState(false);
@@ -951,7 +951,7 @@ export function App() {
             onOpenAsk={() => setAskOpen(true)}
             onOpenInbox={() => {
               setActiveNav('inbox');
-              setInboxSplit('priority');
+              setInboxSplit('all');
             }}
           />
         )}

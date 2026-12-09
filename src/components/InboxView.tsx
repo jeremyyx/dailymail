@@ -139,6 +139,7 @@ export const InboxView: React.FC<Props> = ({
   };
 
   const primarySplits: Array<{ id: InboxSplit; label: string; count?: number }> = [
+    { id: 'all', label: 'All', count: counts.all },
     { id: 'priority', label: 'Priority', count: counts.priority },
     { id: 'waiting', label: 'Waiting', count: counts.waiting },
     { id: 'fyi', label: 'FYI', count: counts.fyi },
@@ -146,13 +147,19 @@ export const InboxView: React.FC<Props> = ({
   ];
 
   const secondarySplits: Array<{ id: InboxSplit; label: string }> = [
-    { id: 'all', label: 'All' },
     { id: 'starred', label: 'Starred' },
     { id: 'sent', label: 'Sent' },
     { id: 'archived', label: 'Archived' },
     { id: 'trash', label: 'Trash' },
     { id: 'spam', label: 'Spam' },
   ];
+
+  const categoryBadgeMap: Record<string, { label: string; cls: string }> = {
+    priority: { label: 'Priority', cls: 'pill-blue' },
+    waiting: { label: 'Waiting', cls: 'pill-orange' },
+    fyi: { label: 'FYI', cls: 'pill-teal' },
+    digest: { label: 'Digest', cls: 'pill-neutral' },
+  };
 
   const isOrganizing = Boolean(organizeStatus?.running);
 
@@ -399,7 +406,9 @@ export const InboxView: React.FC<Props> = ({
                       ? 'No drafts waiting'
                       : mode === 'snoozed'
                         ? 'No snoozed emails'
-                        : `All clear in ${split}`}
+                        : split === 'all'
+                          ? 'Your inbox is empty'
+                          : `All clear in ${split}`}
                 </div>
                 <div style={{ font: 'var(--Label-regular)' }}>
                   {searchQuery
@@ -518,8 +527,29 @@ export const InboxView: React.FC<Props> = ({
                       {t.aiSummary || t.snippet}
                     </div>
 
-                    {(t.aiDraft || t.aiUrgency === 'high' || t.aiDates.length > 0 || t.snoozedUntil) && (
+                    {((mode === 'inbox' && split === 'all') ||
+                      !t.aiTriaged ||
+                      t.aiDraft ||
+                      t.aiUrgency === 'high' ||
+                      t.aiDates.length > 0 ||
+                      t.snoozedUntil) && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 3, paddingLeft: 23, flexWrap: 'wrap' }}>
+                        {!t.aiTriaged ? (
+                          <span className="pill pill-neutral" style={{ height: 18, fontSize: 11 }}>
+                            New
+                          </span>
+                        ) : (
+                          mode === 'inbox' &&
+                          split === 'all' &&
+                          categoryBadgeMap[t.aiCategory] && (
+                            <span
+                              className={`pill ${categoryBadgeMap[t.aiCategory].cls}`}
+                              style={{ height: 18, fontSize: 11 }}
+                            >
+                              {categoryBadgeMap[t.aiCategory].label}
+                            </span>
+                          )
+                        )}
                         {t.aiDraft && (
                           <span className="pill pill-green" style={{ height: 18, fontSize: 11 }}>
                             <FileEdit size={10} />
