@@ -475,13 +475,17 @@ export const ConnectModal: React.FC<Props> = ({
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                         <KeyRound size={15} style={{ color: 'var(--icon-emphasis)' }} />
                         <span style={{ font: 'var(--Title2-Emphasized)' }}>
-                          Enable 1-click {selectedId === 'gmail' ? 'Gmail' : 'Outlook'} sign-in
+                          Enable 1-click {selectedId === 'gmail' ? 'Google (Gmail & Calendar)' : 'Outlook (Mail & Calendar)'}
                         </span>
                       </div>
                     )}
 
                     {(!isOAuthReady || showOAuthSetup) && (
-                      <form onSubmit={handleSaveOAuth} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <form
+                        onSubmit={handleSaveOAuth}
+                        autoComplete="off"
+                        style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+                      >
                         {oauthDetail?.redirectUri && (
                           <div>
                             <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>
@@ -507,8 +511,11 @@ export const ConnectModal: React.FC<Props> = ({
                           </label>
                           <input
                             className="input input-compact"
+                            name="oauth_client_id"
+                            autoComplete="off"
+                            spellCheck={false}
                             required
-                            placeholder="Paste Client ID"
+                            placeholder="Paste Client ID (xxx.apps.googleusercontent.com)"
                             value={oauthClientId}
                             onChange={(e) => setOauthClientId(e.target.value)}
                           />
@@ -520,9 +527,11 @@ export const ConnectModal: React.FC<Props> = ({
                           </label>
                           <input
                             className="input input-compact"
+                            name="oauth_client_secret"
                             type="password"
+                            autoComplete="new-password"
                             required
-                            placeholder="Paste Client Secret"
+                            placeholder="Paste Client Secret (GOCSPX-...)"
                             value={oauthClientSecret}
                             onChange={(e) => setOauthClientSecret(e.target.value)}
                           />
