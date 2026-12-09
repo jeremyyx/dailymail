@@ -1,0 +1,4 @@
+reports/
+*.zip
+task-runtime.json
+task-runtime*.json

@@ -292,6 +292,11 @@ const HighlightBox: React.FC<{ children: React.ReactNode }> = ({ children }) => 
   </div>
 );
 
+// Show the redirect URI for the actual external origin (compose-manager may
+// publish the app on a different host port than the container's internal 3001).
+const publicOrigin =
+  typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:3001';
+
 function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', redirectUri?: string): GuideStep[] {
   if (providerId === 'gmail' && gmailMode === 'app_password') {
     return [
@@ -468,7 +473,7 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
                   whiteSpace: 'nowrap',
                 }}
               >
-                {redirectUri || 'http://127.0.0.1:3001/api/oauth/gmail/callback'}
+                {redirectUri || `${publicOrigin}/api/oauth/gmail/callback`}
               </div>
               <HighlightBox>
                 <span style={{ fontSize: 11, fontWeight: 600 }}>client_secret_xxx.json</span>
@@ -519,7 +524,7 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
                   whiteSpace: 'nowrap',
                 }}
               >
-                {redirectUri || 'http://127.0.0.1:3001/api/oauth/outlook/callback'}
+                {redirectUri || `${publicOrigin}/api/oauth/outlook/callback`}
               </span>
             </HighlightBox>
           </MiniWindow>

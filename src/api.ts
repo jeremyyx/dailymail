@@ -1,4 +1,5 @@
 import type {
+  AiModelInfo,
   AiProviderConfig,
   AiRule,
   AskInboxResponse,
@@ -356,8 +357,30 @@ export const api = {
 
   getAiConfig: () => request<{ config: AiProviderConfig }>('/api/ai/config'),
 
+  getAiModels: () =>
+    request<{
+      provider: 'tiiny';
+      base_url: string;
+      model: string;
+      models: AiModelInfo[];
+      error?: string;
+      route: { provider: 'tiiny'; base_url: string; model: string };
+    }>('/api/ai/models'),
+
   testAiConfig: (payload: { baseUrl?: string; apiKey?: string; model?: string }) =>
-    request<{ ok: boolean; models: string[]; activeModel: string; message: string }>('/api/ai/config/test', {
+    request<{
+      ok: boolean;
+      models: string[];
+      modelDetails: AiModelInfo[];
+      activeModel: string;
+      message: string;
+    }>('/api/ai/config/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  testAiChat: (payload: { message: string; history?: Array<{ role: 'user' | 'assistant'; content: string }> }) =>
+    request<{ reply: string; text: string; model: string; provider: 'tiiny'; base_url: string }>('/api/ai/chat', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

@@ -1,0 +1,63 @@
+{
+  "check": "runtime",
+  "status": "passed",
+  "stage": "runtime",
+  "paths": {
+    "deploy_dir": "/home/tiiny/dailymail-runtime/deploy",
+    "package_dir": "/home/tiiny/dailymail-runtime/deploy/package",
+    "task_config": "/home/tiiny/dailymail-runtime/deploy/task.json",
+    "zip_path": "/home/tiiny/dailymail-runtime/deploy/dailymail-1.0.0-0.5.zip",
+    "run_id": "dailymail-agentstore-20261209e",
+    "run_dir": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e",
+    "state_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/state.json",
+    "summary_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/summary.json",
+    "report_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/runtime-20261209T064337830101Z-88a772.json",
+    "config_used": "/home/tiiny/dailymail-runtime/task-e.json"
+  },
+  "candidate": {
+    "sha256": "0a7d7872c228a9630c527a602fbccc71285f516757325e5507175bf2696d3571",
+    "receipt_sha256": "22e3bb8033a1402f96796a08a47a265402d86ca10a2157fd4536a26eeca7c204"
+  },
+  "execution": {
+    "location": "test-daemon",
+    "environment_id": "1f197e6d-c1c7-4dbf-b37b-6b3831821119",
+    "evidence_type": "declared",
+    "placement_verified": false,
+    "corroboration_required": "daemon_task_record",
+    "external_agent_reachability": "not_verified"
+  },
+  "evidence": {
+    "containers": [
+      {
+        "name": "wa-dailymail-app",
+        "role": "service",
+        "status": "running",
+        "health": "healthy",
+        "exit_code": 0
+      }
+    ],
+    "backend": "compose-manager",
+    "service_id": "dailymail"
+  },
+  "duration_seconds": 0.111,
+  "requests": [
+    {
+      "method": "GET",
+      "url": "http://10.77.54.241:80/api/services",
+      "http_status": 200,
+      "curl_exit": 0,
+      "bytes": 139304,
+      "body_sha256": "38887615f582d83e284cf56000ae42520a74cebdd7c91cd1a5f6bcb0a55dd57e",
+      "content_type": "application/json"
+    },
+    {
+      "method": "GET",
+      "url": "http://10.77.54.241:80/api/services/dailymail/status",
+      "http_status": 200,
+      "curl_exit": 0,
+      "bytes": 184,
+      "body_sha256": "0aa520945c3a01923d49a9638130bc19376207b1301ccc5fcfab3f86663a9142",
+      "content_type": "application/json"
+    }
+  ]
+}
