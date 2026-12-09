@@ -132,6 +132,9 @@ async function resolveAccountAuth(account: AccountRow): Promise<{
   pass?: string;
   accessToken?: string;
 }> {
+  if (account.provider === 'demo') {
+    return { user: account.username || account.email, pass: '' };
+  }
   const secret = decryptSecret<StoredSecret>(account.encrypted_secret);
   if (!secret) {
     throw new Error('Stored credentials could not be decrypted. Please reconnect this account.');

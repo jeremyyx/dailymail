@@ -194,6 +194,14 @@ async function main() {
   // Warm up Today briefing cache so Today loads immediately on camera
   await apiJson(`/api/briefing?accountId=${seeded.accountId}&refresh=1`);
 
+  // Temporarily use a crisp 3s Undo Send window during recording so the sent reply lands on camera smoothly
+  const origProfile = await apiJson<{ profile: { undoSendSeconds: number } }>('/api/profile');
+  const prevUndoSec = origProfile.profile.undoSendSeconds ?? 8;
+  await apiJson('/api/profile', {
+    method: 'PATCH',
+    body: JSON.stringify({ undoSendSeconds: 3 }),
+  });
+
   const tmpVideoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tiiny-demo1-video-'));
   console.log('[2/4] Launching local Chrome recorder (1440×900)...');
 
@@ -295,12 +303,43 @@ async function main() {
     await page.keyboard.press('Escape');
     await sleep(600);
 
-    // --- SCENE 5: Chinese Boss Urgent Email + Bilingual AI Draft ---
-    await setCaption(page, '4 / 4 · 老板中文急件自动生成中文回复草稿，右下角一键即回');
-    await smoothClick(page, page.locator('.thread-row', { hasText: '王总' }).first(), 2800);
+    // --- SCENE 5: Chinese Boss Urgent Email -> AI Shorthand Expand -> Actually Send Reply! ---
+    await setCaption(page, '4 / 5 · 老板中文急件：输入一句口语要点，本地 AI 扩写成完整商务回复');
+    await smoothClick(page, page.locator('.thread-row', { hasText: '王总' }).first(), 1600);
+
+    // Ensure Reply dock is expanded
+    const expandReplyBtn = page.locator('button[aria-label="Expand reply box"]');
+    if (await expandReplyBtn.isVisible().catch(() => false)) {
+      await smoothClick(page, expandReplyBtn, 500);
+    }
+
+    const shorthandInput = page.locator('input[placeholder*="Tell your AI what to say"]').first();
+    await smoothClick(page, shorthandInput, 300);
+    await shorthandInput.pressSequentially(
+      '已用本地模型核对合同和截图：确认总价$18,500含2台本地节点+50席位（首付50%）；第4条确有12个月自动续约（需提前60天通知）和3个月赔付上限，建议签约前先让法务修改。',
+      { delay: 24 }
+    );
+    await sleep(450);
+
+    // Click Expand button so viewer sees live AI rewriting the reply draft
+    await smoothClick(page, page.locator('button', { hasText: 'Expand' }).first(), 400);
+    // Wait for generating spinner to complete ("Regenerate" / "Draft with AI" back and textarea updated)
+    await page.locator('button', { hasText: 'Drafting…' }).waitFor({ state: 'hidden', timeout: 25000 }).catch(() => {});
+    await sleep(2200);
+
+    // Actually click Send!
+    await setCaption(page, '确认无误直接点击发送（支持 3 秒 Undo 撤回防误发，随即真实入库呈现）');
+    const sendBtn = page.locator('.composer-card button', { hasText: /^Send$/ }).first();
+    await smoothClick(page, sendBtn, 800);
+
+    // Wait for Undo Send window (3s) + auto-refresh so Jeremy's real sent reply card renders in the thread!
+    await page.locator('article').nth(1).waitFor({ state: 'visible', timeout: 14000 }).catch(() => {});
+    await smoothScrollReader(page, 900);
+    await setCaption(page, '回复已成功发出 · 完整会话记录实时归档');
+    await sleep(2800);
 
     // --- SCENE 6: Settings -> Local AI Provider Proof ---
-    await setCaption(page, '100% 本地模型推理（http://10.77.25.25/v1）· 零云端数据留存 · 零 Token 账单');
+    await setCaption(page, '5 / 5 · 100% 本地模型推理（http://10.77.25.25/v1）· 零云端留存 · 零 Token 账单');
     await smoothClick(page, page.locator('aside button', { hasText: 'Settings' }).first(), 800);
 
     const aiProviderSection = page.locator('section', { hasText: 'AI provider' }).first();
@@ -318,6 +357,12 @@ async function main() {
     await setCaption(page, 'Tiiny Mail × Local AI — 你的私有 AI 邮件副驾');
     await sleep(2000);
   } finally {
+    // Restore user's original undoSendSeconds setting
+    await apiJson('/api/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({ undoSendSeconds: prevUndoSec }),
+    }).catch(() => {});
+
     const video = page.video();
     await context.close();
     await browser.close();
