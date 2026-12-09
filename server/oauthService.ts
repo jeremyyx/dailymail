@@ -296,7 +296,7 @@ export async function refreshOAuthAccessToken(
       client_secret: creds.clientSecret,
       refresh_token: refreshToken,
       grant_type: 'refresh_token',
-      scope: 'openid email profile offline_access User.Read Mail.ReadWrite Mail.Send',
+      scope: 'openid email profile offline_access User.Read Mail.ReadWrite Mail.Send Calendars.Read',
     }),
   });
   const data = (await res.json()) as {

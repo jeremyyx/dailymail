@@ -20,11 +20,20 @@ export interface FreeSlot {
   durationMin: number;
 }
 
+export function normalizeIcsFeedUrl(raw: string): string {
+  return raw.trim().replace(/^webcals?:\/\//i, 'https://');
+}
+
 function ensureLocalCalendarSource(): string {
   const existing = db
-    .prepare("SELECT id FROM calendar_sources WHERE id = 'cal-local-default'")
-    .get() as { id: string } | undefined;
-  if (existing) return existing.id;
+    .prepare("SELECT id, name FROM calendar_sources WHERE id = 'cal-local-default'")
+    .get() as { id: string; name: string } | undefined;
+  if (existing) {
+    if (existing.name === 'Tiiny Mail Calendar') {
+      db.prepare("UPDATE calendar_sources SET name = 'Daily Mail Calendar' WHERE id = 'cal-local-default'").run();
+    }
+    return existing.id;
+  }
 
   const now = new Date().toISOString();
   db.prepare(
@@ -32,6 +41,27 @@ function ensureLocalCalendarSource(): string {
      VALUES ('cal-local-default', 'Daily Mail Calendar', 'local', NULL, NULL, 1, ?, ?)`
   ).run(now, now);
   return 'cal-local-default';
+}
+
+export function ensureOAuthCalendarSource(
+  accountId: string,
+  provider: 'gmail' | 'outlook',
+  email: string
+): string {
+  const calProvider = provider === 'gmail' ? 'google' : 'outlook';
+  const existing = db
+    .prepare('SELECT id FROM calendar_sources WHERE account_id = ? AND provider = ? LIMIT 1')
+    .get(accountId, calProvider) as { id: string } | undefined;
+  if (existing) return existing.id;
+
+  const id = `cal-${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+  const label = `${provider === 'gmail' ? 'Google' : 'Outlook'} Calendar (${email})`;
+  db.prepare(
+    `INSERT INTO calendar_sources (id, name, provider, account_id, ics_url, is_enabled, created_at)
+     VALUES (?, ?, ?, ?, NULL, 1, ?)`
+  ).run(id, label, calProvider, accountId, now);
+  return id;
 }
 
 export function addLocalCalendarEvent(params: {
@@ -114,7 +144,8 @@ export async function syncCalendarSource(sourceId: string): Promise<{ syncedCoun
 
   try {
     if (source.provider === 'ics' && source.ics_url) {
-      const resp = await fetch(source.ics_url, { signal: AbortSignal.timeout(15000) });
+      const fetchUrl = normalizeIcsFeedUrl(source.ics_url);
+      const resp = await fetch(fetchUrl, { signal: AbortSignal.timeout(15000) });
       if (!resp.ok) throw new Error(`Calendar feed returned HTTP ${resp.status}`);
       const rawIcs = await resp.text();
       const parsed = parseAllIcsEvents(rawIcs);

@@ -21,6 +21,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { api } from '../api';
+import { CalendarQuickConnect } from './CalendarQuickConnect';
 import type {
   AiProviderConfig,
   CalendarSource,
@@ -67,8 +68,6 @@ export const SettingsView: React.FC<Props> = ({
   const [newSnipContent, setNewSnipContent] = useState('');
   const [calendarSources, setCalendarSources] = useState<CalendarSource[]>([]);
   const [freeSlots, setFreeSlots] = useState<FreeSlot[]>([]);
-  const [newCalName, setNewCalName] = useState('');
-  const [newCalUrl, setNewCalUrl] = useState('');
   const [calSyncing, setCalSyncing] = useState(false);
   const [domainsInput, setDomainsInput] = useState((profile?.internalDomains || []).join(', '));
   const [notifPermission, setNotifPermission] = useState<string>(
@@ -614,83 +613,14 @@ export const SettingsView: React.FC<Props> = ({
               </div>
             )}
 
-            <div style={{ padding: '12px 16px 0 16px', borderTop: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>
-                Connect Google / Outlook / iCloud / Feishu iCal feed (.ics URL)
-              </div>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <input
-                  className="input input-compact"
-                  style={{ width: 150 }}
-                  placeholder="Calendar name"
-                  value={newCalName}
-                  onChange={(e) => setNewCalName(e.target.value)}
-                />
-                <input
-                  className="input input-compact"
-                  style={{ flex: 1, minWidth: 200 }}
-                  placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
-                  value={newCalUrl}
-                  onChange={(e) => setNewCalUrl(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="btn btn-solid btn-xs"
-                  style={{ height: 32 }}
-                  disabled={!newCalUrl.trim()}
-                  onClick={async () => {
-                    try {
-                      const res = await api.addCalendarSource({
-                        name: newCalName.trim() || 'Work Calendar',
-                        provider: 'ics',
-                        icsUrl: newCalUrl.trim(),
-                      });
-                      setNewCalName('');
-                      setNewCalUrl('');
-                      loadAuxLists();
-                      onToast(
-                        res.syncError
-                          ? `Added calendar (${res.syncError})`
-                          : `Connected calendar · ${res.syncedCount} upcoming events`
-                      );
-                    } catch (err) {
-                      onToast(err instanceof Error ? err.message : 'Could not add calendar');
-                    }
-                  }}
-                >
-                  Connect feed
-                </button>
-              </div>
-              {accounts.some((a) => a.authType === 'oauth2' && (a.provider === 'gmail' || a.provider === 'outlook')) && (
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {accounts
-                    .filter((a) => a.authType === 'oauth2' && (a.provider === 'gmail' || a.provider === 'outlook'))
-                    .map((a) => (
-                      <button
-                        key={a.id}
-                        type="button"
-                        className="btn btn-outline btn-xs"
-                        onClick={async () => {
-                          try {
-                            const res = await api.addCalendarSource({
-                              name: `${a.provider === 'gmail' ? 'Google' : 'Outlook'} Calendar (${a.email})`,
-                              provider: a.provider === 'gmail' ? 'google' : 'outlook',
-                              accountId: a.id,
-                            });
-                            loadAuxLists();
-                            onToast(res.syncError || `Synced ${res.syncedCount} events from ${a.email}`);
-                          } catch (err) {
-                            onToast(err instanceof Error ? err.message : 'Calendar link failed');
-                          }
-                        }}
-                      >
-                        <Plus size={11} />
-                        Link {a.provider === 'gmail' ? 'Google' : 'Outlook'} Calendar ({a.email})
-                      </button>
-                    ))}
-                </div>
-              )}
-            </div>
+            <CalendarQuickConnect
+              accounts={accounts}
+              calendarSources={calendarSources}
+              oauth={oauth}
+              onJumpToOAuthConfig={(provider) => onOpenConnect(provider)}
+              onCalendarUpdated={loadAuxLists}
+              onToast={onToast}
+            />
           </div>
         </section>
 

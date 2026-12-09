@@ -75,7 +75,9 @@ import {
 import {
   addLocalCalendarEvent,
   computeFreeSlots,
+  ensureOAuthCalendarSource,
   listCalendarSources,
+  normalizeIcsFeedUrl,
   syncCalendarSource,
 } from './calendarService.ts';
 import {
@@ -481,6 +483,14 @@ app.get('/api/oauth/:provider/callback', async (req, res) => {
     void syncMailAccount(id)
       .then(() => organizeAccountThreads(id, false))
       .catch((err) => console.error('[OAuth initial sync error]', err));
+
+    // Auto-link & sync Google / Outlook Calendar alongside OAuth sign-in (zero extra setup)
+    if (provider === 'gmail' || provider === 'outlook') {
+      const calSourceId = ensureOAuthCalendarSource(id, provider, result.email.toLowerCase());
+      void syncCalendarSource(calSourceId).catch((err) =>
+        console.warn('[OAuth auto-calendar sync warning]', err instanceof Error ? err.message : err)
+      );
+    }
 
     res.redirect(`${returnOrigin}/?connected=${encodeURIComponent(id)}`);
   } catch (err) {
@@ -1693,9 +1703,29 @@ app.post('/api/calendar/sources', async (req, res) => {
     res.status(400).json({ error: 'Unsupported calendar provider' });
     return;
   }
-  if (prov === 'ics' && (!icsUrl || !/^https?:\/\//i.test(String(icsUrl).trim()))) {
-    res.status(400).json({ error: 'A valid http(s) .ics feed URL is required' });
+  const normalizedUrl = icsUrl ? normalizeIcsFeedUrl(String(icsUrl)) : null;
+  if (prov === 'ics' && (!normalizedUrl || !/^https?:\/\//i.test(normalizedUrl))) {
+    res.status(400).json({ error: 'A valid http(s):// or webcal:// .ics feed URL is required' });
     return;
+  }
+
+  // Avoid duplicate calendar rows for the same OAuth account
+  if ((prov === 'google' || prov === 'outlook') && accountId) {
+    const dup = db
+      .prepare('SELECT id FROM calendar_sources WHERE account_id = ? AND provider = ? LIMIT 1')
+      .get(accountId, prov) as { id: string } | undefined;
+    if (dup) {
+      let syncedCount = 0;
+      let syncError: string | null = null;
+      try {
+        const r = await syncCalendarSource(dup.id);
+        syncedCount = r.syncedCount;
+      } catch (err) {
+        syncError = err instanceof Error ? err.message : 'Initial calendar sync failed';
+      }
+      res.status(200).json({ source: listCalendarSources().find((s) => s.id === dup.id), syncedCount, syncError });
+      return;
+    }
   }
 
   const id = `cal-${crypto.randomUUID().slice(0, 10)}`;
@@ -1708,7 +1738,7 @@ app.post('/api/calendar/sources', async (req, res) => {
     String(name || (prov === 'google' ? 'Google Calendar' : prov === 'outlook' ? 'Outlook Calendar' : 'iCal Feed')).trim(),
     prov,
     accountId || null,
-    icsUrl ? String(icsUrl).trim() : null,
+    normalizedUrl,
     now
   );
 
