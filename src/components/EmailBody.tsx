@@ -52,11 +52,63 @@ function sanitizeEmailHtml(rawHtml: string): string {
         white-space: pre-wrap;
         word-break: break-word;
       }
+      details.tiiny-quote-collapse {
+        margin-top: 10px;
+      }
+      details.tiiny-quote-collapse > summary {
+        list-style: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 1px 9px;
+        border-radius: 999px;
+        background: #f3f4f6;
+        border: 1px solid #e5e7eb;
+        color: #6b7280;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 1px;
+        cursor: pointer;
+        user-select: none;
+      }
+      details.tiiny-quote-collapse > summary::-webkit-details-marker {
+        display: none;
+      }
+      details.tiiny-quote-collapse > summary:hover {
+        background: #e5e7eb;
+        color: #111827;
+      }
+      details.tiiny-quote-collapse[open] > summary {
+        margin-bottom: 8px;
+      }
     </style>
   `;
 
   // Neutralize @media (prefers-color-scheme: dark) inside HTML emails so light-mode Tiiny Mail never renders black cards
   clean = clean.replace(/prefers-color-scheme\s*:\s*dark/gi, 'prefers-color-scheme: disabled-dark');
+
+  // Auto-collapse standard HTML quoted reply chains (Gmail, Outlook, Apple Mail, Yahoo) using zero-JS native <details>
+  if (!clean.includes('tiiny-quote-collapse')) {
+    const quoteWrappers = [
+      /(<div[^>]*class=["'][^"']*\bgmail_quote\b[^"']*["'][^>]*>[\s\S]*$)/i,
+      /(<div[^>]*id=["']divRplyFwdMsg["'][^>]*>[\s\S]*$)/i,
+      /(<div[^>]*class=["'][^"']*\byahoo_quoted\b[^"']*["'][^>]*>[\s\S]*$)/i,
+      /(<blockquote[^>]*type=["']cite["'][^>]*>[\s\S]*?<\/blockquote>)/i,
+    ];
+    for (const re of quoteWrappers) {
+      if (re.test(clean)) {
+        clean = clean.replace(re, (match) => {
+          const trailingEnd = match.match(/(<\/body>\s*<\/html>\s*$|<\/body>\s*$)/i);
+          if (trailingEnd) {
+            const inner = match.slice(0, match.length - trailingEnd[0].length);
+            return `<details class="tiiny-quote-collapse"><summary title="Show quoted history">•••</summary>${inner}</details>${trailingEnd[0]}`;
+          }
+          return `<details class="tiiny-quote-collapse"><summary title="Show quoted history">•••</summary>${match}</details>`;
+        });
+        break;
+      }
+    }
+  }
 
   if (/<head[\s>]/i.test(clean)) {
     clean = clean.replace(/<head([^>]*)>/i, `<head$1>${baseHead}`);
@@ -97,9 +149,46 @@ function renderPlainTextWithLinks(text: string): React.ReactNode[] {
   });
 }
 
+function splitQuotedPlainText(text: string): { main: string; quoted: string | null } {
+  const lines = text.split('\n');
+  const markerPatterns = [
+    /^On\s+.{6,140}\s+wrote:\s*$/i,
+    /^-{4,}\s*Original Message\s*-{4,}$/i,
+    /^-{5,}\s*Forwarded message\s*-{5,}$/i,
+    /^在\s*.{4,100}写道[:：]\s*$/,
+    /^发件人[:：]\s*.+$/,
+    /^From:\s*.+<[^>]+>\s*$/i,
+  ];
+
+  for (let i = 1; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (markerPatterns.some((re) => re.test(trimmed))) {
+      const main = lines.slice(0, i).join('\n').trimEnd();
+      const quoted = lines.slice(i).join('\n').trim();
+      if (main.length > 0 && quoted.length > 0) {
+        return { main, quoted };
+      }
+    }
+    if (
+      trimmed.startsWith('>') &&
+      i + 2 < lines.length &&
+      lines[i + 1].trim().startsWith('>') &&
+      lines[i + 2].trim().startsWith('>')
+    ) {
+      const main = lines.slice(0, i).join('\n').trimEnd();
+      const quoted = lines.slice(i).join('\n').trim();
+      if (main.length > 0 && quoted.length > 0) {
+        return { main, quoted };
+      }
+    }
+  }
+  return { main: text, quoted: null };
+}
+
 export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
   const hasHtml = Boolean(bodyHtml && bodyHtml.trim().length > 0);
   const [viewMode, setViewMode] = useState<'html' | 'text'>(hasHtml ? 'html' : 'text');
+  const [quoteExpanded, setQuoteExpanded] = useState<boolean>(false);
   const [iframeHeight, setIframeHeight] = useState<number>(240);
   const [iframeLoaded, setIframeLoaded] = useState<boolean>(false);
   const [showSkeleton, setShowSkeleton] = useState<boolean>(false);
@@ -107,6 +196,7 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
 
   useEffect(() => {
     setViewMode(hasHtml ? 'html' : 'text');
+    setQuoteExpanded(false);
     setIframeLoaded(false);
     setShowSkeleton(false);
     if (!hasHtml) return;
@@ -170,6 +260,9 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
                 doc.querySelectorAll('img').forEach((img) => {
                   img.addEventListener('load', measureIframe, { once: true });
                 });
+                doc.querySelectorAll('details.tiiny-quote-collapse').forEach((det) => {
+                  det.addEventListener('toggle', () => setTimeout(measureIframe, 30));
+                });
               }
               setTimeout(measureIframe, 350);
               setTimeout(measureIframe, 1200);
@@ -201,6 +294,8 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
     );
   }
 
+  const { main, quoted } = useMemo(() => splitQuotedPlainText(bodyText), [bodyText]);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
       <div
@@ -213,8 +308,38 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
           wordBreak: 'break-word',
         }}
       >
-        {renderPlainTextWithLinks(bodyText)}
+        {renderPlainTextWithLinks(main)}
       </div>
+      {quoted && (
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
+          <button
+            type="button"
+            className="chip-btn"
+            style={{ height: 22, padding: '0 10px', letterSpacing: 1, fontWeight: 600 }}
+            onClick={() => setQuoteExpanded((v) => !v)}
+            title={quoteExpanded ? 'Hide quoted history' : 'Show quoted history'}
+          >
+            {quoteExpanded ? 'Hide quoted history' : '•••'}
+          </button>
+          {quoteExpanded && (
+            <div
+              style={{
+                width: '100%',
+                borderLeft: '2px solid var(--border-default)',
+                paddingLeft: 12,
+                font: 'var(--Body2)',
+                color: 'var(--text-secondary)',
+                whiteSpace: 'pre-wrap',
+                lineHeight: '22px',
+                overflowWrap: 'anywhere',
+                wordBreak: 'break-word',
+              }}
+            >
+              {renderPlainTextWithLinks(quoted)}
+            </div>
+          )}
+        </div>
+      )}
 
       {hasHtml && (
         <div style={{ display: 'flex', justifyContent: 'flex-end' }}>

@@ -14,6 +14,7 @@ import {
   type ThreadRow,
 } from './db.ts';
 import type { ParsedCalendarInvite } from './icsParser.ts';
+import { computeFreeSlots } from './calendarService.ts';
 
 interface StoredAiConfigRow {
   id: string;
@@ -543,6 +544,22 @@ export async function generateDraftForThread(
   const taskLanguageNote =
     'Write the reply in the same language as the latest message in the thread (Chinese for Chinese emails, English for English emails), unless the user’s shorthand instruction explicitly uses another language.';
 
+  const looksLikeScheduling =
+    /\b(meet|meeting|call|chat|schedule|available|availability|slot|calendar|sync up|catch up|coffee|demo|kickoff|times? work)\b|约时间|约个|会议|有空|方便|聊聊|日程|几点/i.test(
+      `${thread.subject}\n${threadText}\n${options.shorthand || ''}\n${options.intent || ''}`
+    );
+  let calendarBlock = '';
+  if (looksLikeScheduling) {
+    try {
+      const avail = computeFreeSlots({ daysAhead: 5, durationMin: 30 });
+      if (avail.summaryText) {
+        calendarBlock = `\n\nUser's REAL calendar free windows (already checked for conflicts — propose 2–3 specific concrete times from these windows instead of vague placeholders):\n${avail.summaryText}`;
+      }
+    } catch {
+      // ignore calendar read errors
+    }
+  }
+
   let taskPrompt = '';
   if (options.existingDraft && options.tone) {
     const toneInstructions: Record<string, string> = {
@@ -553,13 +570,13 @@ export async function generateDraftForThread(
     };
     taskPrompt = `Rewrite the user's current reply draft for the thread below.\nInstruction: ${toneInstructions[options.tone]}\n\nCurrent draft:\n${options.existingDraft}\n\nEmail thread for context:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the rewritten email body (no subject line, no quotes, no commentary).`;
   } else if (options.shorthand) {
-    taskPrompt = `Expand the user's brief shorthand instruction into a complete, natural email reply. ${taskLanguageNote}\n\nUser's shorthand instruction: "${options.shorthand}"\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
+    taskPrompt = `Expand the user's brief shorthand instruction into a complete, natural email reply. ${taskLanguageNote}${calendarBlock}\n\nUser's shorthand instruction: "${options.shorthand}"\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
   } else if (options.intent) {
-    taskPrompt = `Draft a reply to this thread following this chosen intent: "${options.intent}". ${taskLanguageNote}\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
+    taskPrompt = `Draft a reply to this thread following this chosen intent: "${options.intent}". ${taskLanguageNote}${calendarBlock}\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
   } else if (lastIsFromMe) {
-    taskPrompt = `The user sent the last message in this thread and hasn't heard back yet. Write a brief, polite, low-pressure follow-up email. ${taskLanguageNote}\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
+    taskPrompt = `The user sent the last message in this thread and hasn't heard back yet. Write a brief, polite, low-pressure follow-up email. ${taskLanguageNote}${calendarBlock}\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
   } else {
-    taskPrompt = `Proactively draft a thoughtful, ready-to-send reply on behalf of ${profile.display_name} addressing every question or request in the latest email. ${taskLanguageNote} If a concrete detail isn't certain, leave a clean bracketed placeholder like [confirm/adjust] only when truly necessary.\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
+    taskPrompt = `Proactively draft a thoughtful, ready-to-send reply on behalf of ${profile.display_name} addressing every question or request in the latest email. ${taskLanguageNote}${calendarBlock} If a concrete detail isn't certain, leave a clean bracketed placeholder like [confirm/adjust] only when truly necessary.\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
   }
 
   const draft = await callAi(
@@ -590,12 +607,28 @@ export async function composeNewEmailWithAi(params: {
   const styleExamples = getSentStyleExamples(params.accountId);
   const systemPrompt = buildPersonaSystemBlock(profile, styleExamples);
 
+  const looksLikeScheduling =
+    /\b(meet|meeting|call|chat|schedule|available|availability|slot|calendar|sync|coffee|demo|kickoff)\b|约时间|约个|会议|有空|方便|聊聊|日程/i.test(
+      `${params.subject}\n${params.instruction}`
+    );
+  let calendarBlock = '';
+  if (looksLikeScheduling) {
+    try {
+      const avail = computeFreeSlots({ daysAhead: 5, durationMin: 30 });
+      if (avail.summaryText) {
+        calendarBlock = `\nUser's REAL calendar free windows (propose 2–3 concrete conflict-free times from here):\n${avail.summaryText}`;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   const raw = await callAi(
     [
       { role: 'system', content: systemPrompt },
       {
         role: 'user',
-        content: `Draft a new email based on the user's shorthand notes.\nRecipient: ${params.to || '(not specified yet)'}\nSubject hint: ${params.subject || '(suggest a crisp subject)'}\nNotes: ${params.instruction}\n\nReturn ONLY valid JSON: {"subject": "...", "body": "..."}`,
+        content: `Draft a new email based on the user's shorthand notes.\nRecipient: ${params.to || '(not specified yet)'}\nSubject hint: ${params.subject || '(suggest a crisp subject)'}\nNotes: ${params.instruction}${calendarBlock}\n\nReturn ONLY valid JSON: {"subject": "...", "body": "..."}`,
       },
     ],
     { temperature: 0.45, maxTokens: 600, thinking: false }

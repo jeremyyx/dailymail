@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Bell,
   Bold,
+  Calendar,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -14,6 +15,7 @@ import {
   Reply,
   ReplyAll,
   Send,
+  ShieldAlert,
   Slash,
   Sparkles,
   Trash2,
@@ -21,7 +23,8 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { MailAttachment, MailMessage, MailThread, ReplySnippet } from '../types';
+import type { FreeSlot, MailAttachment, MailMessage, MailThread, ReplySnippet } from '../types';
+import { findExternalRecipients, isRecipientExternal } from '../utils/externalGuard';
 import { RecipientInput, type RecipientChip } from './RecipientInput';
 
 export type ComposerMode = 'reply' | 'replyAll' | 'forward';
@@ -30,6 +33,7 @@ interface Props {
   thread: MailThread;
   messages: MailMessage[];
   accountEmail: string;
+  internalDomains?: string[];
   undoSendSeconds: number;
   initialMode?: ComposerMode;
   modeTriggerNonce?: number;
@@ -105,6 +109,7 @@ export const ComposerPanel: React.FC<Props> = ({
   thread,
   messages,
   accountEmail,
+  internalDomains = [],
   undoSendSeconds,
   initialMode = 'reply',
   modeTriggerNonce = 0,
@@ -124,7 +129,17 @@ export const ComposerPanel: React.FC<Props> = ({
 
   const [attachments, setAttachments] = useState<MailAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [forgotAttWarning, setForgotAttWarning] = useState(false);
+  const [externalConfirmOpen, setExternalConfirmOpen] = useState(false);
+
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [freeSlots, setFreeSlots] = useState<FreeSlot[]>([]);
+  const [inviteTitle, setInviteTitle] = useState('');
+  const [inviteStart, setInviteStart] = useState('');
+  const [inviteDuration, setInviteDuration] = useState(30);
+  const [inviteLocation, setInviteLocation] = useState('');
+  const [creatingInvite, setCreatingInvite] = useState(false);
 
   const [snippets, setSnippets] = useState<ReplySnippet[]>([]);
   const [snippetsOpen, setSnippetsOpen] = useState(false);
@@ -191,10 +206,14 @@ export const ComposerPanel: React.FC<Props> = ({
     setShowBcc(false);
     setBccList([]);
     setAttachments([]);
+    setDragOver(false);
     setForgotAttWarning(false);
+    setExternalConfirmOpen(false);
+    setInviteOpen(false);
     setScheduleOpen(false);
     setSnippetsOpen(false);
     setRemindDays(null);
+    setInviteTitle(thread.subject.replace(/^(re|fwd?):\s*/i, '').trim() || 'Meeting');
     const recips = computeRecipientsForMode('reply');
     setToList(recips.to);
     setCcList(recips.cc);
@@ -214,17 +233,19 @@ export const ComposerPanel: React.FC<Props> = ({
 
   // Close popovers on outside click or Escape
   useEffect(() => {
-    if (!snippetsOpen && !scheduleOpen) return;
+    if (!snippetsOpen && !scheduleOpen && !inviteOpen) return;
     const onPointerDown = (e: MouseEvent) => {
       if (composerRef.current && !composerRef.current.contains(e.target as Node)) {
         setSnippetsOpen(false);
         setScheduleOpen(false);
+        setInviteOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSnippetsOpen(false);
         setScheduleOpen(false);
+        setInviteOpen(false);
       }
     };
     document.addEventListener('mousedown', onPointerDown);
@@ -233,7 +254,7 @@ export const ComposerPanel: React.FC<Props> = ({
       document.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [snippetsOpen, scheduleOpen]);
+  }, [snippetsOpen, scheduleOpen, inviteOpen]);
 
   // React to external Reply All / Forward triggers from ThreadDetail header
   useEffect(() => {
@@ -291,20 +312,29 @@ export const ComposerPanel: React.FC<Props> = ({
     }, 750);
   };
 
-  // Keyboard shortcut: press R to expand reply
+  // Keyboard shortcuts: R = Reply, A = Reply All, F = Forward
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.key.toLowerCase() === 'r' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const k = e.key.toLowerCase();
+      if (k === 'r') {
         e.preventDefault();
         setExpanded(true);
         setTimeout(() => textareaRef.current?.focus(), 40);
+      } else if (k === 'a') {
+        e.preventDefault();
+        switchMode('replyAll');
+      } else if (k === 'f') {
+        e.preventDefault();
+        switchMode('forward');
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [thread.id, messages]);
 
   const recipientLabel = toList[0]?.name || toList[0]?.email || 'recipient';
 
@@ -330,7 +360,7 @@ export const ComposerPanel: React.FC<Props> = ({
     }
   };
 
-  const handleUploadFiles = async (files: FileList | null) => {
+  const handleUploadFiles = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
     setUploading(true);
     try {
@@ -338,7 +368,7 @@ export const ComposerPanel: React.FC<Props> = ({
         const b64 = await readFileAsBase64(file);
         const res = await api.uploadAttachment({
           accountId: thread.accountId,
-          filename: file.name,
+          filename: file.name || `screenshot-${Date.now()}.png`,
           contentType: file.type || 'application/octet-stream',
           contentBase64: b64,
         });
@@ -349,6 +379,81 @@ export const ComposerPanel: React.FC<Props> = ({
       onToast(err instanceof Error ? err.message : 'Attachment upload failed');
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) {
+          const stamp = new Date().toISOString().replace(/[:.T]/g, '-').slice(0, 19);
+          const ext = f.type === 'image/jpeg' ? 'jpg' : f.type === 'image/webp' ? 'webp' : 'png';
+          const named =
+            f.name && f.name !== 'image.png'
+              ? f
+              : new File([f], `screenshot-${stamp}.${ext}`, { type: f.type || 'image/png' });
+          files.push(named);
+        }
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      void handleUploadFiles(files);
+      onToast(`Pasted ${files.length} image${files.length > 1 ? 's' : ''} as attachment`);
+    }
+  };
+
+  const existingThreadEmails = thread.participants.map((p) => p.email.toLowerCase());
+  const allRecipients = [...toList, ...ccList, ...bccList];
+  const externalRecipients = findExternalRecipients(allRecipients, accountEmail, internalDomains, existingThreadEmails);
+  const checkExternalEmail = (email: string) =>
+    isRecipientExternal(email, accountEmail, internalDomains, existingThreadEmails);
+
+  const openInvitePopover = () => {
+    const next = !inviteOpen;
+    setInviteOpen(next);
+    if (next) {
+      setSnippetsOpen(false);
+      setScheduleOpen(false);
+      void api
+        .getCalendarAvailability(5, inviteDuration)
+        .then((res) => {
+          setFreeSlots(res.freeSlots);
+          if (!inviteStart && res.freeSlots[0]) {
+            const d = new Date(res.freeSlots[0].startIso);
+            const local = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+            setInviteStart(local);
+          }
+        })
+        .catch(() => {});
+    }
+  };
+
+  const handleAttachCalendarInvite = async () => {
+    if (!inviteStart) return;
+    setCreatingInvite(true);
+    try {
+      const startIso = new Date(inviteStart).toISOString();
+      const endIso = new Date(new Date(inviteStart).getTime() + inviteDuration * 60000).toISOString();
+      const res = await api.createMeetingInvite({
+        accountId: thread.accountId,
+        summary: inviteTitle.trim() || thread.subject.replace(/^(re|fwd?):\s*/i, '') || 'Meeting',
+        startIso,
+        endIso,
+        location: inviteLocation.trim() || undefined,
+        attendees: [...toList, ...ccList],
+      });
+      setAttachments((prev) => [...prev, res.attachment]);
+      setInviteOpen(false);
+      onToast(`Attached calendar invite (${res.event.summary})`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not create calendar invite');
+    } finally {
+      setCreatingInvite(false);
     }
   };
 
@@ -373,7 +478,7 @@ export const ComposerPanel: React.FC<Props> = ({
     setTimeout(() => textareaRef.current?.focus(), 20);
   };
 
-  const executeSend = async (sendAtIso?: string, bypassForgotCheck = false) => {
+  const executeSend = async (sendAtIso?: string, bypassForgotCheck = false, bypassExternalCheck = false) => {
     if (!draft.trim()) return;
     if (toList.length === 0) {
       setShowRecipients(true);
@@ -388,8 +493,20 @@ export const ComposerPanel: React.FC<Props> = ({
       return;
     }
 
+    // External Recipient Guard (require 1-click confirmation if external recipients are added on Reply All/Forward or outside internal domain)
+    const hasNewExternal =
+      externalRecipients.length > 0 &&
+      (mode === 'replyAll' ||
+        mode === 'forward' ||
+        externalRecipients.some((r) => !existingThreadEmails.includes(r.email.toLowerCase())));
+    if (!bypassExternalCheck && hasNewExternal) {
+      setExternalConfirmOpen(true);
+      return;
+    }
+
     setSending(true);
     setForgotAttWarning(false);
+    setExternalConfirmOpen(false);
     setScheduleOpen(false);
     try {
       const subject =
@@ -550,7 +667,54 @@ export const ComposerPanel: React.FC<Props> = ({
   }
 
   return (
-    <div ref={composerRef} className="composer-card" style={{ position: 'relative' }}>
+    <div
+      ref={composerRef}
+      className="composer-card"
+      style={{
+        position: 'relative',
+        borderColor: dragOver ? 'var(--border-focus)' : undefined,
+      }}
+      onPaste={handlePaste}
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!dragOver) setDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+          setDragOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        if (e.dataTransfer?.files?.length) {
+          void handleUploadFiles(e.dataTransfer.files);
+        }
+      }}
+    >
+      {dragOver && (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 6,
+            zIndex: 90,
+            borderRadius: 'var(--radius-12)',
+            border: '2px dashed var(--border-focus)',
+            background: 'var(--floating-glass-bg)',
+            backdropFilter: 'blur(14px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 8,
+            font: 'var(--Title2-Emphasized)',
+            color: 'var(--state-info)',
+            pointerEvents: 'none',
+          }}
+        >
+          <Paperclip size={16} />
+          <span>Drop files or screenshots to attach</span>
+        </div>
+      )}
       {/* Header strip with Mode Switcher (Reply / Reply All / Forward) */}
       <div
         style={{
@@ -642,6 +806,7 @@ export const ComposerPanel: React.FC<Props> = ({
                 value={toList}
                 onChange={setToList}
                 placeholder="Type a name or email…"
+                isExternalEmail={checkExternalEmail}
               />
             </div>
             {!showBcc && (
@@ -656,6 +821,7 @@ export const ComposerPanel: React.FC<Props> = ({
             value={ccList}
             onChange={setCcList}
             placeholder="Add CC…"
+            isExternalEmail={checkExternalEmail}
           />
           {showBcc && (
             <RecipientInput
@@ -664,6 +830,7 @@ export const ComposerPanel: React.FC<Props> = ({
               value={bccList}
               onChange={setBccList}
               placeholder="Add BCC…"
+              isExternalEmail={checkExternalEmail}
             />
           )}
         </div>
@@ -739,7 +906,7 @@ export const ComposerPanel: React.FC<Props> = ({
             resize: 'vertical',
             boxShadow: 'none',
           }}
-          placeholder="Write your reply, pick an intent chip above, or type a quick instruction…"
+          placeholder="Write your reply… (Paste screenshots with ⌘V, drop files, ⌘Enter to send)"
           value={draft}
           onChange={(e) => handleDraftInput(e.target.value)}
           onKeyDown={(e) => {
@@ -751,34 +918,90 @@ export const ComposerPanel: React.FC<Props> = ({
         />
       </div>
 
-      {/* Attached files chips */}
+      {/* Attached files & pasted screenshot thumbnails */}
       {attachments.length > 0 && (
-        <div style={{ padding: '0 14px 8px 14px', display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-          {attachments.map((att) => (
-            <span
-              key={att.id}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 5,
-                padding: '3px 8px',
-                borderRadius: 'var(--radius-8)',
-                background: 'var(--fill-bg)',
-                border: '1px solid var(--border-subtle)',
-                font: 'var(--Label-regular)',
-              }}
-            >
-              <Paperclip size={11} />
-              <span>{att.filename}</span>
+        <div style={{ padding: '0 14px 8px 14px', display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+          {attachments.map((att) => {
+            const isImg = /^image\//i.test(att.contentType) && Boolean(att.downloadUrl);
+            return (
+              <span
+                key={att.id}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: isImg ? '3px 8px 3px 4px' : '3px 8px',
+                  borderRadius: 'var(--radius-8)',
+                  background: 'var(--fill-bg)',
+                  border: '1px solid var(--border-subtle)',
+                  font: 'var(--Label-regular)',
+                }}
+              >
+                {isImg && att.downloadUrl ? (
+                  <img
+                    src={att.downloadUrl}
+                    alt={att.filename}
+                    style={{ width: 28, height: 28, objectFit: 'cover', borderRadius: 'var(--radius-4)' }}
+                  />
+                ) : (
+                  <Paperclip size={11} />
+                )}
+                <span style={{ maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {att.filename}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                  style={{ border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', color: 'var(--icon-secondary)', display: 'inline-flex' }}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      {/* External Recipient Guard Banner */}
+      {externalRecipients.length > 0 && (
+        <div
+          style={{
+            margin: '0 14px 8px 14px',
+            padding: '7px 11px',
+            borderRadius: 'var(--radius-10)',
+            background: 'var(--orange-10)',
+            color: 'var(--state-warning)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            flexWrap: 'wrap',
+            font: 'var(--Label-Emphasized)',
+          }}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <ShieldAlert size={13} />
+            External recipient{externalRecipients.length > 1 ? 's' : ''}:{' '}
+            {externalRecipients
+              .slice(0, 2)
+              .map((r) => r.email)
+              .join(', ')}
+            {externalRecipients.length > 2 ? ` +${externalRecipients.length - 2}` : ''}
+          </span>
+          {externalConfirmOpen && (
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button type="button" className="btn btn-outline btn-xs" onClick={() => setExternalConfirmOpen(false)}>
+                Review
+              </button>
               <button
                 type="button"
-                onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
-                style={{ border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', color: 'var(--icon-secondary)', display: 'inline-flex' }}
+                className="btn btn-solid btn-xs"
+                onClick={() => executeSend(undefined, true, true)}
               >
-                <X size={11} />
+                Confirm &amp; send externally
               </button>
-            </span>
-          ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -878,11 +1101,134 @@ export const ComposerPanel: React.FC<Props> = ({
             type="button"
             className={`icon-btn ${snippetsOpen ? 'active' : ''}`}
             style={{ width: 28, height: 28 }}
-            onClick={() => setSnippetsOpen((v) => !v)}
+            onClick={() => {
+              setSnippetsOpen((v) => !v);
+              setInviteOpen(false);
+            }}
             title="Insert snippet (/)"
           >
             <Slash size={13} />
           </button>
+
+          <button
+            type="button"
+            className={`icon-btn ${inviteOpen ? 'active' : ''}`}
+            style={{ width: 28, height: 28 }}
+            onClick={openInvitePopover}
+            title="Insert free times or attach .ics calendar invite"
+          >
+            <Calendar size={13} />
+          </button>
+
+          {inviteOpen && (
+            <div
+              style={{
+                position: 'absolute',
+                left: 0,
+                bottom: 'calc(100% + 8px)',
+                width: 'min(300px, calc(100vw - 48px))',
+                maxHeight: 380,
+                overflowY: 'auto',
+                zIndex: 75,
+                background: 'var(--floating-glass-bg)',
+                backdropFilter: 'blur(60px)',
+                WebkitBackdropFilter: 'blur(60px)',
+                borderRadius: 'var(--radius-12)',
+                boxShadow: 'var(--shadow-dropdown)',
+                padding: 10,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-primary)' }}>
+                Real calendar availability &amp; .ics invite
+              </div>
+              {freeSlots.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Click a free slot to select or insert:
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, maxHeight: 74, overflowY: 'auto' }}>
+                    {freeSlots.slice(0, 6).map((slot) => (
+                      <button
+                        key={slot.startIso}
+                        type="button"
+                        className="chip-btn"
+                        style={{ fontSize: 11, height: 22 }}
+                        onClick={() => {
+                          const d = new Date(slot.startIso);
+                          const local = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+                          setInviteStart(local);
+                        }}
+                      >
+                        {slot.dayLabel} · {slot.timeRange.split('–')[0].trim()}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    style={{ alignSelf: 'flex-start' }}
+                    onClick={() => {
+                      const lines = freeSlots.slice(0, 3).map((s) => `- ${s.dayLabel}: ${s.timeRange}`).join('\n');
+                      const insertion = `Here are a few times that work on my calendar:\n${lines}`;
+                      handleDraftInput(draft.trim() ? `${draft.trim()}\n\n${insertion}` : insertion);
+                      setInviteOpen(false);
+                    }}
+                  >
+                    Insert free times into reply
+                  </button>
+                </div>
+              )}
+
+              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>
+                  Attach .ics meeting invite
+                </div>
+                <input
+                  className="input input-compact"
+                  placeholder="Meeting title"
+                  value={inviteTitle}
+                  onChange={(e) => setInviteTitle(e.target.value)}
+                />
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    type="datetime-local"
+                    className="input input-compact"
+                    style={{ fontSize: 11, flex: 1 }}
+                    value={inviteStart}
+                    onChange={(e) => setInviteStart(e.target.value)}
+                  />
+                  <select
+                    className="input input-compact"
+                    style={{ width: 72, fontSize: 11 }}
+                    value={inviteDuration}
+                    onChange={(e) => setInviteDuration(Number(e.target.value))}
+                  >
+                    <option value={15}>15m</option>
+                    <option value={30}>30m</option>
+                    <option value={45}>45m</option>
+                    <option value={60}>60m</option>
+                  </select>
+                </div>
+                <input
+                  className="input input-compact"
+                  placeholder="Meeting link or location (optional)"
+                  value={inviteLocation}
+                  onChange={(e) => setInviteLocation(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-solid btn-xs"
+                  disabled={creatingInvite || !inviteStart}
+                  onClick={handleAttachCalendarInvite}
+                >
+                  {creatingInvite ? 'Creating…' : 'Attach invite.ics'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {snippetsOpen && (
             <div

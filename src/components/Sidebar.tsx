@@ -1,20 +1,26 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Clock,
   FileEdit,
   Inbox,
+  Keyboard,
   Layers,
   PanelLeft,
   PenSquare,
   Plus,
+  Receipt,
   RefreshCw,
   Send,
   Settings,
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Tag,
+  X,
 } from 'lucide-react';
-import type { MailAccount, NavSection, OrganizeStatus, ThreadCounts } from '../types';
+import type { MailAccount, NavSection, OrganizeStatus, ThreadCounts, ThreadLabel } from '../types';
+
+const LABEL_COLORS = ['#0088FF', '#12B76A', '#FF8D28', '#A855F7', '#F04438', '#0EA5E9'];
 
 interface Props {
   collapsed: boolean;
@@ -22,12 +28,18 @@ interface Props {
   activeNav: NavSection;
   onSelectNav: (nav: NavSection) => void;
   counts: ThreadCounts;
+  labels: ThreadLabel[];
+  activeLabelId: string | null;
+  onSelectLabel: (labelId: string | null) => void;
+  onCreateLabel: (name: string, color: string) => Promise<void>;
+  onDeleteLabel: (id: string) => Promise<void>;
   accounts: MailAccount[];
   activeAccountId: string | null;
   onSelectAccount: (id: string) => void;
   onOpenConnect: () => void;
   onOpenCompose: () => void;
   onOpenAsk: () => void;
+  onOpenShortcuts: () => void;
   onSync: () => void;
   syncing: boolean;
   organizeStatus: OrganizeStatus | null;
@@ -39,16 +51,25 @@ export const Sidebar: React.FC<Props> = ({
   activeNav,
   onSelectNav,
   counts,
+  labels,
+  activeLabelId,
+  onSelectLabel,
+  onCreateLabel,
+  onDeleteLabel,
   accounts,
   activeAccountId,
   onSelectAccount,
   onOpenConnect,
   onOpenCompose,
   onOpenAsk,
+  onOpenShortcuts,
   onSync,
   syncing,
   organizeStatus,
 }) => {
+  const [addingLabel, setAddingLabel] = useState(false);
+  const [newLabelName, setNewLabelName] = useState('');
+  const [newLabelColor, setNewLabelColor] = useState(LABEL_COLORS[0]);
   const navItems: Array<{
     id: NavSection;
     label: string;
@@ -87,6 +108,11 @@ export const Sidebar: React.FC<Props> = ({
       label: 'Scheduled',
       icon: <Send size={16} strokeWidth={1.85} />,
       badge: counts.scheduled > 0 ? counts.scheduled : undefined,
+    },
+    {
+      id: 'expenses',
+      label: 'Expenses',
+      icon: <Receipt size={16} strokeWidth={1.85} />,
     },
     {
       id: 'rules',
@@ -186,12 +212,15 @@ export const Sidebar: React.FC<Props> = ({
       {/* Primary navigation */}
       <nav style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
         {navItems.map((item) => {
-          const isSelected = activeNav === item.id;
+          const isSelected = activeNav === item.id && !(item.id === 'inbox' && activeLabelId);
           return (
             <button
               key={item.id}
               className={`nav-row ${isSelected ? 'selected' : ''}`}
-              onClick={() => onSelectNav(item.id)}
+              onClick={() => {
+                if (item.id === 'inbox') onSelectLabel(null);
+                onSelectNav(item.id);
+              }}
               title={collapsed ? item.label : undefined}
               style={collapsed ? { justifyContent: 'center', padding: 0 } : undefined}
             >
@@ -210,6 +239,126 @@ export const Sidebar: React.FC<Props> = ({
           );
         })}
       </nav>
+
+      {/* Custom Labels / Project Folders */}
+      {!collapsed && (
+        <div style={{ marginTop: 12 }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '0 8px 4px 10px',
+            }}
+          >
+            <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Labels</span>
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 20, height: 20 }}
+              onClick={() => setAddingLabel((v) => !v)}
+              title="New label"
+            >
+              <Plus size={12} />
+            </button>
+          </div>
+
+          {addingLabel && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!newLabelName.trim()) return;
+                await onCreateLabel(newLabelName.trim(), newLabelColor);
+                setNewLabelName('');
+                setAddingLabel(false);
+              }}
+              style={{ padding: '4px 6px 8px 6px', display: 'flex', flexDirection: 'column', gap: 6 }}
+            >
+              <input
+                className="input input-compact"
+                style={{ height: 28, fontSize: 12 }}
+                placeholder="e.g. Q4 Deal, Hiring…"
+                value={newLabelName}
+                onChange={(e) => setNewLabelName(e.target.value)}
+                autoFocus
+              />
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  {LABEL_COLORS.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => setNewLabelColor(c)}
+                      style={{
+                        width: 14,
+                        height: 14,
+                        borderRadius: 99,
+                        background: c,
+                        border: newLabelColor === c ? '2px solid var(--text-primary)' : 'none',
+                        cursor: 'pointer',
+                        padding: 0,
+                      }}
+                    />
+                  ))}
+                </div>
+                <button type="submit" className="btn btn-solid btn-xs" style={{ height: 22, padding: '0 8px' }}>
+                  Add
+                </button>
+              </div>
+            </form>
+          )}
+
+          {labels.length === 0 && !addingLabel ? (
+            <div style={{ padding: '2px 10px', font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+              No labels yet
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+              {labels.map((lbl) => {
+                const selected = activeNav === 'inbox' && activeLabelId === lbl.id;
+                return (
+                  <div
+                    key={lbl.id}
+                    className={`nav-row ${selected ? 'selected' : ''}`}
+                    style={{ paddingRight: 6, cursor: 'pointer' }}
+                    onClick={() => {
+                      onSelectLabel(lbl.id);
+                      onSelectNav('inbox');
+                    }}
+                  >
+                    <span className="nav-icon-frame">
+                      <Tag size={13} style={{ color: lbl.color }} />
+                    </span>
+                    <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {lbl.name}
+                    </span>
+                    {lbl.count > 0 && <span className="nav-badge">{lbl.count}</span>}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onDeleteLabel(lbl.id);
+                      }}
+                      title={`Delete label ${lbl.name}`}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        color: 'var(--text-tertiary)',
+                        cursor: 'pointer',
+                        padding: 2,
+                        display: 'inline-flex',
+                        opacity: 0.65,
+                      }}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Organizing indicator */}
       {organizeStatus?.running && !collapsed && (
@@ -403,18 +552,31 @@ export const Sidebar: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Bottom Settings row */}
-      <button
-        className={`nav-row ${activeNav === 'settings' ? 'selected' : ''}`}
-        onClick={() => onSelectNav('settings')}
-        title={collapsed ? 'Settings' : undefined}
-        style={collapsed ? { justifyContent: 'center', padding: 0 } : undefined}
-      >
-        <span className="nav-icon-frame">
-          <Settings size={16} strokeWidth={1.85} />
-        </span>
-        {!collapsed && <span>Settings</span>}
-      </button>
+      {/* Bottom Settings + Shortcuts row */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        <button
+          className={`nav-row ${activeNav === 'settings' ? 'selected' : ''}`}
+          onClick={() => onSelectNav('settings')}
+          title={collapsed ? 'Settings' : undefined}
+          style={{ flex: 1, ...(collapsed ? { justifyContent: 'center', padding: 0 } : {}) }}
+        >
+          <span className="nav-icon-frame">
+            <Settings size={16} strokeWidth={1.85} />
+          </span>
+          {!collapsed && <span>Settings</span>}
+        </button>
+        {!collapsed && (
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 32, height: 32 }}
+            onClick={onOpenShortcuts}
+            title="Keyboard shortcuts (?)"
+          >
+            <Keyboard size={15} />
+          </button>
+        )}
+      </div>
     </aside>
   );
 };

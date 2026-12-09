@@ -1,0 +1,124 @@
+import React from 'react';
+import { Keyboard, X } from 'lucide-react';
+
+interface Props {
+  open: boolean;
+  onClose: () => void;
+}
+
+const GROUPS: Array<{ title: string; items: Array<{ keys: string[]; label: string }> }> = [
+  {
+    title: 'Navigation',
+    items: [
+      { keys: ['J', 'K'], label: 'Next / previous conversation' },
+      { keys: ['⌘', 'K'], label: 'Ask Inbox (AI search & Q&A)' },
+      { keys: ['?'], label: 'Show / hide keyboard shortcuts' },
+      { keys: ['Esc'], label: 'Close modal or popover' },
+    ],
+  },
+  {
+    title: 'Actions',
+    items: [
+      { keys: ['C'], label: 'Compose new email' },
+      { keys: ['E'], label: 'Archive conversation' },
+      { keys: ['H'], label: 'Snooze conversation' },
+    ],
+  },
+  {
+    title: 'Reply & Compose',
+    items: [
+      { keys: ['R'], label: 'Reply to sender' },
+      { keys: ['A'], label: 'Reply all' },
+      { keys: ['F'], label: 'Forward conversation' },
+      { keys: ['⌘', 'Enter'], label: 'Send email' },
+      { keys: ['⌘', 'V'], label: 'Paste screenshot directly as attachment' },
+    ],
+  },
+];
+
+export const ShortcutsModal: React.FC<Props> = ({ open, onClose }) => {
+  if (!open) return null;
+
+  return (
+    <div
+      className="modal-overlay"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="modal-panel" style={{ maxWidth: 520 }}>
+        <div
+          style={{
+            padding: '14px 18px',
+            borderBottom: '1px solid var(--border-subtle)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Keyboard size={16} />
+            <span style={{ font: 'var(--Title2-Emphasized)' }}>Keyboard shortcuts</span>
+          </div>
+          <button className="icon-btn" onClick={onClose} aria-label="Close">
+            <X size={16} />
+          </button>
+        </div>
+
+        <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 16, overflowY: 'auto' }}>
+          {GROUPS.map((group) => (
+            <div key={group.title} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>{group.title}</div>
+              <div
+                style={{
+                  background: 'var(--fill-bg)',
+                  borderRadius: 'var(--radius-12)',
+                  border: '1px solid var(--border-subtle)',
+                  overflow: 'hidden',
+                }}
+              >
+                {group.items.map((item, idx) => (
+                  <div
+                    key={item.label}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '8px 12px',
+                      borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
+                    }}
+                  >
+                    <span style={{ font: 'var(--Body2)', color: 'var(--text-primary)' }}>{item.label}</span>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      {item.keys.map((k) => (
+                        <kbd
+                          key={k}
+                          style={{
+                            minWidth: 22,
+                            height: 22,
+                            padding: '0 6px',
+                            borderRadius: 'var(--radius-6)',
+                            background: 'var(--fill-control-surface)',
+                            border: '1px solid var(--border-default)',
+                            boxShadow: '0 1px 0 var(--border-subtle)',
+                            font: 'var(--Label-Emphasized)',
+                            color: 'var(--text-primary)',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                        >
+                          {k}
+                        </kbd>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};

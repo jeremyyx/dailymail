@@ -571,7 +571,12 @@ select:focus-visible,
   border: 1px solid var(--border-default);
   border-radius: var(--radius-16);
   box-shadow: var(--shadow-composer-lift);
-  overflow: hidden;
+  overflow: visible;
+}
+
+.composer-card > :first-child {
+  border-top-left-radius: var(--radius-16);
+  border-top-right-radius: var(--radius-16);
 }
 
 /* Brand logo invert in dark mode */

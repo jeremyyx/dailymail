@@ -1,0 +1,432 @@
+import crypto from 'node:crypto';
+import {
+  db,
+  safeJsonParse,
+  serializeCalendarEvent,
+  serializeCalendarSource,
+  type AccountRow,
+  type CalendarEventRow,
+  type CalendarSourceRow,
+} from './db.ts';
+import { decryptSecret } from './crypto.ts';
+import { extractMeetingUrl, parseAllIcsEvents, type ParsedCalendarInvite } from './icsParser.ts';
+import { refreshOAuthAccessToken } from './oauthService.ts';
+
+export interface FreeSlot {
+  startIso: string;
+  endIso: string;
+  dayLabel: string;
+  timeRange: string;
+  durationMin: number;
+}
+
+function ensureLocalCalendarSource(): string {
+  const existing = db
+    .prepare("SELECT id FROM calendar_sources WHERE id = 'cal-local-default'")
+    .get() as { id: string } | undefined;
+  if (existing) return existing.id;
+
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO calendar_sources (id, name, provider, account_id, ics_url, is_enabled, last_synced_at, created_at)
+     VALUES ('cal-local-default', 'Tiiny Mail Calendar', 'local', NULL, NULL, 1, ?, ?)`
+  ).run(now, now);
+  return 'cal-local-default';
+}
+
+export function addLocalCalendarEvent(params: {
+  summary: string;
+  startIso: string;
+  endIso: string;
+  location?: string;
+  meetingUrl?: string;
+  sourceId?: string;
+}) {
+  const sourceId = params.sourceId || ensureLocalCalendarSource();
+  const id = `ev-${crypto.randomUUID().slice(0, 12)}`;
+  const startAt = new Date(params.startIso).toISOString();
+  const endAt = new Date(params.endIso).toISOString();
+  db.prepare(
+    `INSERT INTO calendar_events (id, source_id, external_id, summary, start_at, end_at, location, meeting_url, is_all_day, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'confirmed')`
+  ).run(
+    id,
+    sourceId,
+    id,
+    params.summary.trim() || 'Meeting',
+    startAt,
+    endAt,
+    params.location || null,
+    params.meetingUrl || extractMeetingUrl(params.location || '') || null
+  );
+  const row = db.prepare('SELECT * FROM calendar_events WHERE id = ?').get(id) as unknown as CalendarEventRow;
+  return serializeCalendarEvent(row);
+}
+
+async function getValidOAuthToken(account: AccountRow): Promise<string> {
+  const secret = decryptSecret<{
+    accessToken?: string;
+    refreshToken?: string;
+    expiresAt?: number;
+  }>(account.encrypted_secret);
+  if (!secret?.accessToken && !secret?.refreshToken) {
+    throw new Error('No OAuth token available for this account');
+  }
+  const expiresAt = secret.expiresAt || 0;
+  if (secret.accessToken && Date.now() < expiresAt - 90_000) {
+    return secret.accessToken;
+  }
+  if (!secret.refreshToken) {
+    if (secret.accessToken) return secret.accessToken;
+    throw new Error('OAuth token expired — please reconnect account');
+  }
+  const provider = account.provider === 'outlook' ? 'outlook' : 'gmail';
+  const refreshed = await refreshOAuthAccessToken(provider, secret.refreshToken);
+  return refreshed.accessToken;
+}
+
+export async function syncCalendarSource(sourceId: string): Promise<{ syncedCount: number }> {
+  const source = db
+    .prepare('SELECT * FROM calendar_sources WHERE id = ?')
+    .get(sourceId) as unknown as CalendarSourceRow | undefined;
+  if (!source) throw new Error('Calendar source not found');
+  if (source.provider === 'local') {
+    const count = (
+      db.prepare('SELECT COUNT(*) as c FROM calendar_events WHERE source_id = ?').get(sourceId) as { c: number }
+    ).c;
+    return { syncedCount: count };
+  }
+
+  const now = new Date();
+  const timeMin = new Date(now.getTime() - 24 * 3600 * 1000).toISOString();
+  const timeMax = new Date(now.getTime() + 21 * 24 * 3600 * 1000).toISOString();
+
+  const eventsToStore: Array<{
+    externalId: string;
+    summary: string;
+    startAt: string;
+    endAt: string;
+    location: string | null;
+    meetingUrl: string | null;
+    isAllDay: number;
+    status: string;
+  }> = [];
+
+  try {
+    if (source.provider === 'ics' && source.ics_url) {
+      const resp = await fetch(source.ics_url, { signal: AbortSignal.timeout(15000) });
+      if (!resp.ok) throw new Error(`Calendar feed returned HTTP ${resp.status}`);
+      const rawIcs = await resp.text();
+      const parsed = parseAllIcsEvents(rawIcs);
+      const minMs = new Date(timeMin).getTime();
+      const maxMs = new Date(timeMax).getTime();
+
+      for (const ev of parsed) {
+        if (!ev.start) continue;
+        const startDate = new Date(ev.start);
+        if (Number.isNaN(startDate.getTime())) continue;
+        const endDate = ev.end ? new Date(ev.end) : new Date(startDate.getTime() + 60 * 60 * 1000);
+        if (endDate.getTime() < minMs || startDate.getTime() > maxMs) continue;
+        eventsToStore.push({
+          externalId: ev.uid,
+          summary: ev.summary,
+          startAt: startDate.toISOString(),
+          endAt: endDate.toISOString(),
+          location: ev.location || null,
+          meetingUrl: ev.meetingUrl || null,
+          isAllDay: ev.start.length <= 10 ? 1 : 0,
+          status: 'confirmed',
+        });
+      }
+    } else if (source.provider === 'google' && source.account_id) {
+      const acc = db
+        .prepare('SELECT * FROM accounts WHERE id = ?')
+        .get(source.account_id) as unknown as AccountRow | undefined;
+      if (!acc || acc.auth_type !== 'oauth2') {
+        throw new Error('Google Calendar sync requires an OAuth2 Gmail account (or add a private iCal .ics URL)');
+      }
+      const token = await getValidOAuthToken(acc);
+      const url = new URL('https://www.googleapis.com/calendar/v3/calendars/primary/events');
+      url.searchParams.set('singleEvents', 'true');
+      url.searchParams.set('orderBy', 'startTime');
+      url.searchParams.set('timeMin', timeMin);
+      url.searchParams.set('timeMax', timeMax);
+      url.searchParams.set('maxResults', '100');
+
+      const resp = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!resp.ok) {
+        const body = await resp.text();
+        throw new Error(`Google Calendar API error (${resp.status}): ${body.slice(0, 140)}`);
+      }
+      const data = (await resp.json()) as {
+        items?: Array<{
+          id?: string;
+          summary?: string;
+          status?: string;
+          location?: string;
+          description?: string;
+          hangoutLink?: string;
+          start?: { dateTime?: string; date?: string };
+          end?: { dateTime?: string; date?: string };
+        }>;
+      };
+      for (const item of data.items || []) {
+        if (item.status === 'cancelled') continue;
+        const startRaw = item.start?.dateTime || item.start?.date;
+        const endRaw = item.end?.dateTime || item.end?.date;
+        if (!startRaw || !endRaw) continue;
+        eventsToStore.push({
+          externalId: item.id || crypto.randomUUID(),
+          summary: item.summary || 'Busy',
+          startAt: new Date(startRaw).toISOString(),
+          endAt: new Date(endRaw).toISOString(),
+          location: item.location || null,
+          meetingUrl: item.hangoutLink || extractMeetingUrl(`${item.location || ''}\n${item.description || ''}`) || null,
+          isAllDay: item.start?.date ? 1 : 0,
+          status: item.status || 'confirmed',
+        });
+      }
+    } else if (source.provider === 'outlook' && source.account_id) {
+      const acc = db
+        .prepare('SELECT * FROM accounts WHERE id = ?')
+        .get(source.account_id) as unknown as AccountRow | undefined;
+      if (!acc || acc.auth_type !== 'oauth2') {
+        throw new Error('Outlook Calendar sync requires an OAuth2 Outlook account');
+      }
+      const token = await getValidOAuthToken(acc);
+      const url = new URL('https://graph.microsoft.com/v1.0/me/calendarView');
+      url.searchParams.set('startDateTime', timeMin);
+      url.searchParams.set('endDateTime', timeMax);
+      url.searchParams.set('$top', '100');
+
+      const resp = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!resp.ok) {
+        const body = await resp.text();
+        throw new Error(`Microsoft Graph Calendar error (${resp.status}): ${body.slice(0, 140)}`);
+      }
+      const data = (await resp.json()) as {
+        value?: Array<{
+          id?: string;
+          subject?: string;
+          isAllDay?: boolean;
+          isCancelled?: boolean;
+          location?: { displayName?: string };
+          onlineMeeting?: { joinUrl?: string };
+          start?: { dateTime?: string };
+          end?: { dateTime?: string };
+        }>;
+      };
+      for (const item of data.value || []) {
+        if (item.isCancelled || !item.start?.dateTime || !item.end?.dateTime) continue;
+        eventsToStore.push({
+          externalId: item.id || crypto.randomUUID(),
+          summary: item.subject || 'Busy',
+          startAt: new Date(item.start.dateTime + (item.start.dateTime.endsWith('Z') ? '' : 'Z')).toISOString(),
+          endAt: new Date(item.end.dateTime + (item.end.dateTime.endsWith('Z') ? '' : 'Z')).toISOString(),
+          location: item.location?.displayName || null,
+          meetingUrl: item.onlineMeeting?.joinUrl || null,
+          isAllDay: item.isAllDay ? 1 : 0,
+          status: 'confirmed',
+        });
+      }
+    }
+
+    // Replace events for this source cleanly
+    db.prepare('DELETE FROM calendar_events WHERE source_id = ?').run(sourceId);
+    const ins = db.prepare(
+      `INSERT INTO calendar_events (id, source_id, external_id, summary, start_at, end_at, location, meeting_url, is_all_day, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const ev of eventsToStore) {
+      ins.run(
+        `ev-${crypto.randomUUID().slice(0, 12)}`,
+        sourceId,
+        ev.externalId,
+        ev.summary,
+        ev.startAt,
+        ev.endAt,
+        ev.location,
+        ev.meetingUrl,
+        ev.isAllDay,
+        ev.status
+      );
+    }
+
+    db.prepare('UPDATE calendar_sources SET last_synced_at = ?, last_error = NULL WHERE id = ?').run(
+      new Date().toISOString(),
+      sourceId
+    );
+    return { syncedCount: eventsToStore.length };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Calendar sync failed';
+    db.prepare('UPDATE calendar_sources SET last_error = ? WHERE id = ?').run(msg, sourceId);
+    throw err;
+  }
+}
+
+export function getUpcomingCalendarEvents(daysAhead = 7) {
+  const now = new Date();
+  const startIso = new Date(now.getTime() - 2 * 3600 * 1000).toISOString();
+  const endIso = new Date(now.getTime() + daysAhead * 24 * 3600 * 1000).toISOString();
+
+  const dbEvents = db
+    .prepare(
+      `SELECT e.* FROM calendar_events e
+       JOIN calendar_sources s ON s.id = e.source_id
+       WHERE s.is_enabled = 1 AND e.end_at >= ? AND e.start_at <= ?
+       ORDER BY e.start_at ASC`
+    )
+    .all(startIso, endIso) as unknown as CalendarEventRow[];
+
+  const combined = dbEvents.map(serializeCalendarEvent);
+  const seenKeys = new Set(combined.map((e) => `${e.summary.toLowerCase()}|${e.startAt.slice(0, 16)}`));
+
+  // Also merge native .ics invitations received in non-declined emails
+  const invRows = db
+    .prepare(
+      `SELECT m.id, m.calendar_invite_json FROM messages m
+       JOIN threads t ON t.id = m.thread_id
+       WHERE m.calendar_invite_json IS NOT NULL AND t.is_trashed = 0 AND t.is_spam = 0`
+    )
+    .all() as Array<{ id: string; calendar_invite_json: string }>;
+
+  for (const row of invRows) {
+    const inv = safeJsonParse<ParsedCalendarInvite | null>(row.calendar_invite_json, null);
+    if (!inv || !inv.start || inv.rsvpStatus === 'declined') continue;
+    const s = new Date(inv.start);
+    if (Number.isNaN(s.getTime())) continue;
+    const e = inv.end ? new Date(inv.end) : new Date(s.getTime() + 60 * 60 * 1000);
+    if (e.toISOString() < startIso || s.toISOString() > endIso) continue;
+    const key = `${inv.summary.toLowerCase()}|${s.toISOString().slice(0, 16)}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    combined.push({
+      id: `mail-inv-${row.id}`,
+      sourceId: 'email-ics',
+      externalId: inv.uid,
+      summary: inv.summary,
+      startAt: s.toISOString(),
+      endAt: e.toISOString(),
+      location: inv.location || null,
+      meetingUrl: inv.meetingUrl || null,
+      isAllDay: false,
+      status: inv.rsvpStatus || 'pending',
+    });
+  }
+
+  combined.sort((a, b) => a.startAt.localeCompare(b.startAt));
+  return combined;
+}
+
+export function computeFreeSlots(options?: {
+  daysAhead?: number;
+  durationMin?: number;
+  workStartHour?: number;
+  workEndHour?: number;
+}): {
+  busyEvents: ReturnType<typeof getUpcomingCalendarEvents>;
+  freeSlots: FreeSlot[];
+  summaryText: string;
+} {
+  const daysAhead = Math.min(Math.max(options?.daysAhead ?? 5, 1), 14);
+  const durationMin = Math.min(Math.max(options?.durationMin ?? 30, 15), 180);
+  const workStartHour = options?.workStartHour ?? 9;
+  const workEndHour = options?.workEndHour ?? 18;
+
+  const busyEvents = getUpcomingCalendarEvents(daysAhead + 1);
+  const busyIntervals = busyEvents
+    .filter((e) => !e.isAllDay)
+    .map((e) => ({
+      start: new Date(e.startAt).getTime(),
+      end: new Date(e.endAt).getTime(),
+    }))
+    .filter((b) => !Number.isNaN(b.start) && !Number.isNaN(b.end) && b.end > b.start)
+    .sort((a, b) => a.start - b.start);
+
+  const now = new Date();
+  const freeSlots: FreeSlot[] = [];
+  const minWindowMs = durationMin * 60 * 1000;
+
+  let checkedDays = 0;
+  let offset = 0;
+  while (checkedDays < daysAhead && offset < 14) {
+    const day = new Date(now);
+    day.setDate(now.getDate() + offset);
+    offset++;
+
+    const dow = day.getDay();
+    if (dow === 0 || dow === 6) continue; // skip weekends for default business availability
+
+    const workStart = new Date(day);
+    workStart.setHours(workStartHour, 0, 0, 0);
+    const workEnd = new Date(day);
+    workEnd.setHours(workEndHour, 0, 0, 0);
+
+    // If today, start from next 30-min boundary at least 30 min from now
+    let cursor = workStart.getTime();
+    if (day.toDateString() === now.toDateString()) {
+      const nextHalf = Math.ceil((now.getTime() + 30 * 60 * 1000) / (30 * 60 * 1000)) * (30 * 60 * 1000);
+      cursor = Math.max(cursor, nextHalf);
+    }
+    if (cursor + minWindowMs > workEnd.getTime()) continue;
+
+    checkedDays++;
+    const dayEnd = workEnd.getTime();
+    const dayLabel = day.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+
+    const overlapping = busyIntervals.filter((b) => b.end > cursor && b.start < dayEnd);
+    for (const b of overlapping) {
+      if (b.start - cursor >= minWindowMs) {
+        const sDate = new Date(cursor);
+        const eDate = new Date(b.start);
+        freeSlots.push({
+          startIso: sDate.toISOString(),
+          endIso: eDate.toISOString(),
+          dayLabel,
+          timeRange: `${sDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })} – ${eDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`,
+          durationMin: Math.round((b.start - cursor) / 60000),
+        });
+      }
+      cursor = Math.max(cursor, b.end);
+    }
+
+    if (dayEnd - cursor >= minWindowMs) {
+      const sDate = new Date(cursor);
+      const eDate = new Date(dayEnd);
+      freeSlots.push({
+        startIso: sDate.toISOString(),
+        endIso: eDate.toISOString(),
+        dayLabel,
+        timeRange: `${sDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })} – ${eDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`,
+        durationMin: Math.round((dayEnd - cursor) / 60000),
+      });
+    }
+  }
+
+  // Group concisely for AI prompt injection
+  const byDay = new Map<string, string[]>();
+  for (const slot of freeSlots.slice(0, 12)) {
+    const arr = byDay.get(slot.dayLabel) || [];
+    arr.push(slot.timeRange);
+    byDay.set(slot.dayLabel, arr);
+  }
+  const summaryText = Array.from(byDay.entries())
+    .map(([d, ranges]) => `- ${d}: ${ranges.join(', ')}`)
+    .join('\n');
+
+  return { busyEvents, freeSlots: freeSlots.slice(0, 16), summaryText };
+}
+
+export function listCalendarSources() {
+  ensureLocalCalendarSource();
+  const rows = db
+    .prepare('SELECT * FROM calendar_sources ORDER BY created_at ASC')
+    .all() as unknown as CalendarSourceRow[];
+  return rows.map(serializeCalendarSource);
+}

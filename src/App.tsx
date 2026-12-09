@@ -14,16 +14,19 @@ import type {
   PersonalProfile,
   ScheduledSend,
   ThreadCounts,
+  ThreadLabel,
 } from './types';
 import { Sidebar } from './components/Sidebar';
 import { TodayView } from './components/TodayView';
 import { InboxView } from './components/InboxView';
 import { ScheduledView } from './components/ScheduledView';
+import { ExpensesView } from './components/ExpensesView';
 import { RulesView } from './components/RulesView';
 import { SettingsView } from './components/SettingsView';
 import { AskInboxDrawer } from './components/AskInboxDrawer';
 import { ConnectModal } from './components/ConnectModal';
 import { ComposeModal } from './components/ComposeModal';
+import { ShortcutsModal } from './components/ShortcutsModal';
 import { ToastStack, type ToastMessage } from './components/ToastStack';
 
 const EMPTY_COUNTS: ThreadCounts = {
@@ -73,6 +76,8 @@ export function App() {
   const threadDetailCacheRef = useRef<Map<string, { thread: MailThread; messages: MailMessage[] }>>(new Map());
 
   const [scheduledItems, setScheduledItems] = useState<ScheduledSend[]>([]);
+  const [labels, setLabels] = useState<ThreadLabel[]>([]);
+  const [activeLabelId, setActiveLabelId] = useState<string | null>(null);
   const [briefing, setBriefing] = useState<BriefingData | null>(null);
   const [loadingBriefing, setLoadingBriefing] = useState(false);
   const [rules, setRules] = useState<AiRule[]>([]);
@@ -85,7 +90,11 @@ export function App() {
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectProvider, setConnectProvider] = useState<string | null>('gmail');
   const [composeOpen, setComposeOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const seenThreadIdsRef = useRef<Set<string>>(new Set());
+  const seededNotifBaselineRef = useRef<boolean>(false);
 
   const pushToast = useCallback((text: string, actionLabel?: string, onAction?: () => void, durationMs = 5500) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -144,6 +153,15 @@ export function App() {
     }
   }, []);
 
+  const loadLabels = useCallback(async (accId?: string | null) => {
+    try {
+      const res = await api.getLabels(accId || 'all');
+      setLabels(res.labels);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   // Initial boot
   useEffect(() => {
     (async () => {
@@ -178,8 +196,8 @@ export function App() {
 
   const makeViewKey = useCallback(
     (accId: string, view: string, q: string) =>
-      `${accId}|${view}|${q}|${filterHasAttachment ? 1 : 0}|${filterUnreadOnly ? 1 : 0}`,
-    [filterHasAttachment, filterUnreadOnly]
+      `${accId}|${view}|${q}|${filterHasAttachment ? 1 : 0}|${filterUnreadOnly ? 1 : 0}|${activeLabelId || ''}`,
+    [filterHasAttachment, filterUnreadOnly, activeLabelId]
   );
 
   const currentViewKey = activeAccountId ? makeViewKey(activeAccountId, currentViewParam, searchQuery) : '';
@@ -214,6 +232,7 @@ export function App() {
         const res = await api.getThreads(accId, view, q, {
           hasAttachment: filterHasAttachment,
           unreadOnly: filterUnreadOnly,
+          labelId: activeLabelId,
         });
         if (threadsReqSeqRef.current !== reqSeq) return;
         if (threadsSkeletonTimerRef.current) {
@@ -225,6 +244,40 @@ export function App() {
         setLoadedViewKey(viewKey);
         setCounts(res.counts);
         setLoadingThreads(false);
+
+        // VIP & 2FA-only Desktop Notifications (never fire on first load, never notify for Digests/FYI)
+        if (!seededNotifBaselineRef.current) {
+          for (const t of res.threads) seenThreadIdsRef.current.add(t.id);
+          seededNotifBaselineRef.current = true;
+        } else if (
+          profile?.desktopNotificationsEnabled !== false &&
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          Notification.permission === 'granted'
+        ) {
+          for (const t of res.threads) {
+            if (seenThreadIdsRef.current.has(t.id)) continue;
+            seenThreadIdsRef.current.add(t.id);
+            if (!t.isUnread) continue;
+            const isUrgentVip = t.aiCategory === 'priority' && (t.isVipSender || t.aiUrgency === 'high');
+            if (t.otpCode) {
+              const n = new Notification(`Verification code: ${t.otpCode}`, {
+                body: `${t.participants[0]?.name || t.subject} — click to copy`,
+                tag: `otp-${t.id}`,
+              });
+              n.onclick = () => {
+                void navigator.clipboard?.writeText(t.otpCode!).catch(() => {});
+                window.focus();
+              };
+            } else if (isUrgentVip) {
+              const n = new Notification(t.participants[0]?.name || 'Priority email', {
+                body: t.subject,
+                tag: `vip-${t.id}`,
+              });
+              n.onclick = () => window.focus();
+            }
+          }
+        }
       } catch {
         if (threadsReqSeqRef.current === reqSeq) {
           if (threadsSkeletonTimerRef.current) {
@@ -235,7 +288,7 @@ export function App() {
         }
       }
     },
-    [filterHasAttachment, filterUnreadOnly, makeViewKey]
+    [filterHasAttachment, filterUnreadOnly, activeLabelId, makeViewKey, profile?.desktopNotificationsEnabled]
   );
 
   const loadBriefing = useCallback(async (accId: string, refresh = false) => {
@@ -330,6 +383,11 @@ export function App() {
     if (!activeAccountId) return;
     void loadThreads(activeAccountId, currentViewParam, searchQuery);
   }, [activeAccountId, currentViewParam, searchQuery, loadThreads]);
+
+  useEffect(() => {
+    if (!activeAccountId) return;
+    void loadLabels(activeAccountId);
+  }, [activeAccountId, loadLabels]);
 
   useEffect(() => {
     if (!activeAccountId) return;
@@ -760,10 +818,17 @@ export function App() {
         setAskOpen(false);
         setConnectOpen(false);
         setComposeOpen(false);
+        setShortcutsOpen(false);
         return;
       }
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
 
       if (e.key.toLowerCase() === 'c' && activeAccountId) {
         e.preventDefault();
@@ -918,6 +983,30 @@ export function App() {
           }
         }}
         counts={counts}
+        labels={labels}
+        activeLabelId={activeLabelId}
+        onSelectLabel={(id) => {
+          setActiveLabelId(id);
+          setSelectedThreadId(null);
+          setSelectedThread(null);
+        }}
+        onCreateLabel={async (name, color) => {
+          try {
+            await api.createLabel({ name, color });
+            await loadLabels(activeAccountId);
+            pushToast(`Created label "${name}"`);
+          } catch (err) {
+            pushToast(err instanceof Error ? err.message : 'Could not create label');
+          }
+        }}
+        onDeleteLabel={async (id) => {
+          await api.deleteLabel(id);
+          if (activeLabelId === id) setActiveLabelId(null);
+          invalidateCaches();
+          await loadLabels(activeAccountId);
+          if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
+          pushToast('Label deleted');
+        }}
         accounts={accounts}
         activeAccountId={activeAccountId}
         onSelectAccount={(id) => {
@@ -929,6 +1018,7 @@ export function App() {
         onOpenConnect={() => openConnectFor(null)}
         onOpenCompose={() => setComposeOpen(true)}
         onOpenAsk={() => setAskOpen(true)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
         onSync={handleSync}
         syncing={syncing}
         organizeStatus={organizeStatus}
@@ -981,7 +1071,29 @@ export function App() {
             selectedMessages={selectedMessages}
             loadingDetail={loadingDetail}
             accountEmail={activeAccount?.email || ''}
+            internalDomains={profile?.internalDomains || []}
             undoSendSeconds={undoSendSeconds}
+            labels={labels}
+            activeLabelId={activeLabelId}
+            onClearLabel={() => setActiveLabelId(null)}
+            onToggleThreadLabel={async (threadId, labelId, attach) => {
+              const res = await api.toggleThreadLabel(threadId, labelId, attach);
+              setSelectedThread(res.thread);
+              setThreads((prev) => prev.map((t) => (t.id === res.thread.id ? res.thread : t)));
+              invalidateCaches(threadId);
+              void loadLabels(activeAccountId);
+            }}
+            onCreateLabel={async (name, color) => {
+              const res = await api.createLabel({ name, color });
+              await loadLabels(activeAccountId);
+              if (selectedThreadId) {
+                const updated = await api.toggleThreadLabel(selectedThreadId, res.label.id, true);
+                setSelectedThread(updated.thread);
+                setThreads((prev) => prev.map((t) => (t.id === updated.thread.id ? updated.thread : t)));
+                void loadLabels(activeAccountId);
+              }
+              pushToast(`Created label "${name}"`);
+            }}
             syncing={syncing}
             organizeStatus={organizeStatus}
             onSync={handleSync}
@@ -1022,6 +1134,14 @@ export function App() {
                 pushToast(err instanceof Error ? err.message : 'Could not cancel');
               }
             }}
+          />
+        )}
+
+        {activeNav === 'expenses' && (
+          <ExpensesView
+            accountId={activeAccountId}
+            onOpenThread={handleJumpToThread}
+            onToast={pushToast}
           />
         )}
 
@@ -1071,11 +1191,15 @@ export function App() {
       <ComposeModal
         open={composeOpen}
         accountId={activeAccount?.id || null}
+        accountEmail={activeAccount?.email || ''}
+        internalDomains={profile?.internalDomains || []}
         undoSendSeconds={undoSendSeconds}
         onClose={() => setComposeOpen(false)}
         onQueuedSend={handleQueuedSend}
         onToast={pushToast}
       />
+
+      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>

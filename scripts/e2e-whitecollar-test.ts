@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseIcsContent } from '../server/icsParser.ts';
+import { isRecipientExternal } from '../src/utils/externalGuard.ts';
 
 interface CapturedSmtpMail {
   mailFrom: string;
@@ -867,6 +869,275 @@ async function run() {
       const reset = await apiJson<{ config: { source: string } }>(baseUrl, '/api/ai/config', { method: 'DELETE' });
       assert.equal(reset.data.config.source, 'env');
       return `Trash/Restore OK; AI endpoint live (${testLive.data.models.length} model) & hot-swap verified`;
+    });
+
+    // --- TC-13: 2FA OTP One-Click Extraction & VIP Notification Flags ---
+    await testCase('TC-13', '2FA OTP extraction & VIP-only desktop notification flags', async () => {
+      const otpThr = await apiJson<{ thread: { otpCode: string | null } }>(baseUrl, '/api/threads/thr-2fa-code');
+      assert.equal(otpThr.data.thread.otpCode, '849201', `Expected 849201, got ${otpThr.data.thread.otpCode}`);
+
+      const vipThr = await apiJson<{ thread: { isVipSender: boolean; otpCode: string | null } }>(
+        baseUrl,
+        '/api/threads/thr-vip-target'
+      );
+      assert.equal(vipThr.data.thread.isVipSender, true, 'VIP sender flag should be true after TC-08');
+      assert.equal(vipThr.data.thread.otpCode, null, 'Non-OTP email must not falsely extract OTP');
+
+      const profPatch = await apiJson<{ profile: { desktopNotificationsEnabled: boolean } }>(baseUrl, '/api/profile', {
+        method: 'PATCH',
+        body: JSON.stringify({ desktopNotificationsEnabled: true }),
+      });
+      assert.equal(profPatch.data.profile.desktopNotificationsEnabled, true);
+      return 'Extracted 2FA code 849201; VIP flag & desktop alert pref verified';
+    });
+
+    // --- TC-14: Custom Project Labels CRUD & Label Filtering ---
+    await testCase('TC-14', 'Custom project labels CRUD & thread filtering', async () => {
+      const created = await apiJson<{ label: { id: string; name: string; color: string } }>(baseUrl, '/api/labels', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'Q4 Deal', color: '#0088FF' }),
+      });
+      assert.equal(created.status, 201);
+      const labelId = created.data.label.id;
+
+      const attached = await apiJson<{ thread: { labels: Array<{ id: string; name: string }> } }>(
+        baseUrl,
+        '/api/threads/thr-client-contract/labels',
+        { method: 'POST', body: JSON.stringify({ labelId, attach: true }) }
+      );
+      assert.ok(attached.data.thread.labels.some((l) => l.id === labelId), 'Label not attached to thread');
+
+      const filtered = await apiJson<{ threads: Array<{ id: string }> }>(
+        baseUrl,
+        `/api/threads?accountId=${accountId}&view=all&labelId=${labelId}`
+      );
+      assert.equal(filtered.data.threads.length, 1);
+      assert.equal(filtered.data.threads[0].id, 'thr-client-contract');
+
+      const labelsList = await apiJson<{ labels: Array<{ id: string; count: number }> }>(
+        baseUrl,
+        `/api/labels?accountId=${accountId}`
+      );
+      const q4 = labelsList.data.labels.find((l) => l.id === labelId);
+      assert.equal(q4?.count, 1, 'Label count should be 1');
+      return `Created "Q4 Deal", tagged thr-client-contract, filtered count=1`;
+    });
+
+    // --- TC-15: Real Calendar .ics Feed Sync & Conflict-Free Availability ---
+    await testCase('TC-15', 'Real calendar iCal feed sync & conflict-free slot calculation', async () => {
+      // Pick next weekday at 10:00–11:30 local time as a busy block
+      const targetDay = new Date();
+      targetDay.setDate(targetDay.getDate() + 1);
+      while (targetDay.getDay() === 0 || targetDay.getDay() === 6) {
+        targetDay.setDate(targetDay.getDate() + 1);
+      }
+      const busyStart = new Date(targetDay);
+      busyStart.setHours(10, 0, 0, 0);
+      const busyEnd = new Date(targetDay);
+      busyEnd.setHours(11, 30, 0, 0);
+      const fmtUtc = (d: Date) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+
+      const icsFeedBody = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//Mock Cal//EN',
+        'BEGIN:VEVENT',
+        'UID:mock-board-review@work.test',
+        `DTSTART:${fmtUtc(busyStart)}`,
+        `DTEND:${fmtUtc(busyEnd)}`,
+        'SUMMARY:Board Strategy Sync',
+        'LOCATION:https://zoom.us/j/555111222',
+        'END:VEVENT',
+        'END:VCALENDAR',
+      ].join('\r\n');
+
+      const calServer = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/calendar; charset=utf-8' });
+        res.end(icsFeedBody);
+      });
+      await new Promise<void>((resolve) => calServer.listen(0, '127.0.0.1', resolve));
+      const calPort = (calServer.address() as net.AddressInfo).port;
+
+      try {
+        const added = await apiJson<{ source: { id: string }; syncedCount: number; syncError: string | null }>(
+          baseUrl,
+          '/api/calendar/sources',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              name: 'Mock Work iCal',
+              provider: 'ics',
+              icsUrl: `http://127.0.0.1:${calPort}/work.ics`,
+            }),
+          }
+        );
+        assert.equal(added.status, 201);
+        assert.equal(added.data.syncError, null);
+        assert.equal(added.data.syncedCount, 1);
+
+        const avail = await apiJson<{
+          busyEvents: Array<{ summary: string }>;
+          freeSlots: Array<{ startIso: string; endIso: string }>;
+          summaryText: string;
+        }>(baseUrl, '/api/calendar/availability?days=5&duration=30');
+        assert.ok(avail.data.busyEvents.some((e) => e.summary === 'Board Strategy Sync'), 'Synced event missing');
+        assert.ok(avail.data.freeSlots.length >= 2, 'Expected computed free slots');
+        // Verify none of the free slots overlap with 10:00-11:30 busyStart..busyEnd
+        for (const s of avail.data.freeSlots) {
+          const sMs = new Date(s.startIso).getTime();
+          const eMs = new Date(s.endIso).getTime();
+          assert.ok(eMs <= busyStart.getTime() || sMs >= busyEnd.getTime(), 'Free slot overlapped busy event!');
+        }
+        return `Synced iCal feed (1 event), computed ${avail.data.freeSlots.length} conflict-free slots`;
+      } finally {
+        await new Promise<void>((resolve) => calServer.close(() => resolve()));
+      }
+    });
+
+    // --- TC-16: AI Real-Availability Draft & .ics Meeting Invite Dispatch ---
+    await testCase('TC-16', 'AI scheduling draft with real slots & .ics invite SMTP send', async () => {
+      const tomorrow = new Date(Date.now() + 24 * 3600 * 1000);
+      tomorrow.setHours(14, 0, 0, 0);
+      const end = new Date(tomorrow.getTime() + 30 * 60000);
+
+      const inv = await apiJson<{ attachment: { id: string; filename: string }; event: { summary: string } }>(
+        baseUrl,
+        '/api/calendar/create-invite',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            accountId,
+            summary: 'Northstar Contract Review',
+            startIso: tomorrow.toISOString(),
+            endIso: end.toISOString(),
+            location: 'https://meet.google.com/abc-defg-hij',
+            attendees: [{ name: 'Sarah Chen', email: 'sarah@northstarlabs.io' }],
+          }),
+        }
+      );
+      assert.equal(inv.status, 201);
+      assert.equal(inv.data.attachment.filename, 'invite.ics');
+
+      const beforeSmtp = smtp.captured.length;
+      const sendRes = await apiJson<{ ok: boolean }>(baseUrl, '/api/messages/send', {
+        method: 'POST',
+        body: JSON.stringify({
+          accountId,
+          to: [{ name: 'Sarah Chen', email: 'sarah@northstarlabs.io' }],
+          subject: 'Invite: Northstar Contract Review',
+          bodyText: 'Sending over a calendar invite for tomorrow at 2:00 PM.',
+          attachmentIds: [inv.data.attachment.id],
+        }),
+      });
+      assert.equal(sendRes.status, 200);
+      assert.equal(smtp.captured.length, beforeSmtp + 1);
+      assert.ok(smtp.captured[smtp.captured.length - 1].rawData.includes('invite.ics'), 'Missing invite.ics in SMTP');
+
+      const draft = await apiJson<{ draft: string }>(baseUrl, '/api/threads/thr-client-contract/draft', {
+        method: 'POST',
+        body: JSON.stringify({ shorthand: 'Suggest 2 open times from my calendar for a 30-min call this week' }),
+      });
+      assert.equal(draft.status, 200);
+      assert.ok(draft.data.draft.length > 20, 'AI scheduling draft empty');
+      return `Sent invite.ics via SMTP & drafted real-availability reply`;
+    });
+
+    // --- TC-17: Expenses Auto-Scan + CSV + ZIP Reimbursement Export ---
+    await testCase('TC-17', 'Invoice/expense auto-scan, UTF-8 CSV & PKZIP export', async () => {
+      // Seed realistic Flight receipt (with PDF) + SaaS receipt directly in temp DB
+      const db = new DatabaseSync(dbPath);
+      const flightPdfPath = path.join(attDir, 'Delta_Flight_Receipt.pdf');
+      fs.writeFileSync(flightPdfPath, SAMPLE_PDF_BUFFER);
+      const todayIso = new Date().toISOString();
+      const monthStr = todayIso.slice(0, 7);
+
+      db.prepare(
+        `INSERT INTO threads (id, account_id, subject, participants_json, snippet, last_message_at, message_count, is_unread, is_sent_only, ai_triaged, ai_category)
+         VALUES ('thr-exp-flight', ?, 'Delta Air Lines Flight Receipt #DL99812 - Total $642.50', ?, 'Your flight receipt total $642.50', ?, 1, 0, 0, 1, 'digest')`
+      ).run(accountId, JSON.stringify([{ name: 'Delta Air Lines', email: 'receipts@delta.com' }]), todayIso);
+      db.prepare(
+        `INSERT INTO messages (id, thread_id, account_id, from_name, from_email, to_json, subject, body_text, sent_at, is_from_me)
+         VALUES ('msg-exp-flight', 'thr-exp-flight', ?, 'Delta Air Lines', 'receipts@delta.com', '[]', 'Delta Air Lines Flight Receipt #DL99812 - Total $642.50', 'Flight itinerary SFO to NYC. Invoice #DL99812. Total paid: $642.50 USD.', ?, 0)`
+      ).run(accountId, todayIso);
+      db.prepare(
+        `INSERT INTO attachments (id, message_id, thread_id, account_id, filename, content_type, size, is_inline, storage_path, created_at)
+         VALUES ('att-exp-flight', 'msg-exp-flight', 'thr-exp-flight', ?, 'Delta_Flight_Receipt.pdf', 'application/pdf', ?, 0, ?, ?)`
+      ).run(accountId, SAMPLE_PDF_BUFFER.length, flightPdfPath, todayIso);
+
+      db.prepare(
+        `INSERT INTO threads (id, account_id, subject, participants_json, snippet, last_message_at, message_count, is_unread, is_sent_only, ai_triaged, ai_category)
+         VALUES ('thr-exp-saas', ?, 'Your OpenAI Invoice #OAI-2026-88 ($200.00)', ?, 'Payment receipt for OpenAI API usage $200.00', ?, 1, 0, 0, 1, 'digest')`
+      ).run(accountId, JSON.stringify([{ name: 'OpenAI Billing', email: 'billing@openai.com' }]), todayIso);
+      db.prepare(
+        `INSERT INTO messages (id, thread_id, account_id, from_name, from_email, to_json, subject, body_text, sent_at, is_from_me)
+         VALUES ('msg-exp-saas', 'thr-exp-saas', ?, 'OpenAI Billing', 'billing@openai.com', '[]', 'Your OpenAI Invoice #OAI-2026-88 ($200.00)', 'Amount paid: $200.00 for OpenAI API subscription.', ?, 0)`
+      ).run(accountId, todayIso);
+      db.close();
+
+      const scan = await apiJson<{
+        scanned: number;
+        detected: number;
+        expenses: Array<{ merchant: string; category: string; amount: number; attachmentId: string | null }>;
+      }>(baseUrl, '/api/expenses/scan', {
+        method: 'POST',
+        body: JSON.stringify({ accountId }),
+      });
+      assert.equal(scan.status, 200);
+      assert.ok(scan.data.expenses.some((e) => e.category === 'Flight' && e.amount === 642.5), 'Flight expense missed');
+      assert.ok(scan.data.expenses.some((e) => e.category === 'Software / SaaS' && e.amount === 200), 'SaaS expense missed');
+
+      const csvResp = await fetch(`${baseUrl}/api/expenses/export.csv?accountId=${accountId}&month=${monthStr}`);
+      assert.equal(csvResp.status, 200);
+      const csvText = await csvResp.text();
+      assert.ok(csvText.includes('Delta Air Lines') && csvText.includes('642.50'), 'CSV missing Delta flight');
+
+      const zipResp = await fetch(`${baseUrl}/api/expenses/export.zip?accountId=${accountId}&month=${monthStr}`);
+      assert.equal(zipResp.status, 200);
+      const zipBuf = Buffer.from(await zipResp.arrayBuffer());
+      assert.equal(zipBuf[0], 0x50, 'Invalid ZIP magic byte P');
+      assert.equal(zipBuf[1], 0x4b, 'Invalid ZIP magic byte K');
+      assert.ok(zipBuf.toString('latin1').includes(`expenses-${monthStr}.csv`), 'ZIP missing CSV entry');
+      assert.ok(zipBuf.toString('latin1').includes('.pdf'), 'ZIP missing PDF invoice attachment');
+      return `Detected ${scan.data.expenses.length} expenses; exported CSV & ${zipBuf.length}B PKZIP pack`;
+    });
+
+    // --- TC-18: External Recipient Guard & Internal Domains Profile ---
+    await testCase('TC-18', 'External recipient guard & internal domains config', async () => {
+      const updated = await apiJson<{ profile: { internalDomains: string[] } }>(baseUrl, '/api/profile', {
+        method: 'PATCH',
+        body: JSON.stringify({ internalDomains: ['work.test', 'tiiny.ai'] }),
+      });
+      assert.equal(updated.status, 200);
+      assert.deepEqual(updated.data.profile.internalDomains, ['work.test', 'tiiny.ai']);
+
+      assert.equal(isRecipientExternal('colleague@tiiny.ai', 'jeremy@work.test', ['work.test', 'tiiny.ai']), false);
+      assert.equal(isRecipientExternal('boss@work.test', 'jeremy@work.test', ['work.test', 'tiiny.ai']), false);
+      assert.equal(isRecipientExternal('outsider@competitor.com', 'jeremy@work.test', ['work.test', 'tiiny.ai']), true);
+      return 'Internal domains persisted; external domain flagged cleanly';
+    });
+
+    // --- TC-19: Clipboard Pasted Screenshot Upload Round-Trip ---
+    await testCase('TC-19', 'Clipboard screenshot upload & thumbnail serving', async () => {
+      const up = await apiJson<{ attachment: { id: string; downloadUrl: string; contentType: string } }>(
+        baseUrl,
+        '/api/attachments/upload',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            accountId,
+            filename: 'screenshot-2026-12-09.png',
+            contentType: 'image/png',
+            contentBase64: `data:image/png;base64,${TINY_PNG_BUFFER.toString('base64')}`,
+          }),
+        }
+      );
+      assert.equal(up.status, 201);
+      const res = await fetch(`${baseUrl}${up.data.attachment.downloadUrl}`);
+      assert.equal(res.status, 200);
+      assert.ok((res.headers.get('content-type') || '').includes('image/png'));
+      const bytes = Buffer.from(await res.arrayBuffer());
+      assert.equal(bytes.length, TINY_PNG_BUFFER.length);
+      return `Pasted screenshot uploaded & served (${bytes.length} bytes PNG)`;
     });
   } finally {
     serverProc.kill('SIGTERM');

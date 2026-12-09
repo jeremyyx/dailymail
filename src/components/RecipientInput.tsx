@@ -14,9 +14,17 @@ interface Props {
   value: RecipientChip[];
   onChange: (next: RecipientChip[]) => void;
   placeholder?: string;
+  isExternalEmail?: (email: string) => boolean;
 }
 
-export const RecipientInput: React.FC<Props> = ({ accountId, label, value, onChange, placeholder }) => {
+export const RecipientInput: React.FC<Props> = ({
+  accountId,
+  label,
+  value,
+  onChange,
+  placeholder,
+  isExternalEmail,
+}) => {
   const [text, setText] = useState('');
   const [suggestions, setSuggestions] = useState<ContactItem[]>([]);
   const [open, setOpen] = useState(false);
@@ -98,42 +106,49 @@ export const RecipientInput: React.FC<Props> = ({ accountId, label, value, onCha
           {label}
         </span>
 
-        {value.map((r) => (
-          <span
-            key={r.email}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 4,
-              padding: '1px 7px',
-              borderRadius: 'var(--radius-full)',
-              background: 'var(--fill-hover)',
-              font: 'var(--Label-regular)',
-              color: 'var(--text-primary)',
-              maxWidth: 240,
-            }}
-            title={r.email}
-          >
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {r.name && r.name !== r.email ? `${r.name} <${r.email}>` : r.email}
-            </span>
-            <button
-              type="button"
-              onClick={() => onChange(value.filter((x) => x.email !== r.email))}
-              aria-label={`Remove ${r.email}`}
+        {value.map((r) => {
+          const external = isExternalEmail ? isExternalEmail(r.email) : false;
+          return (
+            <span
+              key={r.email}
               style={{
-                border: 'none',
-                background: 'transparent',
-                padding: 0,
-                cursor: 'pointer',
-                color: 'var(--icon-secondary)',
                 display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '1px 7px',
+                borderRadius: 'var(--radius-full)',
+                background: external ? 'rgba(255, 141, 40, 0.14)' : 'var(--fill-hover)',
+                border: external ? '1px solid rgba(255, 141, 40, 0.38)' : '1px solid transparent',
+                font: 'var(--Label-regular)',
+                color: external ? 'var(--state-warning)' : 'var(--text-primary)',
+                maxWidth: 260,
               }}
+              title={external ? `External recipient: ${r.email}` : r.email}
             >
-              <X size={11} />
-            </button>
-          </span>
-        ))}
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {r.name && r.name !== r.email ? `${r.name} <${r.email}>` : r.email}
+              </span>
+              {external && (
+                <span style={{ fontSize: 10, fontWeight: 600, opacity: 0.9 }}>Ext</span>
+              )}
+              <button
+                type="button"
+                onClick={() => onChange(value.filter((x) => x.email !== r.email))}
+                aria-label={`Remove ${r.email}`}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  padding: 0,
+                  cursor: 'pointer',
+                  color: external ? 'var(--state-warning)' : 'var(--icon-secondary)',
+                  display: 'inline-flex',
+                }}
+              >
+                <X size={11} />
+              </button>
+            </span>
+          );
+        })}
 
         <input
           value={text}

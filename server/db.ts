@@ -218,6 +218,72 @@ db.exec(`
     model TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS labels (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    color TEXT NOT NULL DEFAULT '#0088FF',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS thread_labels (
+    thread_id TEXT NOT NULL,
+    label_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, label_id),
+    FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE,
+    FOREIGN KEY (label_id) REFERENCES labels(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS calendar_sources (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'ics',
+    account_id TEXT,
+    ics_url TEXT,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    last_synced_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS calendar_events (
+    id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    external_id TEXT,
+    summary TEXT NOT NULL,
+    start_at TEXT NOT NULL,
+    end_at TEXT NOT NULL,
+    location TEXT,
+    meeting_url TEXT,
+    is_all_day INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'confirmed',
+    FOREIGN KEY (source_id) REFERENCES calendar_sources(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_cal_events_time ON calendar_events(start_at ASC, end_at ASC);
+
+  CREATE TABLE IF NOT EXISTS expenses (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    merchant TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'Other',
+    amount REAL NOT NULL DEFAULT 0,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    expense_date TEXT NOT NULL,
+    invoice_number TEXT,
+    attachment_id TEXT,
+    filename TEXT,
+    subject TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'detected',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE,
+    FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_expenses_account_date ON expenses(account_id, expense_date DESC);
 `);
 
 // Safe idempotent column migrations for pre-existing local databases
@@ -240,6 +306,8 @@ ensureColumn('messages', 'calendar_invite_json', 'TEXT');
 ensureColumn('profile', 'summary_language', "TEXT NOT NULL DEFAULT 'auto'");
 ensureColumn('profile', 'undo_send_seconds', 'INTEGER NOT NULL DEFAULT 8');
 ensureColumn('profile', 'auto_sync_interval_sec', 'INTEGER NOT NULL DEFAULT 90');
+ensureColumn('profile', 'desktop_notifications_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('profile', 'internal_domains', "TEXT NOT NULL DEFAULT ''");
 
 export interface AccountRow {
   id: string;
@@ -397,7 +465,59 @@ export interface ProfileRow {
   summary_language: string;
   undo_send_seconds: number;
   auto_sync_interval_sec: number;
+  desktop_notifications_enabled: number;
+  internal_domains: string;
   theme: string;
+}
+
+export interface LabelRow {
+  id: string;
+  name: string;
+  color: string;
+  created_at: string;
+}
+
+export interface CalendarSourceRow {
+  id: string;
+  name: string;
+  provider: string;
+  account_id: string | null;
+  ics_url: string | null;
+  is_enabled: number;
+  last_synced_at: string | null;
+  last_error: string | null;
+  created_at: string;
+}
+
+export interface CalendarEventRow {
+  id: string;
+  source_id: string;
+  external_id: string | null;
+  summary: string;
+  start_at: string;
+  end_at: string;
+  location: string | null;
+  meeting_url: string | null;
+  is_all_day: number;
+  status: string;
+}
+
+export interface ExpenseRow {
+  id: string;
+  account_id: string;
+  thread_id: string;
+  message_id: string;
+  merchant: string;
+  category: string;
+  amount: number;
+  currency: string;
+  expense_date: string;
+  invoice_number: string | null;
+  attachment_id: string | null;
+  filename: string | null;
+  subject: string;
+  status: string;
+  created_at: string;
 }
 
 export function ensureDefaults(): void {
@@ -560,6 +680,35 @@ export function serializeAccount(row: AccountRow) {
   };
 }
 
+export function extractOtpCode(subject: string, snippetOrBody: string): string | null {
+  const combined = `${subject}\n${snippetOrBody}`;
+  const hasOtpContext =
+    /\b(verification|verify|security|passcode|one[- ]?time|otp|2fa|two[- ]?factor|login|sign[- ]?in|sudo|auth(?:entication)?|confirm(?:ation)?)\b|验证码|动态码|校验码|登录码|安全码/i.test(
+      combined
+    );
+  if (!hasOtpContext) return null;
+
+  // Prefer explicit labeled patterns first
+  const explicitPatterns = [
+    /(?:verification|security|confirmation|login|sign[- ]?in|auth(?:entication)?|one[- ]?time)\s+code(?:\s+is)?[\s:：#*-]*([0-9]{4,8})\b/i,
+    /(?:passcode|otp|pin|code)(?:\s+is)?[\s:：#*-]+([0-9]{4,8})\b/i,
+    /(?:验证码|动态码|校验码|登录码|安全码)(?:为|是)?[\s:：#【\[]*([0-9]{4,8})/,
+    /\b([0-9]{6})\b/,
+    /\b([0-9]{4,8})\b/,
+  ];
+
+  for (const re of explicitPatterns) {
+    const m = combined.match(re);
+    if (m && m[1]) {
+      const candidate = m[1];
+      // Reject common 4-digit years like 2024..2035 unless 6+ digits
+      if (candidate.length === 4 && Number(candidate) >= 1990 && Number(candidate) <= 2039) continue;
+      return candidate;
+    }
+  }
+  return null;
+}
+
 export function serializeThread(row: ThreadRow) {
   const attCountRow = db
     .prepare('SELECT COUNT(*) as c FROM attachments WHERE thread_id = ? AND is_inline = 0')
@@ -570,12 +719,43 @@ export function serializeThread(row: ThreadRow) {
   const inviteCheck = db
     .prepare('SELECT COUNT(*) as c FROM messages WHERE thread_id = ? AND calendar_invite_json IS NOT NULL')
     .get(row.id) as { c: number } | undefined;
+  const labelRows = db
+    .prepare(
+      `SELECT l.id, l.name, l.color, l.created_at
+       FROM labels l
+       JOIN thread_labels tl ON tl.label_id = l.id
+       WHERE tl.thread_id = ?
+       ORDER BY l.name ASC`
+    )
+    .all(row.id) as unknown as LabelRow[];
+
+  const participants = safeJsonParse<Array<{ name: string; email: string }>>(row.participants_json, []);
+  const senderEmails = participants.map((p) => p.email.toLowerCase()).filter(Boolean);
+  let isVipSender = false;
+  if (senderEmails.length > 0) {
+    const vipRows = db
+      .prepare('SELECT email_or_domain, match_type FROM sender_preferences WHERE is_vip = 1')
+      .all() as Array<{ email_or_domain: string; match_type: string }>;
+    for (const v of vipRows) {
+      const key = v.email_or_domain.toLowerCase();
+      if (
+        senderEmails.some((e) =>
+          v.match_type === 'domain' ? e.endsWith(`@${key}`) || e === key : e === key
+        )
+      ) {
+        isVipSender = true;
+        break;
+      }
+    }
+  }
+
+  const otpCode = extractOtpCode(row.subject, row.snippet);
 
   return {
     id: row.id,
     accountId: row.account_id,
     subject: row.subject,
-    participants: safeJsonParse<Array<{ name: string; email: string }>>(row.participants_json, []),
+    participants,
     snippet: row.snippet,
     lastMessageAt: row.last_message_at,
     messageCount: row.message_count,
@@ -590,6 +770,9 @@ export function serializeThread(row: ThreadRow) {
     remindIfNoReplyAt: row.remind_if_no_reply_at,
     hasAttachments: Boolean((attCountRow?.c || 0) > 0 || (legacyAttCheck?.c || 0) > 0),
     hasCalendarInvite: Boolean((inviteCheck?.c || 0) > 0),
+    otpCode,
+    isVipSender,
+    labels: labelRows.map((l) => ({ id: l.id, name: l.name, color: l.color })),
     aiTriaged: Boolean(row.ai_triaged),
     aiCategory: row.ai_category as 'priority' | 'waiting' | 'fyi' | 'digest',
     aiUrgency: row.ai_urgency as 'high' | 'normal' | 'low',
@@ -731,6 +914,66 @@ export function serializeRule(row: RuleRow) {
   };
 }
 
+export function serializeLabel(row: LabelRow, count = 0) {
+  return {
+    id: row.id,
+    name: row.name,
+    color: row.color,
+    count,
+    createdAt: row.created_at,
+  };
+}
+
+export function serializeCalendarSource(row: CalendarSourceRow) {
+  return {
+    id: row.id,
+    name: row.name,
+    provider: row.provider as 'google' | 'outlook' | 'ics' | 'local',
+    accountId: row.account_id,
+    icsUrl: row.ics_url,
+    isEnabled: Boolean(row.is_enabled),
+    lastSyncedAt: row.last_synced_at,
+    lastError: row.last_error,
+    createdAt: row.created_at,
+  };
+}
+
+export function serializeCalendarEvent(row: CalendarEventRow) {
+  return {
+    id: row.id,
+    sourceId: row.source_id,
+    externalId: row.external_id,
+    summary: row.summary,
+    startAt: row.start_at,
+    endAt: row.end_at,
+    location: row.location,
+    meetingUrl: row.meeting_url,
+    isAllDay: Boolean(row.is_all_day),
+    status: row.status,
+  };
+}
+
+export function serializeExpense(row: ExpenseRow) {
+  return {
+    id: row.id,
+    accountId: row.account_id,
+    threadId: row.thread_id,
+    messageId: row.message_id,
+    merchant: row.merchant,
+    category: row.category,
+    amount: row.amount,
+    currency: row.currency,
+    expenseDate: row.expense_date,
+    invoiceNumber: row.invoice_number,
+    attachmentId: row.attachment_id,
+    filename: row.filename,
+    downloadUrl: row.attachment_id ? `/api/attachments/${row.attachment_id}/content` : null,
+    subject: row.subject,
+    status: row.status,
+    createdAt: row.created_at,
+  };
+}
+
 export function serializeProfile(row: ProfileRow) {
   return {
     displayName: row.display_name,
@@ -744,6 +987,11 @@ export function serializeProfile(row: ProfileRow) {
     summaryLanguage: (row.summary_language || 'auto') as 'auto' | 'en' | 'zh',
     undoSendSeconds: row.undo_send_seconds ?? 8,
     autoSyncIntervalSec: row.auto_sync_interval_sec ?? 90,
+    desktopNotificationsEnabled: row.desktop_notifications_enabled !== 0,
+    internalDomains: (row.internal_domains || '')
+      .split(/[,\s]+/)
+      .map((s) => s.trim().toLowerCase().replace(/^@/, ''))
+      .filter(Boolean),
     theme: row.theme as 'system' | 'light' | 'dark',
   };
 }

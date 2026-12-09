@@ -4,6 +4,7 @@ import {
   Calendar,
   Check,
   Clock,
+  Copy,
   FileEdit,
   Mail,
   MailOpen,
@@ -13,10 +14,11 @@ import {
   ShieldAlert,
   Sparkles,
   Star,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
-import type { InboxSplit, MailMessage, MailThread, OrganizeStatus, ThreadCounts } from '../types';
+import type { InboxSplit, MailMessage, MailThread, OrganizeStatus, ThreadCounts, ThreadLabel } from '../types';
 import { ThreadDetail } from './ThreadDetail';
 
 interface Props {
@@ -39,7 +41,13 @@ interface Props {
   selectedMessages: MailMessage[];
   loadingDetail: boolean;
   accountEmail: string;
+  internalDomains: string[];
   undoSendSeconds: number;
+  labels: ThreadLabel[];
+  activeLabelId: string | null;
+  onClearLabel: () => void;
+  onToggleThreadLabel: (threadId: string, labelId: string, attach: boolean) => Promise<void>;
+  onCreateLabel: (name: string, color: string) => Promise<void>;
   syncing: boolean;
   organizeStatus: OrganizeStatus | null;
   onSync: () => void;
@@ -95,7 +103,13 @@ export const InboxView: React.FC<Props> = ({
   selectedMessages,
   loadingDetail,
   accountEmail,
+  internalDomains,
   undoSendSeconds,
+  labels,
+  activeLabelId,
+  onClearLabel,
+  onToggleThreadLabel,
+  onCreateLabel,
   syncing,
   organizeStatus,
   onSync,
@@ -113,6 +127,17 @@ export const InboxView: React.FC<Props> = ({
   onToast,
 }) => {
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
+  const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
+
+  const activeLabelObj = activeLabelId ? labels.find((l) => l.id === activeLabelId) || null : null;
+
+  const handleCopyOtp = (threadId: string, code: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    void navigator.clipboard?.writeText(code).catch(() => {});
+    setCopiedOtpId(threadId);
+    onToast(`Copied verification code ${code}`);
+    setTimeout(() => setCopiedOtpId((curr) => (curr === threadId ? null : curr)), 2200);
+  };
 
   useEffect(() => {
     setCheckedIds(new Set());
@@ -187,6 +212,15 @@ export const InboxView: React.FC<Props> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <h1 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>Snoozed</h1>
             <span className="pill pill-purple">{threads.length} scheduled to return</span>
+          </div>
+        ) : activeLabelObj ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Tag size={15} style={{ color: activeLabelObj.color }} />
+            <h1 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>{activeLabelObj.name}</h1>
+            <span className="pill pill-neutral">{threads.length}</span>
+            <button type="button" className="btn btn-ghost btn-xs" onClick={onClearLabel}>
+              Back to Inbox
+            </button>
           </div>
         ) : (
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -529,11 +563,25 @@ export const InboxView: React.FC<Props> = ({
 
                     {((mode === 'inbox' && split === 'all') ||
                       !t.aiTriaged ||
+                      Boolean(t.otpCode) ||
+                      t.labels.length > 0 ||
                       t.aiDraft ||
                       t.aiUrgency === 'high' ||
                       t.aiDates.length > 0 ||
                       t.snoozedUntil) && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 3, paddingLeft: 23, flexWrap: 'wrap' }}>
+                        {t.otpCode && (
+                          <button
+                            type="button"
+                            onClick={(e) => handleCopyOtp(t.id, t.otpCode!, e)}
+                            className="chip-btn emphasis"
+                            style={{ height: 20, fontSize: 11, padding: '0 8px', gap: 4, fontFamily: 'var(--font-family-code)' }}
+                            title="One-click copy 2FA code"
+                          >
+                            {copiedOtpId === t.id ? <Check size={10} /> : <Copy size={10} />}
+                            <span>{copiedOtpId === t.id ? `Copied ${t.otpCode}` : `Copy ${t.otpCode}`}</span>
+                          </button>
+                        )}
                         {!t.aiTriaged ? (
                           <span className="pill pill-neutral" style={{ height: 18, fontSize: 11 }}>
                             New
@@ -550,6 +598,16 @@ export const InboxView: React.FC<Props> = ({
                             </span>
                           )
                         )}
+                        {t.labels.map((lbl) => (
+                          <span
+                            key={lbl.id}
+                            className="pill pill-neutral"
+                            style={{ height: 18, fontSize: 11, gap: 4 }}
+                          >
+                            <span style={{ width: 6, height: 6, borderRadius: 99, background: lbl.color }} />
+                            <span>{lbl.name}</span>
+                          </span>
+                        ))}
                         {t.aiDraft && (
                           <span className="pill pill-green" style={{ height: 18, fontSize: 11 }}>
                             <FileEdit size={10} />
@@ -586,7 +644,11 @@ export const InboxView: React.FC<Props> = ({
           thread={selectedThread}
           messages={selectedMessages}
           accountEmail={accountEmail}
+          internalDomains={internalDomains}
           undoSendSeconds={undoSendSeconds}
+          labels={labels}
+          onToggleThreadLabel={onToggleThreadLabel}
+          onCreateLabel={onCreateLabel}
           loading={loadingDetail}
           onUpdateThread={onUpdateThread}
           onMessagesUpdated={onMessagesUpdated}

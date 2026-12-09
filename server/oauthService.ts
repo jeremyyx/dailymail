@@ -131,6 +131,7 @@ export function buildOAuthAuthorizeUrl(provider: OAuthProvider, callbackUrl: str
         'profile',
         'https://www.googleapis.com/auth/gmail.modify',
         'https://www.googleapis.com/auth/gmail.send',
+        'https://www.googleapis.com/auth/calendar.readonly',
       ].join(' '),
       access_type: 'offline',
       prompt: 'consent',
@@ -143,7 +144,7 @@ export function buildOAuthAuthorizeUrl(provider: OAuthProvider, callbackUrl: str
     client_id: creds.clientId,
     redirect_uri: callbackUrl,
     response_type: 'code',
-    scope: ['openid', 'email', 'profile', 'offline_access', 'User.Read', 'Mail.ReadWrite', 'Mail.Send'].join(' '),
+    scope: ['openid', 'email', 'profile', 'offline_access', 'User.Read', 'Mail.ReadWrite', 'Mail.Send', 'Calendars.Read'].join(' '),
     prompt: 'select_account',
     state,
   });

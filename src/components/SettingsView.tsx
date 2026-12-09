@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Bell,
+  Calendar,
   CheckCircle2,
   Clock,
   Globe,
@@ -10,6 +12,7 @@ import {
   RefreshCw,
   Server,
   Shield,
+  ShieldAlert,
   Slash,
   Sparkles,
   Sun,
@@ -20,6 +23,8 @@ import {
 import { api } from '../api';
 import type {
   AiProviderConfig,
+  CalendarSource,
+  FreeSlot,
   MailAccount,
   OAuthCapabilities,
   PersonalProfile,
@@ -60,15 +65,27 @@ export const SettingsView: React.FC<Props> = ({
   const [newSnipKey, setNewSnipKey] = useState('');
   const [newSnipTitle, setNewSnipTitle] = useState('');
   const [newSnipContent, setNewSnipContent] = useState('');
+  const [calendarSources, setCalendarSources] = useState<CalendarSource[]>([]);
+  const [freeSlots, setFreeSlots] = useState<FreeSlot[]>([]);
+  const [newCalName, setNewCalName] = useState('');
+  const [newCalUrl, setNewCalUrl] = useState('');
+  const [calSyncing, setCalSyncing] = useState(false);
+  const [domainsInput, setDomainsInput] = useState((profile?.internalDomains || []).join(', '));
+  const [notifPermission, setNotifPermission] = useState<string>(
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  );
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setForm(profile);
+    if (profile) setDomainsInput((profile.internalDomains || []).join(', '));
   }, [profile]);
 
   const loadAuxLists = () => {
     void api.getSenderPreferences().then((r) => setSenderPrefs(r.preferences)).catch(() => {});
     void api.getSnippets().then((r) => setSnippets(r.snippets)).catch(() => {});
+    void api.getCalendarSources().then((r) => setCalendarSources(r.sources)).catch(() => {});
+    void api.getCalendarAvailability(5, 30).then((r) => setFreeSlots(r.freeSlots)).catch(() => {});
   };
 
   useEffect(() => {
@@ -432,6 +449,247 @@ export const SettingsView: React.FC<Props> = ({
                   </button>
                 ))}
               </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  <Bell size={18} />
+                </span>
+                <div>
+                  <div style={{ font: 'var(--Body2)' }}>Desktop alerts (VIP &amp; 2FA only)</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Notify only for VIP/urgent messages and 2FA codes — Digests &amp; FYI stay silent
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                {notifPermission !== 'granted' && notifPermission !== 'unsupported' && (
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-xs"
+                    onClick={async () => {
+                      const perm = await Notification.requestPermission();
+                      setNotifPermission(perm);
+                      onToast(perm === 'granted' ? 'Desktop notifications enabled' : `Notification status: ${perm}`);
+                    }}
+                  >
+                    Allow alerts
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`tiiny-switch ${form.desktopNotificationsEnabled ? 'on' : ''}`}
+                  onClick={() => saveProfile({ desktopNotificationsEnabled: !form.desktopNotificationsEnabled }, true)}
+                  aria-label="Toggle VIP and 2FA desktop alerts"
+                >
+                  <span className="tiiny-switch-thumb" />
+                </button>
+              </div>
+            </div>
+
+            <div className="setting-row" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  <ShieldAlert size={18} />
+                </span>
+                <div>
+                  <div style={{ font: 'var(--Body2)' }}>External recipient guard · Internal domains</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Warn before emailing domains outside your company (comma-separated, e.g. tiiny.ai, acme.com)
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <input
+                  className="input input-compact"
+                  style={{ width: 210 }}
+                  placeholder="e.g. tiiny.ai, company.com"
+                  value={domainsInput}
+                  onChange={(e) => setDomainsInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  style={{ height: 32 }}
+                  onClick={() =>
+                    saveProfile({
+                      internalDomains: domainsInput
+                        .split(/[,\s]+/)
+                        .map((s) => s.trim().toLowerCase().replace(/^@/, ''))
+                        .filter(Boolean),
+                    })
+                  }
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Calendar & Real Availability */}
+        <section>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+            <div className="setting-group-title" style={{ marginBottom: 0 }}>
+              Calendar &amp; AI scheduling availability
+            </div>
+            <button
+              type="button"
+              className="btn btn-outline btn-xs"
+              disabled={calSyncing}
+              onClick={async () => {
+                setCalSyncing(true);
+                try {
+                  const res = await api.syncCalendars();
+                  setCalendarSources(res.sources);
+                  const avail = await api.getCalendarAvailability(5, 30);
+                  setFreeSlots(avail.freeSlots);
+                  onToast(
+                    res.errors.length > 0
+                      ? res.errors[0]
+                      : `Synced ${res.syncedCount} calendar event${res.syncedCount === 1 ? '' : 's'}`
+                  );
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : 'Calendar sync failed');
+                } finally {
+                  setCalSyncing(false);
+                }
+              }}
+            >
+              <RefreshCw size={12} className={calSyncing ? 'spin' : ''} />
+              <span>{calSyncing ? 'Syncing…' : 'Sync calendars'}</span>
+            </button>
+          </div>
+          <div className="setting-list" style={{ paddingBottom: 14 }}>
+            {calendarSources.map((src) => (
+              <div key={src.id} className="setting-row">
+                <div className="setting-row-left">
+                  <span className="setting-row-icon">
+                    <Calendar size={18} />
+                  </span>
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span style={{ font: 'var(--Body2)', fontWeight: 500 }}>{src.name}</span>
+                      <span className="pill pill-neutral">{src.provider.toUpperCase()}</span>
+                    </div>
+                    <div style={{ font: 'var(--Label-regular)', color: src.lastError ? 'var(--state-error)' : 'var(--text-tertiary)' }}>
+                      {src.lastError
+                        ? src.lastError
+                        : src.lastSyncedAt
+                          ? `Synced ${new Date(src.lastSyncedAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`
+                          : 'Built-in calendar & email .ics events'}
+                    </div>
+                  </div>
+                </div>
+                {src.id !== 'cal-local-default' && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={async () => {
+                      await api.deleteCalendarSource(src.id);
+                      loadAuxLists();
+                      onToast(`Removed calendar ${src.name}`);
+                    }}
+                    title="Remove calendar"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                )}
+              </div>
+            ))}
+
+            {freeSlots.length > 0 && (
+              <div style={{ padding: '10px 16px', borderTop: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>
+                  Next open windows (used automatically when Personal AI drafts meeting replies)
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {freeSlots.slice(0, 5).map((s) => (
+                    <span key={s.startIso} className="pill pill-blue">
+                      {s.dayLabel} · {s.timeRange}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div style={{ padding: '12px 16px 0 16px', borderTop: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>
+                Connect Google / Outlook / iCloud / Feishu iCal feed (.ics URL)
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <input
+                  className="input input-compact"
+                  style={{ width: 150 }}
+                  placeholder="Calendar name"
+                  value={newCalName}
+                  onChange={(e) => setNewCalName(e.target.value)}
+                />
+                <input
+                  className="input input-compact"
+                  style={{ flex: 1, minWidth: 200 }}
+                  placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
+                  value={newCalUrl}
+                  onChange={(e) => setNewCalUrl(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-solid btn-xs"
+                  style={{ height: 32 }}
+                  disabled={!newCalUrl.trim()}
+                  onClick={async () => {
+                    try {
+                      const res = await api.addCalendarSource({
+                        name: newCalName.trim() || 'Work Calendar',
+                        provider: 'ics',
+                        icsUrl: newCalUrl.trim(),
+                      });
+                      setNewCalName('');
+                      setNewCalUrl('');
+                      loadAuxLists();
+                      onToast(
+                        res.syncError
+                          ? `Added calendar (${res.syncError})`
+                          : `Connected calendar · ${res.syncedCount} upcoming events`
+                      );
+                    } catch (err) {
+                      onToast(err instanceof Error ? err.message : 'Could not add calendar');
+                    }
+                  }}
+                >
+                  Connect feed
+                </button>
+              </div>
+              {accounts.some((a) => a.authType === 'oauth2' && (a.provider === 'gmail' || a.provider === 'outlook')) && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {accounts
+                    .filter((a) => a.authType === 'oauth2' && (a.provider === 'gmail' || a.provider === 'outlook'))
+                    .map((a) => (
+                      <button
+                        key={a.id}
+                        type="button"
+                        className="btn btn-outline btn-xs"
+                        onClick={async () => {
+                          try {
+                            const res = await api.addCalendarSource({
+                              name: `${a.provider === 'gmail' ? 'Google' : 'Outlook'} Calendar (${a.email})`,
+                              provider: a.provider === 'gmail' ? 'google' : 'outlook',
+                              accountId: a.id,
+                            });
+                            loadAuxLists();
+                            onToast(res.syncError || `Synced ${res.syncedCount} events from ${a.email}`);
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : 'Calendar link failed');
+                          }
+                        }}
+                      >
+                        <Plus size={11} />
+                        Link {a.provider === 'gmail' ? 'Google' : 'Outlook'} Calendar ({a.email})
+                      </button>
+                    ))}
+                </div>
+              )}
             </div>
           </div>
         </section>

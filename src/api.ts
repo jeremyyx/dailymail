@@ -3,8 +3,12 @@ import type {
   AiRule,
   AskInboxResponse,
   BriefingData,
+  CalendarEventItem,
   CalendarInvite,
+  CalendarSource,
   ContactItem,
+  ExpenseItem,
+  FreeSlot,
   MailAccount,
   MailAttachment,
   MailMessage,
@@ -17,6 +21,7 @@ import type {
   ScheduledSend,
   SenderPreference,
   ThreadCounts,
+  ThreadLabel,
 } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -121,11 +126,12 @@ export const api = {
     accountId: string,
     view: string,
     q = '',
-    filters?: { hasAttachment?: boolean; unreadOnly?: boolean }
+    filters?: { hasAttachment?: boolean; unreadOnly?: boolean; labelId?: string | null }
   ) => {
     const params = new URLSearchParams({ accountId, view, q });
     if (filters?.hasAttachment) params.set('hasAttachment', '1');
     if (filters?.unreadOnly) params.set('unreadOnly', '1');
+    if (filters?.labelId) params.set('labelId', filters.labelId);
     return request<{ threads: MailThread[]; counts: ThreadCounts }>(`/api/threads?${params.toString()}`);
   },
 
@@ -357,4 +363,97 @@ export const api = {
     }),
 
   resetAiConfig: () => request<{ ok: boolean; config: AiProviderConfig }>('/api/ai/config', { method: 'DELETE' }),
+
+  // Labels
+  getLabels: (accountId = 'all') =>
+    request<{ labels: ThreadLabel[] }>(`/api/labels?accountId=${encodeURIComponent(accountId)}`),
+
+  createLabel: (payload: { name: string; color?: string }) =>
+    request<{ label: ThreadLabel }>('/api/labels', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteLabel: (id: string) => request<{ ok: boolean }>(`/api/labels/${id}`, { method: 'DELETE' }),
+
+  toggleThreadLabel: (threadId: string, labelId: string, attach: boolean) =>
+    request<{ thread: MailThread }>(`/api/threads/${threadId}/labels`, {
+      method: 'POST',
+      body: JSON.stringify({ labelId, attach }),
+    }),
+
+  // Calendar & Real Availability
+  getCalendarSources: () => request<{ sources: CalendarSource[] }>('/api/calendar/sources'),
+
+  addCalendarSource: (payload: {
+    name: string;
+    provider: 'google' | 'outlook' | 'ics';
+    accountId?: string;
+    icsUrl?: string;
+  }) =>
+    request<{ source: CalendarSource; syncedCount: number; syncError: string | null }>('/api/calendar/sources', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCalendarSource: (id: string) =>
+    request<{ ok: boolean }>(`/api/calendar/sources/${id}`, { method: 'DELETE' }),
+
+  syncCalendars: (sourceId?: string) =>
+    request<{ ok: boolean; syncedCount: number; errors: string[]; sources: CalendarSource[] }>('/api/calendar/sync', {
+      method: 'POST',
+      body: JSON.stringify({ sourceId }),
+    }),
+
+  getCalendarAvailability: (days = 5, duration = 30) =>
+    request<{ busyEvents: CalendarEventItem[]; freeSlots: FreeSlot[]; summaryText: string }>(
+      `/api/calendar/availability?days=${days}&duration=${duration}`
+    ),
+
+  addCalendarEvent: (payload: {
+    summary: string;
+    startIso: string;
+    endIso: string;
+    location?: string;
+    meetingUrl?: string;
+  }) =>
+    request<{ event: CalendarEventItem }>('/api/calendar/events', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createMeetingInvite: (payload: {
+    accountId: string;
+    summary: string;
+    startIso: string;
+    endIso: string;
+    location?: string;
+    description?: string;
+    attendees: Array<{ name?: string; email: string }>;
+  }) =>
+    request<{ attachment: MailAttachment; event: CalendarEventItem }>('/api/calendar/create-invite', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Expenses / Invoices
+  getExpenses: (accountId = 'all', month?: string) => {
+    const params = new URLSearchParams({ accountId });
+    if (month) params.set('month', month);
+    return request<{ expenses: ExpenseItem[] }>(`/api/expenses?${params.toString()}`);
+  },
+
+  scanExpenses: (accountId = 'all') =>
+    request<{ scanned: number; detected: number; expenses: ExpenseItem[] }>('/api/expenses/scan', {
+      method: 'POST',
+      body: JSON.stringify({ accountId }),
+    }),
+
+  updateExpense: (id: string, patch: Partial<ExpenseItem>) =>
+    request<{ expense: ExpenseItem }>(`/api/expenses/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteExpense: (id: string) => request<{ ok: boolean }>(`/api/expenses/${id}`, { method: 'DELETE' }),
 };

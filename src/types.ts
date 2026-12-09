@@ -1,4 +1,4 @@
-export type NavSection = 'today' | 'inbox' | 'drafts' | 'snoozed' | 'scheduled' | 'rules' | 'settings';
+export type NavSection = 'today' | 'inbox' | 'drafts' | 'snoozed' | 'scheduled' | 'expenses' | 'rules' | 'settings';
 export type InboxSplit =
   | 'priority'
   | 'waiting'
@@ -137,6 +137,9 @@ export interface MailThread {
   remindIfNoReplyAt: string | null;
   hasAttachments: boolean;
   hasCalendarInvite: boolean;
+  otpCode: string | null;
+  isVipSender: boolean;
+  labels: Array<{ id: string; name: string; color: string }>;
   aiTriaged: boolean;
   aiCategory: 'priority' | 'waiting' | 'fyi' | 'digest';
   aiUrgency: 'high' | 'normal' | 'low';
@@ -259,7 +262,69 @@ export interface PersonalProfile {
   summaryLanguage: 'auto' | 'en' | 'zh';
   undoSendSeconds: number;
   autoSyncIntervalSec: number;
+  desktopNotificationsEnabled: boolean;
+  internalDomains: string[];
   theme: 'system' | 'light' | 'dark';
+}
+
+export interface ThreadLabel {
+  id: string;
+  name: string;
+  color: string;
+  count: number;
+  createdAt: string;
+}
+
+export interface CalendarSource {
+  id: string;
+  name: string;
+  provider: 'google' | 'outlook' | 'ics' | 'local';
+  accountId: string | null;
+  icsUrl: string | null;
+  isEnabled: boolean;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+}
+
+export interface CalendarEventItem {
+  id: string;
+  sourceId: string;
+  externalId: string | null;
+  summary: string;
+  startAt: string;
+  endAt: string;
+  location: string | null;
+  meetingUrl: string | null;
+  isAllDay: boolean;
+  status: string;
+}
+
+export interface FreeSlot {
+  startIso: string;
+  endIso: string;
+  dayLabel: string;
+  timeRange: string;
+  durationMin: number;
+}
+
+export interface ExpenseItem {
+  id: string;
+  accountId: string;
+  threadId: string;
+  messageId: string;
+  merchant: string;
+  category: string;
+  amount: number;
+  currency: string;
+  expenseDate: string;
+  invoiceNumber: string | null;
+  attachmentId: string | null;
+  filename: string | null;
+  downloadUrl: string | null;
+  subject: string;
+  status: string;
+  createdAt: string;
 }
 
 export interface OrganizeStatus {

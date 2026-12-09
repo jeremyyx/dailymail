@@ -1,12 +1,15 @@
 import React, { useRef, useState } from 'react';
-import { AlertTriangle, Bell, Clock, Paperclip, Send, Sparkles, X } from 'lucide-react';
+import { AlertTriangle, Bell, Clock, Paperclip, Send, ShieldAlert, Sparkles, X } from 'lucide-react';
 import { api } from '../api';
 import type { MailAttachment } from '../types';
+import { findExternalRecipients, isRecipientExternal } from '../utils/externalGuard';
 import { RecipientInput, type RecipientChip } from './RecipientInput';
 
 interface Props {
   open: boolean;
   accountId: string | null;
+  accountEmail?: string;
+  internalDomains?: string[];
   undoSendSeconds: number;
   onClose: () => void;
   onQueuedSend: (scheduledId: string, recipientLabel: string, isScheduledLater: boolean) => void;
@@ -25,6 +28,8 @@ function readFileAsBase64(file: File): Promise<string> {
 export const ComposeModal: React.FC<Props> = ({
   open,
   accountId,
+  accountEmail = '',
+  internalDomains = [],
   undoSendSeconds,
   onClose,
   onQueuedSend,
@@ -39,7 +44,9 @@ export const ComposeModal: React.FC<Props> = ({
   const [aiNote, setAiNote] = useState('');
   const [attachments, setAttachments] = useState<MailAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [forgotWarning, setForgotWarning] = useState(false);
+  const [externalConfirmOpen, setExternalConfirmOpen] = useState(false);
   const [remindDays, setRemindDays] = useState<number | null>(null);
   const [scheduleTime, setScheduleTime] = useState('');
   const [showSchedule, setShowSchedule] = useState(false);
@@ -69,7 +76,7 @@ export const ComposeModal: React.FC<Props> = ({
     }
   };
 
-  const handleUpload = async (files: FileList | null) => {
+  const handleUpload = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
     setUploading(true);
     try {
@@ -77,7 +84,7 @@ export const ComposeModal: React.FC<Props> = ({
         const b64 = await readFileAsBase64(file);
         const res = await api.uploadAttachment({
           accountId,
-          filename: file.name,
+          filename: file.name || `screenshot-${Date.now()}.png`,
           contentType: file.type || 'application/octet-stream',
           contentBase64: b64,
         });
@@ -91,7 +98,35 @@ export const ComposeModal: React.FC<Props> = ({
     }
   };
 
-  const executeSend = async (sendAtIso?: string, bypassForgot = false) => {
+  const handlePaste = (e: React.ClipboardEvent) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) {
+          const stamp = new Date().toISOString().replace(/[:.T]/g, '-').slice(0, 19);
+          const ext = f.type === 'image/jpeg' ? 'jpg' : f.type === 'image/webp' ? 'webp' : 'png';
+          files.push(
+            f.name && f.name !== 'image.png'
+              ? f
+              : new File([f], `screenshot-${stamp}.${ext}`, { type: f.type || 'image/png' })
+          );
+        }
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      void handleUpload(files);
+      onToast(`Pasted ${files.length} image${files.length > 1 ? 's' : ''} as attachment`);
+    }
+  };
+
+  const externalRecipients = findExternalRecipients([...toList, ...ccList, ...bccList], accountEmail, internalDomains);
+  const checkExternalEmail = (email: string) => isRecipientExternal(email, accountEmail, internalDomains);
+
+  const executeSend = async (sendAtIso?: string, bypassForgot = false, bypassExternal = false) => {
     if (toList.length === 0 || !subject.trim() || !body.trim()) {
       onToast('Recipient, subject, and body are required');
       return;
@@ -101,7 +136,12 @@ export const ComposeModal: React.FC<Props> = ({
       setForgotWarning(true);
       return;
     }
+    if (!bypassExternal && externalRecipients.length > 0) {
+      setExternalConfirmOpen(true);
+      return;
+    }
     setSending(true);
+    setExternalConfirmOpen(false);
     try {
       const res = await api.queueSend({
         accountId,
@@ -141,7 +181,46 @@ export const ComposeModal: React.FC<Props> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal-panel" style={{ maxWidth: 620 }}>
+      <div
+        className="modal-panel"
+        style={{ maxWidth: 620, position: 'relative' }}
+        onPaste={handlePaste}
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!dragOver) setDragOver(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragOver(false);
+          if (e.dataTransfer?.files?.length) void handleUpload(e.dataTransfer.files);
+        }}
+      >
+        {dragOver && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 8,
+              zIndex: 90,
+              borderRadius: 'var(--radius-16)',
+              border: '2px dashed var(--border-focus)',
+              background: 'var(--floating-glass-bg)',
+              backdropFilter: 'blur(14px)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 8,
+              font: 'var(--Title2-Emphasized)',
+              color: 'var(--state-info)',
+              pointerEvents: 'none',
+            }}
+          >
+            <Paperclip size={16} />
+            <span>Drop files or screenshots to attach</span>
+          </div>
+        )}
         <div
           style={{
             padding: '14px 18px',
@@ -166,6 +245,7 @@ export const ComposeModal: React.FC<Props> = ({
                 value={toList}
                 onChange={setToList}
                 placeholder="Type a name or email…"
+                isExternalEmail={checkExternalEmail}
               />
             </div>
             <button type="button" className="btn btn-ghost btn-xs" onClick={() => setShowCcBcc((v) => !v)}>
@@ -175,8 +255,8 @@ export const ComposeModal: React.FC<Props> = ({
 
           {showCcBcc && (
             <>
-              <RecipientInput accountId={accountId} label="CC" value={ccList} onChange={setCcList} placeholder="Add CC…" />
-              <RecipientInput accountId={accountId} label="BCC" value={bccList} onChange={setBccList} placeholder="Add BCC…" />
+              <RecipientInput accountId={accountId} label="CC" value={ccList} onChange={setCcList} placeholder="Add CC…" isExternalEmail={checkExternalEmail} />
+              <RecipientInput accountId={accountId} label="BCC" value={bccList} onChange={setBccList} placeholder="Add BCC…" isExternalEmail={checkExternalEmail} />
             </>
           )}
 
@@ -216,41 +296,92 @@ export const ComposeModal: React.FC<Props> = ({
           <textarea
             className="textarea"
             rows={8}
-            placeholder="Write your email…"
+            placeholder="Write your email… (Paste screenshots with ⌘V, drop files to attach, ⌘Enter to send)"
             value={body}
             onChange={(e) => {
               setBody(e.target.value);
               setForgotWarning(false);
             }}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void executeSend();
+              }
+            }}
           />
 
           {attachments.length > 0 && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-              {attachments.map((att) => (
-                <span
-                  key={att.id}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 5,
-                    padding: '3px 8px',
-                    borderRadius: 'var(--radius-8)',
-                    background: 'var(--fill-bg)',
-                    border: '1px solid var(--border-subtle)',
-                    font: 'var(--Label-regular)',
-                  }}
-                >
-                  <Paperclip size={11} />
-                  <span>{att.filename}</span>
-                  <button
-                    type="button"
-                    onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
-                    style={{ border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', color: 'var(--icon-secondary)', display: 'inline-flex' }}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+              {attachments.map((att) => {
+                const isImg = /^image\//i.test(att.contentType) && Boolean(att.downloadUrl);
+                return (
+                  <span
+                    key={att.id}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: isImg ? '3px 8px 3px 4px' : '3px 8px',
+                      borderRadius: 'var(--radius-8)',
+                      background: 'var(--fill-bg)',
+                      border: '1px solid var(--border-subtle)',
+                      font: 'var(--Label-regular)',
+                    }}
                   >
-                    <X size={11} />
+                    {isImg && att.downloadUrl ? (
+                      <img
+                        src={att.downloadUrl}
+                        alt={att.filename}
+                        style={{ width: 28, height: 28, objectFit: 'cover', borderRadius: 'var(--radius-4)' }}
+                      />
+                    ) : (
+                      <Paperclip size={11} />
+                    )}
+                    <span>{att.filename}</span>
+                    <button
+                      type="button"
+                      onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                      style={{ border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', color: 'var(--icon-secondary)', display: 'inline-flex' }}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+
+          {externalRecipients.length > 0 && (
+            <div
+              style={{
+                padding: '8px 12px',
+                borderRadius: 'var(--radius-10)',
+                background: 'var(--orange-10)',
+                color: 'var(--state-warning)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
+                font: 'var(--Label-Emphasized)',
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <ShieldAlert size={14} />
+                External recipient{externalRecipients.length > 1 ? 's' : ''}:{' '}
+                {externalRecipients.slice(0, 2).map((r) => r.email).join(', ')}
+                {externalRecipients.length > 2 ? ` +${externalRecipients.length - 2}` : ''}
+              </span>
+              {externalConfirmOpen && (
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button type="button" className="btn btn-outline btn-xs" onClick={() => setExternalConfirmOpen(false)}>
+                    Review
                   </button>
-                </span>
-              ))}
+                  <button type="button" className="btn btn-solid btn-xs" onClick={() => executeSend(undefined, true, true)}>
+                    Confirm &amp; send externally
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

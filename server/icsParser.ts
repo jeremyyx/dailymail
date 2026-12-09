@@ -41,7 +41,7 @@ function parseIcsDate(val: string): string {
   return `${y}-${mo}-${d}T${h}:${mi}:${s}${z || ''}`;
 }
 
-function extractMeetingUrl(text: string): string | undefined {
+export function extractMeetingUrl(text: string): string | undefined {
   const patterns = [
     /https?:\/\/[a-z0-9.-]*zoom\.us\/j\/[^\s<>)"']+/i,
     /https?:\/\/meet\.google\.com\/[a-z0-9-]+/i,
@@ -136,6 +136,68 @@ export function parseIcsContent(raw: string): ParsedCalendarInvite | null {
     method,
     rsvpStatus: 'pending',
   };
+}
+
+export function parseAllIcsEvents(raw: string): ParsedCalendarInvite[] {
+  if (!raw || !raw.includes('BEGIN:VEVENT')) return [];
+  const unfolded = unfoldIcs(raw).join('\n');
+  const methodMatch = unfolded.match(/^METHOD:(.+)$/im);
+  const method = methodMatch ? methodMatch[1].trim().toUpperCase() : 'PUBLISH';
+  const eventBlocks = unfolded.match(/BEGIN:VEVENT[\s\S]*?END:VEVENT/gi) || [];
+  const results: ParsedCalendarInvite[] = [];
+
+  for (const block of eventBlocks) {
+    const wrapped = `BEGIN:VCALENDAR\r\nMETHOD:${method}\r\n${block}\r\nEND:VCALENDAR`;
+    const parsed = parseIcsContent(wrapped);
+    if (parsed) results.push(parsed);
+  }
+  return results;
+}
+
+export function buildIcsMeetingRequest(params: {
+  uid?: string;
+  summary: string;
+  startIso: string;
+  endIso: string;
+  organizerEmail: string;
+  organizerName: string;
+  attendees: Array<{ name?: string; email: string }>;
+  location?: string;
+  description?: string;
+}): string {
+  const uid = params.uid || `tiiny-mtg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@tiiny.mail`;
+  const fmtUtc = (iso: string) =>
+    new Date(iso).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+  const stamp = fmtUtc(new Date().toISOString());
+  const startFmt = fmtUtc(params.startIso);
+  const endFmt = fmtUtc(params.endIso);
+  const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/,/g, '\\,').replace(/;/g, '\\;');
+
+  const lines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Tiiny Mail//EN',
+    'CALSCALE:GREGORIAN',
+    'METHOD:REQUEST',
+    'BEGIN:VEVENT',
+    `UID:${uid}`,
+    `DTSTAMP:${stamp}`,
+    `DTSTART:${startFmt}`,
+    `DTEND:${endFmt}`,
+    `SUMMARY:${esc(params.summary)}`,
+    params.location ? `LOCATION:${esc(params.location)}` : '',
+    params.description ? `DESCRIPTION:${esc(params.description)}` : '',
+    `ORGANIZER;CN="${params.organizerName.replace(/"/g, '')}":mailto:${params.organizerEmail}`,
+    ...params.attendees.map(
+      (a) =>
+        `ATTENDEE;CN="${(a.name || a.email).replace(/"/g, '')}";ROLE=REQ-PARTICIPANT;RSVP=TRUE:mailto:${a.email}`
+    ),
+    'STATUS:CONFIRMED',
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ];
+
+  return lines.filter(Boolean).join('\r\n');
 }
 
 export function buildIcsRsvpReply(params: {

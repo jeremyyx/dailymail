@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
   Download,
   ExternalLink,
   Forward,
@@ -20,12 +21,13 @@ import {
   Sparkles,
   Square,
   Star,
+  Tag,
   Trash2,
   UserCheck,
   Video,
 } from 'lucide-react';
 import { api } from '../api';
-import type { ActionItem, MailAttachment, MailMessage, MailThread } from '../types';
+import type { ActionItem, MailAttachment, MailMessage, MailThread, ThreadLabel } from '../types';
 import { ComposerPanel, type ComposerMode } from './ComposerPanel';
 import { EmailBody } from './EmailBody';
 
@@ -33,7 +35,11 @@ interface Props {
   thread: MailThread | null;
   messages: MailMessage[];
   accountEmail: string;
+  internalDomains: string[];
   undoSendSeconds: number;
+  labels: ThreadLabel[];
+  onToggleThreadLabel: (threadId: string, labelId: string, attach: boolean) => Promise<void>;
+  onCreateLabel: (name: string, color: string) => Promise<void>;
   loading: boolean;
   onUpdateThread: (thread: MailThread) => void;
   onMessagesUpdated: (messages: MailMessage[]) => void;
@@ -93,7 +99,11 @@ export const ThreadDetail: React.FC<Props> = ({
   thread,
   messages,
   accountEmail,
+  internalDomains,
   undoSendSeconds,
+  labels,
+  onToggleThreadLabel,
+  onCreateLabel,
   loading,
   onUpdateThread,
   onMessagesUpdated,
@@ -109,6 +119,9 @@ export const ThreadDetail: React.FC<Props> = ({
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [customSnooze, setCustomSnooze] = useState('');
   const [senderMenuOpen, setSenderMenuOpen] = useState(false);
+  const [labelsOpen, setLabelsOpen] = useState(false);
+  const [quickLabelName, setQuickLabelName] = useState('');
+  const [copiedOtp, setCopiedOtp] = useState(false);
   const [unsubscribing, setUnsubscribing] = useState(false);
   const [analyzingAttId, setAnalyzingAttId] = useState<string | null>(null);
   const [rsvpBusy, setRsvpBusy] = useState<string | null>(null);
@@ -120,6 +133,8 @@ export const ThreadDetail: React.FC<Props> = ({
   useEffect(() => {
     setSnoozeOpen(false);
     setSenderMenuOpen(false);
+    setLabelsOpen(false);
+    setCopiedOtp(false);
   }, [thread?.id]);
 
   useEffect(() => {
@@ -127,6 +142,7 @@ export const ThreadDetail: React.FC<Props> = ({
       if (e.key === 'Escape') {
         setSnoozeOpen(false);
         setSenderMenuOpen(false);
+        setLabelsOpen(false);
         return;
       }
       const tag = (e.target as HTMLElement)?.tagName;
@@ -135,12 +151,14 @@ export const ThreadDetail: React.FC<Props> = ({
         e.preventDefault();
         setSnoozeOpen((v) => !v);
         setSenderMenuOpen(false);
+        setLabelsOpen(false);
       }
     };
     const onPointerDown = (e: MouseEvent) => {
       if (topBarRef.current && !topBarRef.current.contains(e.target as Node)) {
         setSnoozeOpen(false);
         setSenderMenuOpen(false);
+        setLabelsOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -364,6 +382,29 @@ export const ThreadDetail: React.FC<Props> = ({
               Snoozed until {formatFullDate(thread.snoozedUntil)}
             </span>
           )}
+          {thread.otpCode && (
+            <button
+              type="button"
+              className="chip-btn emphasis"
+              style={{ height: 22, fontSize: 11, fontFamily: 'var(--font-family-code)', gap: 4 }}
+              onClick={() => {
+                void navigator.clipboard?.writeText(thread.otpCode!).catch(() => {});
+                setCopiedOtp(true);
+                onToast(`Copied verification code ${thread.otpCode}`);
+                setTimeout(() => setCopiedOtp(false), 2200);
+              }}
+              title="One-click copy verification code"
+            >
+              {copiedOtp ? <Check size={11} /> : <Copy size={11} />}
+              <span>{copiedOtp ? `Copied ${thread.otpCode}` : `Code ${thread.otpCode}`}</span>
+            </button>
+          )}
+          {thread.labels.map((lbl) => (
+            <span key={lbl.id} className="pill pill-neutral" style={{ gap: 4 }}>
+              <span style={{ width: 6, height: 6, borderRadius: 99, background: lbl.color }} />
+              <span>{lbl.name}</span>
+            </span>
+          ))}
           {thread.aiTags.slice(0, 2).map((tag) => (
             <span key={tag} className="pill pill-neutral">
               {tag}
@@ -450,10 +491,96 @@ export const ThreadDetail: React.FC<Props> = ({
               setComposerMode('forward');
               setModeNonce((n) => n + 1);
             }}
-            title="Forward"
+            title="Forward (F)"
           >
             <Forward size={15} />
           </button>
+
+          {/* Custom Labels Picker */}
+          <button
+            className={`icon-btn ${labelsOpen || thread.labels.length > 0 ? 'active' : ''}`}
+            onClick={() => {
+              setLabelsOpen((v) => !v);
+              setSnoozeOpen(false);
+            }}
+            title="Apply project labels"
+          >
+            <Tag size={15} />
+          </button>
+
+          {labelsOpen && (
+            <div
+              style={{
+                position: 'absolute',
+                right: 120,
+                top: 'calc(100% + 6px)',
+                width: 230,
+                zIndex: 80,
+                background: 'var(--floating-glass-bg)',
+                backdropFilter: 'blur(60px)',
+                WebkitBackdropFilter: 'blur(60px)',
+                borderRadius: 'var(--radius-12)',
+                boxShadow: 'var(--shadow-dropdown)',
+                padding: 6,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              }}
+            >
+              <div style={{ padding: '3px 8px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>
+                Labels
+              </div>
+              {labels.map((lbl) => {
+                const attached = thread.labels.some((x) => x.id === lbl.id);
+                return (
+                  <button
+                    key={lbl.id}
+                    type="button"
+                    onClick={() => void onToggleThreadLabel(thread.id, lbl.id, !attached)}
+                    style={{
+                      width: '100%',
+                      border: 'none',
+                      background: attached ? 'var(--fill-hover)' : 'transparent',
+                      borderRadius: 'var(--radius-8)',
+                      padding: '6px 8px',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      font: 'var(--Body2)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                      <span style={{ width: 8, height: 8, borderRadius: 99, background: lbl.color }} />
+                      <span>{lbl.name}</span>
+                    </span>
+                    {attached && <Check size={13} style={{ color: 'var(--state-info)' }} />}
+                  </button>
+                );
+              })}
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!quickLabelName.trim()) return;
+                  await onCreateLabel(quickLabelName.trim(), '#0088FF');
+                  setQuickLabelName('');
+                }}
+                style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 6, display: 'flex', gap: 4 }}
+              >
+                <input
+                  className="input input-compact"
+                  style={{ height: 26, fontSize: 12 }}
+                  placeholder="New label…"
+                  value={quickLabelName}
+                  onChange={(e) => setQuickLabelName(e.target.value)}
+                />
+                <button type="submit" className="btn btn-solid btn-xs" style={{ height: 26 }}>
+                  Add
+                </button>
+              </form>
+            </div>
+          )}
 
           {/* Snooze button + popover */}
           <button
@@ -971,6 +1098,7 @@ export const ThreadDetail: React.FC<Props> = ({
             thread={thread}
             messages={messages}
             accountEmail={accountEmail}
+            internalDomains={internalDomains}
             undoSendSeconds={undoSendSeconds}
             initialMode={composerMode}
             modeTriggerNonce={modeNonce}

@@ -11,6 +11,9 @@ import {
   safeJsonParse,
   serializeAccount,
   serializeAttachment,
+  serializeCalendarSource,
+  serializeExpense,
+  serializeLabel,
   serializeMessage,
   serializeProfile,
   serializeRule,
@@ -20,6 +23,9 @@ import {
   serializeThread,
   type AccountRow,
   type AttachmentRow,
+  type CalendarSourceRow,
+  type ExpenseRow,
+  type LabelRow,
   type MessageRow,
   type ProfileRow,
   type RuleRow,
@@ -65,6 +71,19 @@ import {
   processDueSnoozesAndReminders,
   startBackgroundSchedulers,
 } from './scheduler.ts';
+import {
+  addLocalCalendarEvent,
+  computeFreeSlots,
+  listCalendarSources,
+  syncCalendarSource,
+} from './calendarService.ts';
+import {
+  buildExpensesCsv,
+  buildExpensesZip,
+  listExpenses,
+  scanAccountExpenses,
+} from './expenseService.ts';
+import { buildIcsMeetingRequest } from './icsParser.ts';
 
 ensureDefaults();
 
@@ -502,6 +521,7 @@ app.get('/api/threads', (req, res) => {
   const rawQ = String(req.query.q || '').trim();
   const filterHasAttachment = req.query.hasAttachment === '1';
   const filterUnreadOnly = req.query.unreadOnly === '1';
+  const labelId = String(req.query.labelId || '').trim();
 
   if (!accountId) {
     res.json({ threads: [], counts: {} });
@@ -544,7 +564,16 @@ app.get('/api/threads', (req, res) => {
 
   let rows: ThreadRow[] = [];
 
-  if (rawQ || requireAttachment || requireUnread) {
+  if (labelId && !rawQ && !requireAttachment && !requireUnread) {
+    rows = db
+      .prepare(
+        `SELECT t.* FROM threads t
+         JOIN thread_labels tl ON tl.thread_id = t.id
+         WHERE ${isAllAccounts ? '1=1' : 't.account_id = ?'} AND t.is_trashed = 0 AND t.is_spam = 0 AND tl.label_id = ?
+         ORDER BY t.last_message_at DESC`
+      )
+      .all(...accArgs, labelId) as unknown as ThreadRow[];
+  } else if (rawQ || requireAttachment || requireUnread) {
     // Search across all non-trashed, non-spam threads (including archived & sent!)
     const baseCandidates = new Map<string, ThreadRow>();
 
@@ -1501,8 +1530,24 @@ app.patch('/api/profile', (req, res) => {
     summaryLanguage,
     undoSendSeconds,
     autoSyncIntervalSec,
+    desktopNotificationsEnabled,
+    internalDomains,
     theme,
   } = req.body || {};
+
+  const internalDomainsStr =
+    internalDomains !== undefined
+      ? Array.isArray(internalDomains)
+        ? internalDomains
+            .map((d: unknown) => String(d).trim().toLowerCase().replace(/^@/, ''))
+            .filter(Boolean)
+            .join(',')
+        : String(internalDomains)
+            .split(/[,\s]+/)
+            .map((d) => d.trim().toLowerCase().replace(/^@/, ''))
+            .filter(Boolean)
+            .join(',')
+      : null;
 
   db.prepare(`
     UPDATE profile
@@ -1517,6 +1562,8 @@ app.patch('/api/profile', (req, res) => {
         summary_language = COALESCE(?, summary_language),
         undo_send_seconds = COALESCE(?, undo_send_seconds),
         auto_sync_interval_sec = COALESCE(?, auto_sync_interval_sec),
+        desktop_notifications_enabled = COALESCE(?, desktop_notifications_enabled),
+        internal_domains = COALESCE(?, internal_domains),
         theme = COALESCE(?, theme)
     WHERE id = 'default'
   `).run(
@@ -1531,6 +1578,8 @@ app.patch('/api/profile', (req, res) => {
     summaryLanguage !== undefined ? String(summaryLanguage) : null,
     undoSendSeconds !== undefined ? Number(undoSendSeconds) : null,
     autoSyncIntervalSec !== undefined ? Number(autoSyncIntervalSec) : null,
+    desktopNotificationsEnabled !== undefined ? (desktopNotificationsEnabled ? 1 : 0) : null,
+    internalDomainsStr,
     theme !== undefined ? String(theme) : null
   );
 
@@ -1540,6 +1589,294 @@ app.patch('/api/profile', (req, res) => {
 
   const row = db.prepare('SELECT * FROM profile WHERE id = ?').get('default') as unknown as ProfileRow;
   res.json({ profile: serializeProfile(row) });
+});
+
+// =========================================================================
+// Custom Labels / Project Folders
+// =========================================================================
+app.get('/api/labels', (req, res) => {
+  const accountId = String(req.query.accountId || 'all');
+  const rows = db.prepare('SELECT * FROM labels ORDER BY name ASC').all() as unknown as LabelRow[];
+  const labels = rows.map((l) => {
+    const countRow = (
+      accountId && accountId !== 'all'
+        ? db
+            .prepare(
+              `SELECT COUNT(*) as c FROM thread_labels tl
+               JOIN threads t ON t.id = tl.thread_id
+               WHERE tl.label_id = ? AND t.account_id = ? AND t.is_trashed = 0 AND t.is_spam = 0`
+            )
+            .get(l.id, accountId)
+        : db
+            .prepare(
+              `SELECT COUNT(*) as c FROM thread_labels tl
+               JOIN threads t ON t.id = tl.thread_id
+               WHERE tl.label_id = ? AND t.is_trashed = 0 AND t.is_spam = 0`
+            )
+            .get(l.id)
+    ) as { c: number };
+    return serializeLabel(l, countRow?.c || 0);
+  });
+  res.json({ labels });
+});
+
+app.post('/api/labels', (req, res) => {
+  const name = String(req.body?.name || '').trim().slice(0, 40);
+  const color = String(req.body?.color || '#0088FF').trim();
+  if (!name) {
+    res.status(400).json({ error: 'Label name is required' });
+    return;
+  }
+  const existing = db.prepare('SELECT * FROM labels WHERE lower(name) = lower(?)').get(name) as unknown as LabelRow | undefined;
+  if (existing) {
+    res.json({ label: serializeLabel(existing, 0) });
+    return;
+  }
+  const id = `lbl-${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+  db.prepare('INSERT INTO labels (id, name, color, created_at) VALUES (?, ?, ?, ?)').run(id, name, color, now);
+  const row = db.prepare('SELECT * FROM labels WHERE id = ?').get(id) as unknown as LabelRow;
+  res.status(201).json({ label: serializeLabel(row, 0) });
+});
+
+app.delete('/api/labels/:id', (req, res) => {
+  db.prepare('DELETE FROM labels WHERE id = ?').run(req.params.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/threads/:id/labels', (req, res) => {
+  const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(req.params.id) as unknown as ThreadRow | undefined;
+  if (!thread) {
+    res.status(404).json({ error: 'Thread not found' });
+    return;
+  }
+  const { labelId, attach } = req.body || {};
+  if (!labelId) {
+    res.status(400).json({ error: 'labelId is required' });
+    return;
+  }
+  if (attach === false) {
+    db.prepare('DELETE FROM thread_labels WHERE thread_id = ? AND label_id = ?').run(thread.id, labelId);
+  } else {
+    db.prepare(
+      'INSERT OR IGNORE INTO thread_labels (thread_id, label_id, created_at) VALUES (?, ?, ?)'
+    ).run(thread.id, labelId, new Date().toISOString());
+  }
+  const updated = db.prepare('SELECT * FROM threads WHERE id = ?').get(thread.id) as unknown as ThreadRow;
+  res.json({ thread: serializeThread(updated) });
+});
+
+// =========================================================================
+// Real Calendar Integration (Google / Outlook / iCal .ics Feed) & Availability
+// =========================================================================
+app.get('/api/calendar/sources', (_req, res) => {
+  res.json({ sources: listCalendarSources() });
+});
+
+app.post('/api/calendar/sources', async (req, res) => {
+  const { name, provider, accountId, icsUrl } = req.body || {};
+  const prov = String(provider || 'ics').toLowerCase();
+  if (!['google', 'outlook', 'ics', 'local'].includes(prov)) {
+    res.status(400).json({ error: 'Unsupported calendar provider' });
+    return;
+  }
+  if (prov === 'ics' && (!icsUrl || !/^https?:\/\//i.test(String(icsUrl).trim()))) {
+    res.status(400).json({ error: 'A valid http(s) .ics feed URL is required' });
+    return;
+  }
+
+  const id = `cal-${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO calendar_sources (id, name, provider, account_id, ics_url, is_enabled, created_at)
+     VALUES (?, ?, ?, ?, ?, 1, ?)`
+  ).run(
+    id,
+    String(name || (prov === 'google' ? 'Google Calendar' : prov === 'outlook' ? 'Outlook Calendar' : 'iCal Feed')).trim(),
+    prov,
+    accountId || null,
+    icsUrl ? String(icsUrl).trim() : null,
+    now
+  );
+
+  let syncedCount = 0;
+  let syncError: string | null = null;
+  try {
+    const syncRes = await syncCalendarSource(id);
+    syncedCount = syncRes.syncedCount;
+  } catch (err) {
+    syncError = err instanceof Error ? err.message : 'Initial calendar sync failed';
+  }
+
+  const row = db.prepare('SELECT * FROM calendar_sources WHERE id = ?').get(id) as unknown as CalendarSourceRow;
+  res.status(201).json({ source: serializeCalendarSource(row), syncedCount, syncError });
+});
+
+app.delete('/api/calendar/sources/:id', (req, res) => {
+  if (req.params.id === 'cal-local-default') {
+    res.status(400).json({ error: 'Default local calendar cannot be removed' });
+    return;
+  }
+  db.prepare('DELETE FROM calendar_sources WHERE id = ?').run(req.params.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/calendar/sync', async (req, res) => {
+  const targetId = req.body?.sourceId ? String(req.body.sourceId) : null;
+  const sources = targetId
+    ? (db.prepare('SELECT * FROM calendar_sources WHERE id = ?').all(targetId) as unknown as CalendarSourceRow[])
+    : (db.prepare("SELECT * FROM calendar_sources WHERE is_enabled = 1 AND provider != 'local'").all() as unknown as CalendarSourceRow[]);
+
+  let totalSynced = 0;
+  const errors: string[] = [];
+  for (const s of sources) {
+    try {
+      const r = await syncCalendarSource(s.id);
+      totalSynced += r.syncedCount;
+    } catch (err) {
+      errors.push(`${s.name}: ${err instanceof Error ? err.message : 'sync failed'}`);
+    }
+  }
+  res.json({ ok: errors.length === 0, syncedCount: totalSynced, errors, sources: listCalendarSources() });
+});
+
+app.get('/api/calendar/availability', (req, res) => {
+  const days = Number(req.query.days || 5);
+  const duration = Number(req.query.duration || 30);
+  const result = computeFreeSlots({ daysAhead: days, durationMin: duration });
+  res.json(result);
+});
+
+app.post('/api/calendar/events', (req, res) => {
+  const { summary, startIso, endIso, location, meetingUrl } = req.body || {};
+  if (!summary || !startIso || !endIso) {
+    res.status(400).json({ error: 'summary, startIso, and endIso are required' });
+    return;
+  }
+  const event = addLocalCalendarEvent({
+    summary: String(summary),
+    startIso: String(startIso),
+    endIso: String(endIso),
+    location: location ? String(location) : undefined,
+    meetingUrl: meetingUrl ? String(meetingUrl) : undefined,
+  });
+  res.status(201).json({ event });
+});
+
+app.post('/api/calendar/create-invite', (req, res) => {
+  const { accountId, summary, startIso, endIso, location, description, attendees } = req.body || {};
+  if (!accountId || !summary || !startIso || !endIso) {
+    res.status(400).json({ error: 'accountId, summary, startIso, and endIso are required' });
+    return;
+  }
+  const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId) as unknown as AccountRow | undefined;
+  if (!account) {
+    res.status(404).json({ error: 'Account not found' });
+    return;
+  }
+
+  const icsContent = buildIcsMeetingRequest({
+    summary: String(summary),
+    startIso: String(startIso),
+    endIso: String(endIso),
+    organizerEmail: account.email,
+    organizerName: account.name || account.email,
+    attendees: Array.isArray(attendees) ? attendees : [],
+    location: location ? String(location) : undefined,
+    description: description ? String(description) : undefined,
+  });
+
+  const savedAtt = saveAttachmentBuffer({
+    accountId: account.id,
+    filename: 'invite.ics',
+    contentType: 'text/calendar; charset=utf-8; method=REQUEST',
+    content: Buffer.from(icsContent, 'utf8'),
+    isInline: false,
+  });
+
+  const event = addLocalCalendarEvent({
+    summary: String(summary),
+    startIso: String(startIso),
+    endIso: String(endIso),
+    location: location ? String(location) : undefined,
+  });
+
+  res.status(201).json({ attachment: serializeAttachment(savedAtt), event });
+});
+
+// =========================================================================
+// Expenses / Invoices Auto-Aggregation & CSV/ZIP Export
+// =========================================================================
+app.get('/api/expenses', (req, res) => {
+  const accountId = String(req.query.accountId || 'all');
+  const month = req.query.month ? String(req.query.month) : undefined;
+  const expenses = listExpenses(accountId, month);
+  res.json({ expenses });
+});
+
+app.post('/api/expenses/scan', (req, res) => {
+  const accountId = String(req.body?.accountId || 'all');
+  const result = scanAccountExpenses(accountId);
+  res.json(result);
+});
+
+app.patch('/api/expenses/:id', (req, res) => {
+  const existing = db.prepare('SELECT * FROM expenses WHERE id = ?').get(req.params.id) as unknown as ExpenseRow | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Expense not found' });
+    return;
+  }
+  const { merchant, category, amount, currency, expenseDate, invoiceNumber, status } = req.body || {};
+  db.prepare(`
+    UPDATE expenses
+    SET merchant = COALESCE(?, merchant),
+        category = COALESCE(?, category),
+        amount = COALESCE(?, amount),
+        currency = COALESCE(?, currency),
+        expense_date = COALESCE(?, expense_date),
+        invoice_number = COALESCE(?, invoice_number),
+        status = COALESCE(?, status)
+    WHERE id = ?
+  `).run(
+    merchant !== undefined ? String(merchant) : null,
+    category !== undefined ? String(category) : null,
+    amount !== undefined ? Number(amount) : null,
+    currency !== undefined ? String(currency) : null,
+    expenseDate !== undefined ? String(expenseDate) : null,
+    invoiceNumber !== undefined ? String(invoiceNumber) : null,
+    status !== undefined ? String(status) : null,
+    existing.id
+  );
+  const updated = db.prepare('SELECT * FROM expenses WHERE id = ?').get(existing.id) as unknown as ExpenseRow;
+  res.json({ expense: serializeExpense(updated) });
+});
+
+app.delete('/api/expenses/:id', (req, res) => {
+  db.prepare('DELETE FROM expenses WHERE id = ?').run(req.params.id);
+  res.json({ ok: true });
+});
+
+app.get('/api/expenses/export.csv', (req, res) => {
+  const accountId = String(req.query.accountId || 'all');
+  const month = req.query.month ? String(req.query.month) : undefined;
+  const expenses = listExpenses(accountId, month);
+  const csv = buildExpensesCsv(expenses);
+  const tag = month || 'all';
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="tiiny-expenses-${tag}.csv"`);
+  res.send(csv);
+});
+
+app.get('/api/expenses/export.zip', (req, res) => {
+  const accountId = String(req.query.accountId || 'all');
+  const month = req.query.month ? String(req.query.month) : undefined;
+  const expenses = listExpenses(accountId, month);
+  const tag = month || 'all';
+  const zipBuf = buildExpensesZip(expenses, tag);
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', `attachment; filename="tiiny-reimbursement-${tag}.zip"`);
+  res.setHeader('Content-Length', String(zipBuf.length));
+  res.send(zipBuf);
 });
 
 // Serve built frontend in production
