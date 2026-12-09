@@ -1,0 +1,59 @@
+{
+  "check": "external-agent",
+  "status": "blocked",
+  "stage": "external-agent",
+  "paths": {
+    "deploy_dir": "/deploy",
+    "package_dir": "/deploy/package",
+    "task_config": "/deploy/task.json",
+    "zip_path": "/deploy/dailymail-1.0.0-0.6.zip",
+    "run_id": "dailymail-agentstore-20261209f",
+    "run_dir": "/deploy/reports/dailymail-agentstore-20261209f",
+    "state_path": "/deploy/reports/dailymail-agentstore-20261209f/state.json",
+    "summary_path": "/deploy/reports/dailymail-agentstore-20261209f/summary.json",
+    "report_path": "/home/wyh/.dsh/state/superagent/work/adapt-dailymail-c4aa7a1710ce/dailymail/deploy/fix-reports/external-agent-0.6.json",
+    "config_used": "/tmp/dailymail-task-external-f.json"
+  },
+  "candidate": {
+    "sha256": "99b6e5ffb6155a9b6aabaf20fbd57d560e357c7dcdc776fa50aee4030c086ed3",
+    "receipt_sha256": "21462e09981a12871b1e5181ba7605609ae8f8cfbe3f9f2e7f39b55612f6e33f"
+  },
+  "execution": {
+    "location": "external-client",
+    "environment_id": "372a216c-6bbe-4402-b669-92ba02d7b192",
+    "evidence_type": "declared",
+    "placement_verified": false,
+    "corroboration_required": "external_client_task_record",
+    "external_agent_reachability": "separate_probe"
+  },
+  "evidence": {
+    "kind": "external_agent_reachability",
+    "client_id": "372a216c-6bbe-4402-b669-92ba02d7b192",
+    "url": "http://10.77.54.241:51019",
+    "http": {
+      "http_status": 200,
+      "curl_exit": 0,
+      "bytes": 870,
+      "body_sha256": "8f5d9d33b4d56791d1ce6a52c21e0cfe1e786ddf56609752822bdb977bd4b463",
+      "content_type": "text/html; charset=UTF-8"
+    },
+    "reachable": true,
+    "access_result": "http_response",
+    "functional_acceptance": false,
+    "authentication_verified": false
+  },
+  "duration_seconds": 0.028,
+  "requests": [
+    {
+      "method": "GET",
+      "url": "http://10.77.54.241:51019",
+      "http_status": 200,
+      "curl_exit": 0,
+      "bytes": 870,
+      "body_sha256": "8f5d9d33b4d56791d1ce6a52c21e0cfe1e786ddf56609752822bdb977bd4b463",
+      "content_type": "text/html; charset=UTF-8"
+    }
+  ],
+  "report_write_error": "Unable to write requested JSON report or run summary",
+  "operation_status": "passed"
+}
