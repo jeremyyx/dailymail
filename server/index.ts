@@ -87,6 +87,17 @@ import { buildIcsMeetingRequest } from './icsParser.ts';
 
 ensureDefaults();
 
+// Recover any accounts left mid-sync after an unclean restart
+db.prepare("UPDATE accounts SET sync_status = 'idle' WHERE sync_status = 'syncing'").run();
+
+// Guard against transient network/socket EventEmitter errors crashing the server
+process.on('uncaughtException', (err) => {
+  console.error('[Server] Uncaught exception (kept alive):', err?.message || err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[Server] Unhandled rejection (kept alive):', reason);
+});
+
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '20mb' }));

@@ -170,7 +170,7 @@ function createImapClient(
   secure: boolean,
   auth: { user: string; pass?: string; accessToken?: string }
 ) {
-  return new ImapFlow({
+  const client = new ImapFlow({
     host,
     port,
     secure,
@@ -182,6 +182,11 @@ function createImapClient(
     greetingTimeout: 10000,
     socketTimeout: 30000,
   });
+  // Always attach an error listener so TLS/socket timeouts (ETIMEOUT/ECONNRESET) never crash Node
+  client.on('error', (err: Error) => {
+    console.warn(`[ImapFlow] transient error (${host}):`, err?.message || err);
+  });
+  return client;
 }
 
 function createSmtpTransport(
