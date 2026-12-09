@@ -30,6 +30,7 @@ import { api } from '../api';
 import type { ActionItem, MailAttachment, MailMessage, MailThread, ThreadLabel } from '../types';
 import { ComposerPanel, type ComposerMode } from './ComposerPanel';
 import { EmailBody } from './EmailBody';
+import { MarkdownText, renderInlineMarkdown } from './MarkdownText';
 
 interface Props {
   thread: MailThread | null;
@@ -785,7 +786,7 @@ export const ThreadDetail: React.FC<Props> = ({
                     <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
                       {thread.aiBrief.map((bullet, i) => (
                         <li key={i} style={{ font: 'var(--Body2)', color: 'var(--text-secondary)' }}>
-                          {bullet}
+                          {renderInlineMarkdown(bullet)}
                         </li>
                       ))}
                     </ul>
@@ -1061,15 +1062,13 @@ export const ThreadDetail: React.FC<Props> = ({
                             {att.aiSummary && (
                               <div
                                 style={{
-                                  font: 'var(--Label-regular)',
-                                  color: 'var(--text-secondary)',
                                   background: 'var(--fill-input)',
-                                  padding: '7px 10px',
+                                  padding: '9px 12px',
                                   borderRadius: 'var(--radius-8)',
-                                  whiteSpace: 'pre-wrap',
+                                  border: '1px solid var(--border-subtle)',
                                 }}
                               >
-                                {att.aiSummary}
+                                <MarkdownText content={att.aiSummary} compact />
                               </div>
                             )}
                           </div>

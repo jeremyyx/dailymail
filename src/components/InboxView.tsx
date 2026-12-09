@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import type { InboxSplit, MailMessage, MailThread, OrganizeStatus, ThreadCounts, ThreadLabel } from '../types';
+import { stripMarkdown } from './MarkdownText';
 import { ThreadDetail } from './ThreadDetail';
 
 interface Props {
@@ -558,7 +559,7 @@ export const InboxView: React.FC<Props> = ({
                         paddingLeft: 23,
                       }}
                     >
-                      {t.aiSummary || t.snippet}
+                      {stripMarkdown(t.aiSummary || t.snippet)}
                     </div>
 
                     {((mode === 'inbox' && split === 'all') ||

@@ -10,6 +10,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import type { BriefingData, OrganizeStatus } from '../types';
+import { renderInlineMarkdown } from './MarkdownText';
 
 interface Props {
   briefing: BriefingData | null;
@@ -190,7 +191,7 @@ export const TodayView: React.FC<Props> = ({
                       <div style={{ font: 'var(--Body2)', color: 'var(--text-primary)', fontWeight: 500 }}>
                         {item.subject}
                       </div>
-                      <div style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>{item.summary}</div>
+                      <div style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>{renderInlineMarkdown(item.summary)}</div>
                       <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>{item.reason}</div>
                     </button>
                   ))
@@ -358,7 +359,7 @@ export const TodayView: React.FC<Props> = ({
                       onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
                     >
                       <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-primary)' }}>{d.source}</span>
-                      <span style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>{d.takeaway}</span>
+                      <span style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>{renderInlineMarkdown(d.takeaway)}</span>
                     </button>
                   ))
                 )}

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ArrowUpRight, Loader2, Send, Sparkles, X } from 'lucide-react';
 import { api } from '../api';
 import type { AskInboxResponse } from '../types';
+import { MarkdownText } from './MarkdownText';
 
 interface Props {
   open: boolean;
@@ -151,9 +152,18 @@ export const AskInboxDrawer: React.FC<Props> = ({ open, accountId, onClose, onOp
                     <div style={{ color: 'var(--state-error)' }}>{ex.error}</div>
                   ) : (
                     <>
-                      <div style={{ font: 'var(--Body2)', whiteSpace: 'pre-wrap', lineHeight: '22px' }}>
-                        {ex.response?.answer}
-                      </div>
+                      {ex.response?.answer && (
+                        <MarkdownText
+                          content={ex.response.answer}
+                          onCitationClick={(refIdx) => {
+                            const match = ex.response?.citations.find((c) => c.refIndex === refIdx);
+                            if (match) {
+                              onOpenThread(match.threadId);
+                              onClose();
+                            }
+                          }}
+                        />
+                      )}
 
                       {ex.response && ex.response.citations.length > 0 && (
                         <div

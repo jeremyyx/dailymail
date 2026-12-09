@@ -542,7 +542,7 @@ export async function generateDraftForThread(
   const lastIsFromMe = Boolean(messages[messages.length - 1]?.is_from_me);
 
   const taskLanguageNote =
-    'Write the reply in the same language as the latest message in the thread (Chinese for Chinese emails, English for English emails), unless the user’s shorthand instruction explicitly uses another language.';
+    'Write the reply in the same language as the latest message in the thread (Chinese for Chinese emails, English for English emails), unless the user’s shorthand instruction explicitly uses another language. Use natural plain email prose — do NOT use raw Markdown syntax like **bold** asterisks or # headings.';
 
   const looksLikeScheduling =
     /\b(meet|meeting|call|chat|schedule|available|availability|slot|calendar|sync up|catch up|coffee|demo|kickoff|times? work)\b|约时间|约个|会议|有空|方便|聊聊|日程|几点/i.test(
