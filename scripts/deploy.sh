@@ -2,7 +2,7 @@
 set -euo pipefail
 
 echo "=========================================="
-echo "  Tiiny Mail — One-Click Deploy Launcher"
+echo "  Daily Mail — One-Click Deploy Launcher"
 echo "=========================================="
 echo ""
 
@@ -18,16 +18,16 @@ if [ ! -f .env ]; then
 fi
 
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  echo "Docker detected. Building and starting Tiiny Mail container..."
+  echo "Docker detected. Building and starting Daily Mail container..."
   docker compose up -d --build
   PORT_VAL=$(grep -E '^PORT=' .env | cut -d'=' -f2 || echo "3001")
   echo ""
-  echo "Tiiny Mail is live at: http://127.0.0.1:${PORT_VAL:-3001}"
+  echo "Daily Mail is live at: http://127.0.0.1:${PORT_VAL:-3001}"
   echo "Configure 1-click Gmail & Outlook OAuth directly inside the web UI or via .env."
 else
   echo "Docker is not running — launching natively with Node.js..."
   npm run build
   PORT_VAL=$(grep -E '^PORT=' .env | cut -d'=' -f2 || echo "3001")
-  echo "Tiiny Mail is starting at: http://127.0.0.1:${PORT_VAL:-3001}"
+  echo "Daily Mail is starting at: http://127.0.0.1:${PORT_VAL:-3001}"
   npm start
 fi

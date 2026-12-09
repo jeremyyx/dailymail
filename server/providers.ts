@@ -47,7 +47,7 @@ export function getProviderPresets(baseOrigin?: string): ProviderPreset[] {
       requiresAppPassword: true,
       appPasswordUrl: 'https://myaccount.google.com/apppasswords',
       setupSteps: [
-        'Recommended: Enable 1-click Google OAuth once in Tiiny Mail, then sign in with one click.',
+        'Recommended: Enable 1-click Google OAuth once in Daily Mail, then sign in with one click.',
         'Or connect immediately with a Google App Password (requires 2-Step Verification).',
         'IMAP & SMTP settings are pre-configured automatically.',
       ],
@@ -90,7 +90,7 @@ export function getProviderPresets(baseOrigin?: string): ProviderPreset[] {
       appPasswordUrl: 'https://account.apple.com/account/manage',
       setupSteps: [
         'Sign in to account.apple.com and go to Sign-In & Security → App-Specific Passwords.',
-        'Generate a new password labeled "Tiiny Mail".',
+        'Generate a new password labeled "Daily Mail".',
         'Enter your full @icloud.com address and paste the generated password below.',
       ],
       note: 'Apple iCloud Mail connects smoothly over IMAP/SMTP using an App-Specific Password.',
@@ -132,7 +132,7 @@ export function getProviderPresets(baseOrigin?: string): ProviderPreset[] {
       appPasswordUrl: 'https://login.yahoo.com/myaccount/security/app-password',
       setupSteps: [
         'Open Yahoo Account Security and click Generate app password.',
-        'Enter "Tiiny Mail" and copy the generated password.',
+        'Enter "Daily Mail" and copy the generated password.',
         'Paste it below to connect.',
       ],
       note: 'Yahoo Mail requires a dedicated app password for third-party mail clients.',

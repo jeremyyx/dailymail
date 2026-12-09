@@ -10,15 +10,16 @@ import {
   Plus,
   Receipt,
   RefreshCw,
+  Search,
   Send,
   Settings,
   SlidersHorizontal,
-  Sparkles,
   Sun,
   Tag,
   X,
 } from 'lucide-react';
 import type { MailAccount, NavSection, OrganizeStatus, ThreadCounts, ThreadLabel } from '../types';
+import { BrandMark } from './BrandMark';
 
 const LABEL_COLORS = ['#0088FF', '#12B76A', '#FF8D28', '#A855F7', '#F04438', '#0EA5E9'];
 
@@ -134,20 +135,7 @@ export const Sidebar: React.FC<Props> = ({
           marginBottom: 10,
         }}
       >
-        {!collapsed && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-            <img src="/tiiny-logo.png" alt="Tiiny" className="tiiny-wordmark" />
-            <span
-              style={{
-                font: 'var(--Title2-Emphasized)',
-                color: 'var(--text-secondary)',
-                letterSpacing: '-0.01em',
-              }}
-            >
-              Mail
-            </span>
-          </div>
-        )}
+        {!collapsed && <BrandMark size="sm" />}
         <button
           className="icon-btn"
           onClick={onToggleCollapse}
@@ -191,7 +179,7 @@ export const Sidebar: React.FC<Props> = ({
           title="Ask your inbox (Cmd+K)"
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Sparkles size={14} strokeWidth={1.9} style={{ color: 'var(--icon-emphasis)' }} />
+            <Search size={14} strokeWidth={1.9} style={{ color: 'var(--icon-secondary)' }} />
             {!collapsed && <span style={{ color: 'var(--text-primary)' }}>Ask Inbox</span>}
           </span>
           {!collapsed && (

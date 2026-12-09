@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Plus, Sparkles, Trash2 } from 'lucide-react';
+import { Play, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import type { AiRule } from '../types';
 
@@ -77,7 +77,7 @@ export const RulesView: React.FC<Props> = ({
             </p>
           </div>
           <button className="btn btn-solid btn-sm" onClick={onApplyRules} disabled={organizing}>
-            <Sparkles size={14} />
+            <Play size={13} />
             <span>{organizing ? 'Applying rules…' : 'Run rules on inbox'}</span>
           </button>
         </div>

@@ -7,19 +7,20 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  CornerDownRight,
   Forward,
   Italic,
   List,
+  MessageSquareText,
   Paperclip,
+  PenLine,
   RefreshCw,
   Reply,
   ReplyAll,
   Send,
   ShieldAlert,
   Slash,
-  Sparkles,
   Trash2,
-  Wand2,
   X,
 } from 'lucide-react';
 import { api } from '../api';
@@ -593,7 +594,7 @@ export const ComposerPanel: React.FC<Props> = ({
               textAlign: 'left',
             }}
           >
-            <Sparkles size={15} style={{ color: 'var(--icon-emphasis)', flexShrink: 0 }} />
+            <Reply size={14} style={{ color: 'var(--icon-secondary)', flexShrink: 0 }} />
             <span style={{ font: 'var(--Title2-regular)', color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
               {draft ? 'Continue draft' : `Reply to ${recipientLabel}`}
             </span>
@@ -644,7 +645,7 @@ export const ComposerPanel: React.FC<Props> = ({
               onClick={() => handleGenerate({})}
               disabled={generating}
             >
-              <Sparkles size={12} />
+              <PenLine size={12} />
               <span>{generating ? 'Drafting…' : 'Draft with AI'}</span>
             </button>
             <button
@@ -846,7 +847,7 @@ export const ComposerPanel: React.FC<Props> = ({
               onClick={() => handleGenerate({ intent: chip })}
               disabled={generating}
             >
-              <Sparkles size={11} />
+              <CornerDownRight size={11} />
               <span>{chip}</span>
             </button>
           ))}
@@ -864,7 +865,7 @@ export const ComposerPanel: React.FC<Props> = ({
         style={{ padding: '8px 14px 0 14px', display: 'flex', alignItems: 'center', gap: 8 }}
       >
         <div style={{ position: 'relative', flex: 1 }}>
-          <Wand2
+          <MessageSquareText
             size={13}
             style={{
               position: 'absolute',

@@ -6,13 +6,13 @@ import {
   Clock,
   Copy,
   FileEdit,
+  Layers,
   Mail,
   MailOpen,
   Paperclip,
   RefreshCw,
   Search,
   ShieldAlert,
-  Sparkles,
   Star,
   Tag,
   Trash2,
@@ -342,7 +342,7 @@ export const InboxView: React.FC<Props> = ({
               onClick={() => onRunOrganize(false)}
               disabled={isOrganizing}
             >
-              <Sparkles size={13} style={{ color: 'var(--icon-emphasis)' }} />
+              <Layers size={13} style={{ color: 'var(--icon-primary)' }} />
               <span>{isOrganizing ? 'Organizing…' : `Organize (${counts.untriaged})`}</span>
             </button>
           )}

@@ -5,9 +5,10 @@ import {
   Calendar,
   Clock,
   FileEdit,
+  Layers,
   Newspaper,
   RefreshCw,
-  Sparkles,
+  Search,
 } from 'lucide-react';
 import type { BriefingData, OrganizeStatus } from '../types';
 import { renderInlineMarkdown } from './MarkdownText';
@@ -74,7 +75,7 @@ export const TodayView: React.FC<Props> = ({
               onClick={() => onRunOrganize(untriagedCount === 0)}
               disabled={isOrganizing}
             >
-              <Sparkles size={14} style={{ color: 'var(--icon-emphasis)' }} />
+              <Layers size={14} style={{ color: 'var(--icon-primary)' }} />
               <span>
                 {isOrganizing
                   ? `Organizing ${organizeStatus?.completed}/${organizeStatus?.total}…`
@@ -385,7 +386,7 @@ export const TodayView: React.FC<Props> = ({
               onMouseLeave={(e) => (e.currentTarget.style.background = 'var(--fill-bg)')}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <Sparkles size={16} style={{ color: 'var(--icon-emphasis)' }} />
+                <Search size={15} style={{ color: 'var(--icon-secondary)' }} />
                 <div>
                   <div style={{ font: 'var(--Title2-regular)', color: 'var(--text-primary)' }}>Ask your inbox</div>
                   <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>

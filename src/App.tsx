@@ -17,6 +17,7 @@ import type {
   ThreadLabel,
 } from './types';
 import { Sidebar } from './components/Sidebar';
+import { BrandMark } from './components/BrandMark';
 import { TodayView } from './components/TodayView';
 import { InboxView } from './components/InboxView';
 import { ScheduledView } from './components/ScheduledView';
@@ -873,10 +874,7 @@ export function App() {
               gap: 18,
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <img src="/tiiny-logo.png" alt="Tiiny" className="tiiny-wordmark" style={{ height: 24 }} />
-              <span style={{ font: 'var(--Large-Title-regular)', color: 'var(--text-secondary)' }}>Mail</span>
-            </div>
+            <BrandMark size="lg" />
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <h1 style={{ font: 'var(--Large-Title-Emphasized)', margin: 0 }}>Connect your personal inbox</h1>

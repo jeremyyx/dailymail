@@ -176,7 +176,7 @@ export function buildIcsMeetingRequest(params: {
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
-    'PRODID:-//Tiiny Mail//EN',
+    'PRODID:-//Daily Mail//EN',
     'CALSCALE:GREGORIAN',
     'METHOD:REQUEST',
     'BEGIN:VEVENT',
@@ -214,7 +214,7 @@ export function buildIcsRsvpReply(params: {
   return [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
-    'PRODID:-//Tiiny Mail//EN',
+    'PRODID:-//Daily Mail//EN',
     'METHOD:REPLY',
     'BEGIN:VEVENT',
     `UID:${params.invite.uid}`,

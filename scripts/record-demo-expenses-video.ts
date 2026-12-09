@@ -112,7 +112,7 @@ async function injectDemoOverlay(page: Page) {
     const caption = document.createElement('div');
     caption.id = 'tiiny-demo-caption';
     caption.innerHTML =
-      '<span class="left"><span class="dot"></span><span class="txt">Tiiny Mail · 本地 AI 差旅报销全自动归集</span></span><span class="tag">Local Vision + PDF · 1-Click Finance ZIP</span>';
+      '<span class="left"><span class="dot"></span><span class="txt">Daily Mail · 本地 AI 差旅报销全自动归集</span></span><span class="tag">Local Vision + PDF · 1-Click Finance ZIP</span>';
     document.body.appendChild(caption);
   });
 }
@@ -246,12 +246,12 @@ async function main() {
     await sleep(3600);
 
     // --- SCENE 4: Open Inbox -> Sent tab to prove the Finance email + ZIP actually landed! ---
-    await setCaption(page, '打开 Sent 已发送：完整财务报销邮件与 tiiny-reimbursement-2026-12.zip 已真实发出！');
+    await setCaption(page, '打开 Sent 已发送：完整财务报销邮件与 daily-reimbursement-2026-12.zip 已真实发出！');
     await smoothClick(page, page.locator('aside nav button', { hasText: 'Inbox' }).first(), 700);
     await smoothClick(page, page.locator('button', { hasText: /^Sent$/ }).first(), 1100);
     await smoothClick(page, page.locator('.thread-row', { hasText: '报销申请' }).first(), 2800);
 
-    await setCaption(page, 'Tiiny Mail × Local AI — 30 秒搞定全月差旅报销，0 字节财务数据出网');
+    await setCaption(page, 'Daily Mail × Local AI — 30 秒搞定全月差旅报销，0 字节财务数据出网');
     await sleep(2200);
   } finally {
     await apiJson('/api/profile', {

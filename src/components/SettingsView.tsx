@@ -8,13 +8,13 @@ import {
   KeyRound,
   Mail,
   Moon,
+  PenLine,
   Plus,
   RefreshCw,
   Server,
   Shield,
   ShieldAlert,
   Slash,
-  Sparkles,
   Sun,
   Trash2,
   User,
@@ -277,7 +277,7 @@ export const SettingsView: React.FC<Props> = ({
             <div className="setting-row">
               <div className="setting-row-left">
                 <span className="setting-row-icon">
-                  <Sparkles size={18} />
+                  <PenLine size={17} />
                 </span>
                 <div>
                   <div style={{ font: 'var(--Body2)' }}>Proactive reply drafts</div>

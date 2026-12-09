@@ -435,7 +435,7 @@ export function prepareFinanceReimbursementPack(params: {
 
   const monthTag = params.month || selected[0].expenseDate.slice(0, 7) || new Date().toISOString().slice(0, 7);
   const { zipBuffer, files } = buildExpensesZipWithManifest(selected, monthTag);
-  const zipFilename = `tiiny-reimbursement-${monthTag}.zip`;
+  const zipFilename = `daily-reimbursement-${monthTag}.zip`;
 
   const savedZip = saveAttachmentBuffer({
     accountId: params.accountId === 'all' ? selected[0].accountId : params.accountId,

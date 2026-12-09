@@ -9,8 +9,8 @@ import {
   Paperclip,
   Receipt,
   RefreshCw,
+  ScanLine,
   Send,
-  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -220,7 +220,7 @@ export const ExpensesView: React.FC<Props> = ({
               {scanning ? (
                 <RefreshCw size={13} className="spin" />
               ) : (
-                <Sparkles size={13} style={{ color: 'var(--icon-emphasis)' }} />
+                <ScanLine size={13} style={{ color: 'var(--icon-primary)' }} />
               )}
               <span>{scanning ? 'AI reading PDFs & photos…' : 'AI Scan Inbox'}</span>
             </button>
@@ -329,7 +329,7 @@ export const ExpensesView: React.FC<Props> = ({
               Click <strong>AI Scan Inbox</strong> to read flight PDFs, hotel folio photos (via Local Vision), ride receipts &amp; SaaS bills — while automatically ignoring promotional spam.
             </div>
             <button type="button" className="btn btn-solid btn-sm" onClick={() => void handleScan(true)} disabled={scanning}>
-              {scanning ? <RefreshCw size={13} className="spin" /> : <Sparkles size={13} />}
+              {scanning ? <RefreshCw size={13} className="spin" /> : <ScanLine size={13} />}
               <span>{scanning ? 'AI reading PDFs & photos…' : 'AI Scan Inbox for Receipts'}</span>
             </button>
           </div>
@@ -414,7 +414,7 @@ export const ExpensesView: React.FC<Props> = ({
                             <span style={{ fontWeight: 500, color: 'var(--text-primary)' }}>{exp.merchant}</span>
                             {exp.aiVerified && (
                               <span className="pill pill-blue" style={{ height: 18, fontSize: 10 }}>
-                                <Sparkles size={9} /> AI
+                                <Check size={9} strokeWidth={2.5} /> AI
                               </span>
                             )}
                             {exp.status === 'submitted' && (

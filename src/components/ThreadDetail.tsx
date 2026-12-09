@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlignLeft,
   Archive,
   BellOff,
   Calendar,
@@ -11,6 +12,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileSearch,
   Forward,
   Mail,
   MailWarning,
@@ -18,7 +20,6 @@ import {
   RefreshCw,
   ReplyAll,
   ShieldAlert,
-  Sparkles,
   Square,
   Star,
   Tag,
@@ -770,7 +771,7 @@ export const ThreadDetail: React.FC<Props> = ({
                 }}
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, font: 'var(--Label-Emphasized)' }}>
-                  <Sparkles size={13} style={{ color: 'var(--icon-emphasis)' }} />
+                  <AlignLeft size={13} style={{ color: 'var(--icon-secondary)' }} />
                   <span>AI thread brief</span>
                 </span>
                 {briefOpen ? (
@@ -1053,7 +1054,7 @@ export const ThreadDetail: React.FC<Props> = ({
                                   disabled={analyzingAttId === att.id}
                                   onClick={() => handleAnalyzeAttachment(att)}
                                 >
-                                  <Sparkles size={11} style={{ color: 'var(--icon-emphasis)' }} />
+                                  <FileSearch size={11} style={{ color: 'var(--icon-primary)' }} />
                                   <span>{analyzingAttId === att.id ? 'Analyzing…' : att.aiSummary ? 'Re-analyze' : 'AI summary'}</span>
                                 </button>
                               )}

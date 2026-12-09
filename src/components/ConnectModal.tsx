@@ -322,7 +322,7 @@ export const ConnectModal: React.FC<Props> = ({
         {step === 'pick' ? (
           <div style={{ overflowY: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div style={{ font: 'var(--Body2)', color: 'var(--text-secondary)' }}>
-              Choose your mailbox provider — Tiiny Mail configures IMAP/SMTP or 1-click OAuth automatically and shows a visual step-by-step guide.
+              Choose your mailbox provider — Daily Mail configures IMAP/SMTP or 1-click OAuth automatically and shows a visual step-by-step guide.
             </div>
 
             <div className="provider-card-grid">

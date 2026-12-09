@@ -106,7 +106,7 @@ app.use(express.json({ limit: '20mb' }));
 
 // Health check
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, app: 'Tiiny Mail' });
+  res.json({ ok: true, app: 'Daily Mail' });
 });
 
 // AI Provider configuration API (supports custom OpenAI-compatible URL / BYOK at runtime)
@@ -1910,7 +1910,7 @@ app.get('/api/expenses/export.csv', (req, res) => {
   const csv = buildExpensesCsv(expenses);
   const tag = month || 'all';
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="tiiny-expenses-${tag}.csv"`);
+  res.setHeader('Content-Disposition', `attachment; filename="daily-expenses-${tag}.csv"`);
   res.send(csv);
 });
 
@@ -1921,7 +1921,7 @@ app.get('/api/expenses/export.zip', (req, res) => {
   const tag = month || 'all';
   const zipBuf = buildExpensesZip(expenses, tag);
   res.setHeader('Content-Type', 'application/zip');
-  res.setHeader('Content-Disposition', `attachment; filename="tiiny-reimbursement-${tag}.zip"`);
+  res.setHeader('Content-Disposition', `attachment; filename="daily-reimbursement-${tag}.zip"`);
   res.setHeader('Content-Length', String(zipBuf.length));
   res.send(zipBuf);
 });
@@ -2501,7 +2501,7 @@ if (fs.existsSync(distDir)) {
 }
 
 app.listen(config.port, config.host, () => {
-  console.log(`Tiiny Mail server running on http://${config.host}:${config.port}`);
+  console.log(`Daily Mail server running on http://${config.host}:${config.port}`);
   startBackgroundSchedulers();
 
   // Auto-resume AI organization for any accounts that still have untriaged emails

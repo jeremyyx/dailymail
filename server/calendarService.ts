@@ -29,7 +29,7 @@ function ensureLocalCalendarSource(): string {
   const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO calendar_sources (id, name, provider, account_id, ics_url, is_enabled, last_synced_at, created_at)
-     VALUES ('cal-local-default', 'Tiiny Mail Calendar', 'local', NULL, NULL, 1, ?, ?)`
+     VALUES ('cal-local-default', 'Daily Mail Calendar', 'local', NULL, NULL, 1, ?, ?)`
   ).run(now, now);
   return 'cal-local-default';
 }

@@ -109,7 +109,7 @@ async function injectDemoOverlay(page: Page) {
 
     const caption = document.createElement('div');
     caption.id = 'tiiny-demo-caption';
-    caption.innerHTML = '<span class="left"><span class="dot"></span><span class="txt">Tiiny Mail × Local AI</span></span><span class="tag">100% On-Premise · Zero Cloud Egress</span>';
+    caption.innerHTML = '<span class="left"><span class="dot"></span><span class="txt">Daily Mail × Local AI</span></span><span class="tag">100% On-Premise · Zero Cloud Egress</span>';
     document.body.appendChild(caption);
   });
 }
@@ -239,7 +239,7 @@ async function main() {
     trimStartSec = (Date.now() - videoStartEpoch) / 1000;
 
     // --- SCENE 1: Today Briefing ---
-    await setCaption(page, 'Tiiny Mail × 本地模型 · 涉密邮件与合同 100% 离线/内网处理，零云端外泄');
+    await setCaption(page, 'Daily Mail × 本地模型 · 涉密邮件与合同 100% 离线/内网处理，零云端外泄');
     await sleep(2400);
 
     // --- SCENE 2: Open Inbox & Sarah Chen's Confidential Contract ---
@@ -354,7 +354,7 @@ async function main() {
       await smoothClick(page, testBtn, 2000);
     }
 
-    await setCaption(page, 'Tiiny Mail × Local AI — 你的私有 AI 邮件副驾');
+    await setCaption(page, 'Daily Mail × Local AI — 你的私有 AI 邮件副驾');
     await sleep(2000);
   } finally {
     // Restore user's original undoSendSeconds setting

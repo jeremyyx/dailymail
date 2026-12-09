@@ -118,8 +118,8 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
   if (providerId === 'gmail' && gmailMode === 'app_password') {
     return [
       {
-        title: 'Create an App Password for Tiiny Mail',
-        description: 'Open Google App Passwords, enter "Tiiny Mail", and click Create.',
+        title: 'Create an App Password for Daily Mail',
+        description: 'Open Google App Passwords, enter "Daily Mail", and click Create.',
         actionLabel: 'Open Google App Passwords',
         actionUrl: 'https://myaccount.google.com/apppasswords',
         tip: 'Page says “not available”? Google requires 2-Step Verification to be turned on first.',
@@ -146,7 +146,7 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
                   fontWeight: 500,
                 }}
               >
-                Tiiny Mail
+                Daily Mail
               </div>
               <div
                 style={{
@@ -170,7 +170,7 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
       {
         title: 'Copy the 16-letter code & paste on the left',
         description: 'Google shows a 16-character code in a popup. Copy it directly into the App Password field.',
-        tip: 'Don’t worry about spaces — Tiiny Mail strips spaces automatically.',
+        tip: 'Don’t worry about spaces — Daily Mail strips spaces automatically.',
         renderVisual: () => (
           <MiniWindow urlBar="myaccount.google.com/apppasswords">
             <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 8 }}>
@@ -409,8 +409,8 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
         ),
       },
       {
-        title: 'Generate password for Tiiny Mail',
-        description: 'Click the "+" button, enter "Tiiny Mail" as the label, and confirm with your Apple password.',
+        title: 'Generate password for Daily Mail',
+        description: 'Click the "+" button, enter "Daily Mail" as the label, and confirm with your Apple password.',
         renderVisual: () => (
           <MiniWindow urlBar="account.apple.com">
             <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 6 }}>
@@ -431,7 +431,7 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
         title: 'Paste on the left & connect',
         description: 'Use your full @icloud.com (or @me.com) address and paste the generated password. IMAP & SMTP are already filled.',
         renderVisual: () => (
-          <MiniWindow urlBar="Tiiny Mail · Auto-configured">
+          <MiniWindow urlBar="Daily Mail · Auto-configured">
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 11 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--text-tertiary)' }}>IMAP</span>
@@ -514,14 +514,14 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
     return [
       {
         title: `Create a ${m.label} App Password`,
-        description: `Open ${m.path} in a side window and create a password named "Tiiny Mail" with IMAP & SMTP access.`,
+        description: `Open ${m.path} in a side window and create a password named "Daily Mail" with IMAP & SMTP access.`,
         actionLabel: `Open ${m.label} Security`,
         actionUrl: m.url,
         renderVisual: () => (
           <MiniWindow urlBar={m.url.replace('https://', '')}>
             <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 6 }}>{m.path}</div>
             <HighlightBox>
-              <div style={{ fontSize: 12, fontWeight: 600 }}>New App Password: Tiiny Mail</div>
+              <div style={{ fontSize: 12, fontWeight: 600 }}>New App Password: Daily Mail</div>
               <span className="pill pill-blue" style={{ fontSize: 10, height: 18 }}>
                 Generate
               </span>
@@ -533,7 +533,7 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
         title: 'Paste password & test connection',
         description: 'IMAP and SMTP hosts are already filled for you. Paste the password on the left and click Connect.',
         renderVisual: () => (
-          <MiniWindow urlBar="Tiiny Mail · Verified TLS">
+          <MiniWindow urlBar="Daily Mail · Verified TLS">
             <HighlightBox>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <Check size={14} style={{ color: 'var(--state-success)' }} />
@@ -576,7 +576,7 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
       title: 'Verify before saving',
       description: 'Click "Test connection" to verify both receiving (IMAP) and sending (SMTP) credentials immediately.',
       renderVisual: () => (
-        <MiniWindow urlBar="Tiiny Mail · Live Diagnostics">
+        <MiniWindow urlBar="Daily Mail · Live Diagnostics">
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 11 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--state-success)', fontWeight: 600 }}>
               <Check size={13} /> IMAP login verified

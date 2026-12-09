@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUpRight, Loader2, Send, Sparkles, X } from 'lucide-react';
+import { ArrowUpRight, Loader2, MessageSquareText, Send, X } from 'lucide-react';
 import { api } from '../api';
 import type { AskInboxResponse } from '../types';
 import { MarkdownText } from './MarkdownText';
@@ -77,7 +77,7 @@ export const AskInboxDrawer: React.FC<Props> = ({ open, accountId, onClose, onOp
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Sparkles size={16} style={{ color: 'var(--icon-emphasis)' }} />
+            <MessageSquareText size={16} style={{ color: 'var(--icon-primary)' }} />
             <span style={{ font: 'var(--Title2-Emphasized)' }}>Ask your inbox</span>
           </div>
           <button className="icon-btn" onClick={onClose} aria-label="Close">

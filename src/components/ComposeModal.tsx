@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { AlertTriangle, Bell, Clock, Paperclip, Send, ShieldAlert, Sparkles, X } from 'lucide-react';
+import { AlertTriangle, Bell, Clock, Paperclip, PenLine, Send, ShieldAlert, X } from 'lucide-react';
 import { api } from '../api';
 import type { MailAttachment } from '../types';
 import { findExternalRecipients, isRecipientExternal } from '../utils/externalGuard';
@@ -288,7 +288,7 @@ export const ComposeModal: React.FC<Props> = ({
               onClick={handleAiDraft}
               disabled={drafting || !aiNote.trim()}
             >
-              <Sparkles size={13} style={{ color: 'var(--icon-emphasis)' }} />
+              <PenLine size={13} style={{ color: 'var(--icon-primary)' }} />
               <span>{drafting ? 'Drafting…' : 'Draft'}</span>
             </button>
           </div>
