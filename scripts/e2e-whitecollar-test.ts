@@ -196,7 +196,7 @@ async function run() {
       DISABLE_BOOT_TRIAGE: '1',
       AI_BASE_URL: process.env.AI_BASE_URL || 'http://10.77.25.25/v1',
       AI_API_KEY: process.env.AI_API_KEY || '1048f0c3-831b-214e-9fef-c7c055a894ee',
-      AI_MODEL: process.env.AI_MODEL || 'Qwen/Qwen3.6-35B-A3B-Turbo',
+      AI_MODEL: process.env.AI_MODEL || '',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -867,7 +867,7 @@ async function run() {
       });
       assert.equal(swap.data.config.source, 'database');
       const reset = await apiJson<{ config: { source: string } }>(baseUrl, '/api/ai/config', { method: 'DELETE' });
-      assert.equal(reset.data.config.source, 'env');
+      assert.ok(['env', 'discovery'].includes(reset.data.config.source), `Unexpected reset source: ${reset.data.config.source}`);
       return `Trash/Restore OK; AI endpoint live (${testLive.data.models.length} model) & hot-swap verified`;
     });
 
@@ -1139,6 +1139,68 @@ async function run() {
       assert.equal(bytes.length, TINY_PNG_BUFFER.length);
       return `Pasted screenshot uploaded & served (${bytes.length} bytes PNG)`;
     });
+
+    // --- TC-20: Superhuman Proactive Pipeline (Instant Event + Auto-Attachment + Auto-Expenses) ---
+    await testCase('TC-20', 'Proactive Instant Event creation, profile toggles & dismiss', async () => {
+      // 1. Profile proactive toggles persist cleanly
+      const profRes = await apiJson<{
+        profile: { autoAnalyzeAttachments: boolean; autoCollectExpenses: boolean };
+      }>(baseUrl, '/api/profile', {
+        method: 'PATCH',
+        body: JSON.stringify({ autoAnalyzeAttachments: true, autoCollectExpenses: true }),
+      });
+      assert.equal(profRes.status, 200);
+      assert.equal(profRes.data.profile.autoAnalyzeAttachments, true);
+      assert.equal(profRes.data.profile.autoCollectExpenses, true);
+
+      // 2. Create Instant Event from scheduling thread
+      const startIso = new Date(Date.now() + 26 * 3600 * 1000).toISOString();
+      const endIso = new Date(Date.now() + 26.5 * 3600 * 1000).toISOString();
+      const evRes = await apiJson<{
+        ok: boolean;
+        provider: string;
+        eventId: string;
+        attachment: { id: string; filename: string } | null;
+        suggestedEvent: { createdEventId: string; createdProvider: string } | null;
+      }>(baseUrl, '/api/calendar/instant-event', {
+        method: 'POST',
+        body: JSON.stringify({
+          threadId: 'thr-client-contract',
+          accountId,
+          title: 'Q4 Contract Sync',
+          startIso,
+          endIso,
+          attendees: [{ name: 'Elena', email: 'elena@clientcorp.com' }],
+        }),
+      });
+      assert.equal(evRes.status, 201);
+      assert.equal(evRes.data.ok, true);
+      assert.ok(evRes.data.eventId, 'Expected created eventId');
+      assert.equal(evRes.data.suggestedEvent?.createdEventId, evRes.data.eventId);
+
+      // 3. Thread detail returns persisted aiSuggestedEvent
+      const thrRes = await apiJson<{ thread: { aiSuggestedEvent: { createdEventId?: string } | null } }>(
+        baseUrl,
+        '/api/threads/thr-client-contract'
+      );
+      assert.equal(thrRes.status, 200);
+      assert.equal(thrRes.data.thread.aiSuggestedEvent?.createdEventId, evRes.data.eventId);
+
+      // 4. Dismiss clears aiSuggestedEvent cleanly
+      const disRes = await apiJson<{ ok: boolean }>(
+        baseUrl,
+        '/api/threads/thr-client-contract/dismiss-suggested-event',
+        { method: 'POST' }
+      );
+      assert.equal(disRes.status, 200);
+      const thrAfter = await apiJson<{ thread: { aiSuggestedEvent: unknown } }>(
+        baseUrl,
+        '/api/threads/thr-client-contract'
+      );
+      assert.equal(thrAfter.data.thread.aiSuggestedEvent, null);
+
+      return `Instant Event created (${evRes.data.provider}, .ics attached) & persisted/dismissed cleanly`;
+    });
   } finally {
     serverProc.kill('SIGTERM');
     await smtp.close();
@@ -1147,7 +1209,7 @@ async function run() {
 
   const passed = results.filter((r) => r.pass).length;
   console.log(`\n==================================================`);
-  console.log(`  Tiiny Mail White-Collar E2E Suite: ${passed}/${results.length} PASSED`);
+  console.log(`  Daily Mail White-Collar E2E Suite: ${passed}/${results.length} PASSED`);
   console.log(`==================================================`);
 
   if (passed !== results.length) {

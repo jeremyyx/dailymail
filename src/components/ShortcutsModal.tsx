@@ -8,29 +8,39 @@ interface Props {
 
 const GROUPS: Array<{ title: string; items: Array<{ keys: string[]; label: string }> }> = [
   {
-    title: 'Navigation',
+    title: 'Command & Navigation',
     items: [
-      { keys: ['J', 'K'], label: 'Next / previous conversation' },
-      { keys: ['⌘', 'K'], label: 'Ask Inbox (AI search & Q&A)' },
+      { keys: ['⌘', 'K'], label: 'Command Palette & Ask AI (Tab to switch)' },
+      { keys: ['J', 'K'], label: 'Next / previous conversation (0ms cached)' },
+      { keys: ['G', 'I'], label: 'Go to Inbox' },
+      { keys: ['G', 'T'], label: 'Go to Today briefing' },
+      { keys: ['G', 'X'], label: 'Go to Expenses & Invoices' },
+      { keys: ['G', 'D'], label: 'Go to Drafts' },
+      { keys: ['G', 'S'], label: 'Go to Snoozed' },
       { keys: ['?'], label: 'Show / hide keyboard shortcuts' },
-      { keys: ['Esc'], label: 'Close modal or popover' },
+      { keys: ['Esc'], label: 'Close palette, modal, or popover' },
     ],
   },
   {
-    title: 'Actions',
+    title: 'Instant Actions (0ms Optimistic)',
     items: [
-      { keys: ['C'], label: 'Compose new email' },
-      { keys: ['E'], label: 'Archive conversation' },
+      { keys: ['E'], label: 'Archive & auto-advance to next email' },
+      { keys: ['S'], label: 'Star / unstar conversation' },
+      { keys: ['U'], label: 'Mark unread / read' },
       { keys: ['H'], label: 'Snooze conversation' },
+      { keys: ['L'], label: 'Add or remove labels' },
+      { keys: ['#'], label: 'Move to Trash & auto-advance' },
+      { keys: ['Z'], label: 'Undo last archive, trash, or snooze' },
     ],
   },
   {
     title: 'Reply & Compose',
     items: [
-      { keys: ['R'], label: 'Reply to sender' },
+      { keys: ['C'], label: 'Compose new email' },
+      { keys: ['R'], label: 'Reply to sender (or edit ready draft)' },
       { keys: ['A'], label: 'Reply all' },
       { keys: ['F'], label: 'Forward conversation' },
-      { keys: ['⌘', 'Enter'], label: 'Send email' },
+      { keys: ['⌘', 'Enter'], label: 'Send email (works directly on ready drafts)' },
       { keys: ['⌘', 'V'], label: 'Paste screenshot directly as attachment' },
     ],
   },

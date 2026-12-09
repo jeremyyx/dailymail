@@ -235,6 +235,126 @@ export async function scanAccountExpenses(
   };
 }
 
+/**
+ * Silently auto-collect reimbursable receipts/invoices for a single newly arrived thread.
+ * Called automatically during background proactive triage so Expenses stays up-to-date without manual clicks.
+ */
+export async function tryAutoCollectThreadExpense(
+  threadId: string,
+  useAi = true
+): Promise<{ detected: boolean }> {
+  const msgs = db
+    .prepare(
+      `SELECT m.* FROM messages m
+       JOIN threads t ON t.id = m.thread_id
+       WHERE m.thread_id = ? AND t.is_trashed = 0 AND t.is_spam = 0 AND m.is_from_me = 0
+       ORDER BY m.sent_at DESC LIMIT 3`
+    )
+    .all(threadId) as unknown as MessageRow[];
+
+  let detected = false;
+  for (const m of msgs) {
+    const existing = db
+      .prepare('SELECT id FROM expenses WHERE message_id = ?')
+      .get(m.id) as { id: string } | undefined;
+    if (existing) continue;
+
+    const atts = db
+      .prepare('SELECT * FROM attachments WHERE message_id = ? AND is_inline = 0 ORDER BY created_at ASC')
+      .all(m.id) as unknown as AttachmentRow[];
+
+    const attNames = atts.map((a) => a.filename).join(' ');
+    const attSummaries = atts.map((a) => a.ai_summary || '').join('\n');
+    const haystack = `${m.subject}\n${m.body_text.slice(0, 3500)}\n${attNames}\n${attSummaries}`;
+
+    if (!RECEIPT_KEYWORDS.test(haystack)) continue;
+    const hasInvoiceAtt = atts.some(
+      (a) => /pdf|image/i.test(a.content_type) || /invoice|receipt|bill|ticket|folio|发票|行程/i.test(a.filename)
+    );
+    if (PROMO_EXCLUSION.test(m.subject) && !hasInvoiceAtt) continue;
+
+    const primaryAtt =
+      atts.find((a) => /pdf/i.test(a.content_type)) ||
+      atts.find((a) => /image/i.test(a.content_type)) ||
+      atts[0] ||
+      null;
+
+    let attAiSummary = primaryAtt?.ai_summary || null;
+    if (useAi && primaryAtt && !attAiSummary) {
+      try {
+        attAiSummary = await analyzeAttachment(primaryAtt.id);
+      } catch {
+        // fallback to heuristic
+      }
+    }
+
+    const enrichedHaystack = `${haystack}\n${attAiSummary || ''}`;
+    let money = extractAmountAndCurrency(enrichedHaystack);
+    let merchant =
+      (m.from_name || m.from_email.split('@')[0] || 'Vendor')
+        .replace(/billing|receipts|no-?reply|support|team/gi, '')
+        .trim() ||
+      m.from_name ||
+      m.from_email;
+    let category = classifyExpenseCategory(`${merchant} ${enrichedHaystack}`);
+    let invoiceNum = extractInvoiceNumber(enrichedHaystack);
+    let expenseDate = (m.sent_at || new Date().toISOString()).slice(0, 10);
+    let notes: string | null = null;
+    let aiVerified = 0;
+
+    if (useAi) {
+      const aiExt = await extractStructuredExpenseWithAi({
+        fromName: m.from_name,
+        fromEmail: m.from_email,
+        subject: m.subject,
+        bodyText: m.body_text,
+        sentAt: m.sent_at,
+        attachmentFilename: primaryAtt?.filename,
+        attachmentSummary: attAiSummary,
+      });
+      if (aiExt) {
+        if (!aiExt.isReimbursable) continue;
+        merchant = aiExt.merchant;
+        category = aiExt.category;
+        money = { amount: aiExt.amount, currency: aiExt.currency };
+        expenseDate = aiExt.expenseDate;
+        invoiceNum = aiExt.invoiceNumber || invoiceNum;
+        notes = aiExt.notes || null;
+        aiVerified = 1;
+      }
+    }
+
+    if (!money && !hasInvoiceAtt) continue;
+
+    db.prepare(
+      `INSERT INTO expenses (
+        id, account_id, thread_id, message_id, merchant, category, amount, currency,
+        expense_date, invoice_number, attachment_id, filename, subject, notes, ai_verified, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'detected', ?)`
+    ).run(
+      `exp-${crypto.randomUUID().slice(0, 12)}`,
+      m.account_id,
+      m.thread_id,
+      m.id,
+      merchant,
+      category,
+      money?.amount ?? 0,
+      money?.currency ?? 'USD',
+      expenseDate,
+      invoiceNum,
+      primaryAtt?.id || null,
+      primaryAtt?.filename || null,
+      m.subject,
+      notes,
+      aiVerified,
+      new Date().toISOString()
+    );
+    detected = true;
+  }
+
+  return { detected };
+}
+
 export function listExpenses(accountId: string, month?: string) {
   const isAll = accountId === 'all';
   const monthFilter = month && /^\d{4}-\d{2}$/.test(month) ? `${month}%` : null;

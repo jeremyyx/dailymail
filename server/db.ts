@@ -298,6 +298,7 @@ ensureColumn('threads', 'is_trashed', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'is_spam', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'unsubscribed', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'remind_if_no_reply_at', 'TEXT');
+ensureColumn('threads', 'ai_suggested_event_json', 'TEXT');
 
 ensureColumn('messages', 'bcc_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('messages', 'list_unsubscribe', 'TEXT');
@@ -308,6 +309,8 @@ ensureColumn('profile', 'undo_send_seconds', 'INTEGER NOT NULL DEFAULT 8');
 ensureColumn('profile', 'auto_sync_interval_sec', 'INTEGER NOT NULL DEFAULT 90');
 ensureColumn('profile', 'desktop_notifications_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('profile', 'internal_domains', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('profile', 'auto_analyze_attachments', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('profile', 'auto_collect_expenses', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('expenses', 'notes', 'TEXT');
 ensureColumn('expenses', 'ai_verified', 'INTEGER NOT NULL DEFAULT 0');
 
@@ -365,6 +368,27 @@ export interface ThreadRow {
   ai_draft: string | null;
   ai_intent_chips_json: string;
   ai_draft_updated_at: string | null;
+  ai_suggested_event_json: string | null;
+}
+
+export interface SuggestedEventSlot {
+  startIso: string;
+  endIso: string;
+  dayLabel: string;
+  timeRange: string;
+}
+
+export interface SuggestedEvent {
+  title: string;
+  durationMin: number;
+  location?: string | null;
+  preferredTimeHint?: string | null;
+  attendees: Array<{ name?: string; email: string }>;
+  proposedSlots: SuggestedEventSlot[];
+  createdEventId?: string | null;
+  createdProvider?: 'google' | 'outlook' | 'local' | null;
+  createdStartIso?: string | null;
+  createdAt?: string | null;
 }
 
 export interface MessageRow {
@@ -469,6 +493,8 @@ export interface ProfileRow {
   auto_sync_interval_sec: number;
   desktop_notifications_enabled: number;
   internal_domains: string;
+  auto_analyze_attachments: number;
+  auto_collect_expenses: number;
   theme: string;
 }
 
@@ -796,6 +822,7 @@ export function serializeThread(row: ThreadRow) {
     aiDraft: row.ai_draft,
     aiIntentChips: safeJsonParse<string[]>(row.ai_intent_chips_json, []),
     aiDraftUpdatedAt: row.ai_draft_updated_at,
+    aiSuggestedEvent: safeJsonParse<SuggestedEvent | null>(row.ai_suggested_event_json, null),
   };
 }
 
@@ -998,6 +1025,8 @@ export function serializeProfile(row: ProfileRow) {
       .split(/[,\s]+/)
       .map((s) => s.trim().toLowerCase().replace(/^@/, ''))
       .filter(Boolean),
+    autoAnalyzeAttachments: row.auto_analyze_attachments !== 0,
+    autoCollectExpenses: row.auto_collect_expenses !== 0,
     theme: row.theme as 'system' | 'light' | 'dark',
   };
 }

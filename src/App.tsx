@@ -24,7 +24,7 @@ import { ScheduledView } from './components/ScheduledView';
 import { ExpensesView } from './components/ExpensesView';
 import { RulesView } from './components/RulesView';
 import { SettingsView } from './components/SettingsView';
-import { AskInboxDrawer } from './components/AskInboxDrawer';
+import { CommandPalette } from './components/CommandPalette';
 import { ConnectModal } from './components/ConnectModal';
 import { ComposeModal } from './components/ComposeModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
@@ -89,6 +89,7 @@ export function App() {
   const [oauthCaps, setOauthCaps] = useState<OAuthCapabilities | null>(null);
 
   const [askOpen, setAskOpen] = useState(false);
+  const [paletteMode, setPaletteMode] = useState<'commands' | 'ask'>('commands');
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectProvider, setConnectProvider] = useState<string | null>('gmail');
   const [connectOAuthSetup, setConnectOAuthSetup] = useState(false);
@@ -98,6 +99,8 @@ export function App() {
 
   const seenThreadIdsRef = useRef<Set<string>>(new Set());
   const seededNotifBaselineRef = useRef<boolean>(false);
+  const lastUndoRef = useRef<{ label: string; run: () => Promise<void> } | null>(null);
+  const prefetchingIdsRef = useRef<Set<string>>(new Set());
 
   const pushToast = useCallback((text: string, actionLabel?: string, onAction?: () => void, durationMs = 5500) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -361,6 +364,30 @@ export function App() {
     },
     [pushToast]
   );
+
+  // Silently prefetch adjacent threads into detail cache so J/K and Archive Auto-Advance render in 0ms
+  useEffect(() => {
+    if (!selectedThreadId || threads.length === 0) return;
+    const idx = threads.findIndex((t) => t.id === selectedThreadId);
+    if (idx < 0) return;
+    const neighbors = [threads[idx + 1]?.id, threads[idx - 1]?.id].filter(Boolean) as string[];
+    const timer = setTimeout(() => {
+      for (const nid of neighbors) {
+        if (threadDetailCacheRef.current.has(nid) || prefetchingIdsRef.current.has(nid)) continue;
+        prefetchingIdsRef.current.add(nid);
+        void api
+          .getThread(nid)
+          .then((res) => {
+            threadDetailCacheRef.current.set(nid, { thread: res.thread, messages: res.messages });
+          })
+          .catch(() => {})
+          .finally(() => {
+            prefetchingIdsRef.current.delete(nid);
+          });
+      }
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [selectedThreadId, threads]);
 
   // Keep latest state in a ref so background status pollers don't re-fire on every tab/thread click
   const latestQueryRef = useRef({
@@ -648,111 +675,286 @@ export function App() {
     else threadDetailCacheRef.current.clear();
   }, []);
 
+  /**
+   * 0ms Optimistic removal + Superhuman Auto-Advance to next thread.
+   * Returns a rollback function in case the background API call fails.
+   */
+  const optimisticallyRemoveAndAdvance = useCallback(
+    (threadId: string, kind: 'archive' | 'trash' | 'spam' | 'snooze') => {
+      const prevThreads = threads;
+      const prevCounts = counts;
+      const prevSelectedId = selectedThreadId;
+      const prevSelectedThread = selectedThread;
+      const prevSelectedMessages = selectedMessages;
+
+      const idx = prevThreads.findIndex((t) => t.id === threadId);
+      const removed = idx >= 0 ? prevThreads[idx] : selectedThread;
+      const nextList = prevThreads.filter((t) => t.id !== threadId);
+
+      // 0ms list + count update
+      setThreads(nextList);
+      if (removed) {
+        setCounts((c) => {
+          const next = { ...c };
+          if (removed.isUnread) next.unread = Math.max(0, next.unread - 1);
+          if (!removed.isArchived && !removed.isTrashed && !removed.isSpam && !removed.snoozedUntil) {
+            next.all = Math.max(0, next.all - 1);
+            if (removed.aiCategory === 'priority') next.priority = Math.max(0, next.priority - 1);
+            if (removed.aiCategory === 'waiting') next.waiting = Math.max(0, next.waiting - 1);
+            if (removed.aiCategory === 'fyi') next.fyi = Math.max(0, next.fyi - 1);
+            if (removed.aiCategory === 'digest') next.digest = Math.max(0, next.digest - 1);
+          }
+          if (kind === 'trash') next.trash = next.trash + 1;
+          if (kind === 'spam') next.spam = next.spam + 1;
+          if (kind === 'snooze') next.snoozed = next.snoozed + 1;
+          return next;
+        });
+      }
+
+      // Auto-Advance to next thread immediately (0ms via neighbor prefetch cache!)
+      if (selectedThreadId === threadId) {
+        const nextTarget = nextList[idx] || nextList[idx - 1] || null;
+        if (nextTarget) {
+          void openThreadDetail(nextTarget.id);
+        } else {
+          setSelectedThreadId(null);
+          setSelectedThread(null);
+          setSelectedMessages([]);
+        }
+      }
+
+      return () => {
+        setThreads(prevThreads);
+        setCounts(prevCounts);
+        setSelectedThreadId(prevSelectedId);
+        setSelectedThread(prevSelectedThread);
+        setSelectedMessages(prevSelectedMessages);
+      };
+    },
+    [threads, counts, selectedThreadId, selectedThread, selectedMessages, openThreadDetail]
+  );
+
+  const handleToggleStar = useCallback(
+    async (threadId: string) => {
+      const target = threads.find((t) => t.id === threadId) || (selectedThread?.id === threadId ? selectedThread : null);
+      if (!target) return;
+      const nextStarred = !target.isStarred;
+      const patch = (t: MailThread) => (t.id === threadId ? { ...t, isStarred: nextStarred } : t);
+      setThreads((prev) => prev.map(patch));
+      setSelectedThread((prev) => (prev && prev.id === threadId ? { ...prev, isStarred: nextStarred } : prev));
+      setCounts((c) => ({ ...c, starred: Math.max(0, c.starred + (nextStarred ? 1 : -1)) }));
+      const cached = threadDetailCacheRef.current.get(threadId);
+      if (cached) threadDetailCacheRef.current.set(threadId, { ...cached, thread: { ...cached.thread, isStarred: nextStarred } });
+      try {
+        await api.updateThread(threadId, { isStarred: nextStarred });
+        threadsCacheRef.current.clear();
+      } catch {
+        setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, isStarred: !nextStarred } : t)));
+        setSelectedThread((prev) => (prev && prev.id === threadId ? { ...prev, isStarred: !nextStarred } : prev));
+        setCounts((c) => ({ ...c, starred: Math.max(0, c.starred + (nextStarred ? -1 : 1)) }));
+        pushToast('Failed to update star');
+      }
+    },
+    [threads, selectedThread, pushToast]
+  );
+
+  const handleToggleUnread = useCallback(
+    async (threadId: string) => {
+      const target = threads.find((t) => t.id === threadId) || (selectedThread?.id === threadId ? selectedThread : null);
+      if (!target) return;
+      const nextUnread = !target.isUnread;
+      setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, isUnread: nextUnread } : t)));
+      setSelectedThread((prev) => (prev && prev.id === threadId ? { ...prev, isUnread: nextUnread } : prev));
+      setCounts((c) => ({ ...c, unread: Math.max(0, c.unread + (nextUnread ? 1 : -1)) }));
+      const cached = threadDetailCacheRef.current.get(threadId);
+      if (cached) threadDetailCacheRef.current.set(threadId, { ...cached, thread: { ...cached.thread, isUnread: nextUnread } });
+      try {
+        await api.updateThread(threadId, { isUnread: nextUnread });
+        threadsCacheRef.current.clear();
+        pushToast(nextUnread ? 'Marked unread' : 'Marked read');
+      } catch {
+        setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, isUnread: !nextUnread } : t)));
+        setSelectedThread((prev) => (prev && prev.id === threadId ? { ...prev, isUnread: !nextUnread } : prev));
+        setCounts((c) => ({ ...c, unread: Math.max(0, c.unread + (nextUnread ? -1 : 1)) }));
+        pushToast('Failed to update read status');
+      }
+    },
+    [threads, selectedThread, pushToast]
+  );
+
   const handleArchive = useCallback(
     async (threadId: string) => {
       const target = threads.find((t) => t.id === threadId) || selectedThread;
       const nextArchived = target ? !target.isArchived : true;
-      await api.updateThread(threadId, { isArchived: nextArchived, isUnread: false });
-      invalidateCaches(threadId);
-      if (activeAccountId) {
-        await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
-        if (activeNav === 'today') void loadBriefing(activeAccountId, true);
+      const rollback = nextArchived ? optimisticallyRemoveAndAdvance(threadId, 'archive') : null;
+
+      const undoAction = async () => {
+        await api.updateThread(threadId, { isArchived: false });
+        invalidateCaches(threadId);
+        if (activeAccountId) {
+          await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
+          void openThreadDetail(threadId);
+        }
+        pushToast('Restored conversation to inbox');
+      };
+
+      if (nextArchived) {
+        lastUndoRef.current = { label: 'archive', run: undoAction };
+        pushToast('Conversation archived · Z to undo', 'Undo', () => {
+          lastUndoRef.current = null;
+          void undoAction();
+        });
       }
-      if (selectedThreadId === threadId && nextArchived) {
-        setSelectedThreadId(null);
-        setSelectedThread(null);
-        setSelectedMessages([]);
+
+      try {
+        await api.updateThread(threadId, { isArchived: nextArchived, isUnread: false });
+        invalidateCaches(threadId);
+        if (activeAccountId) {
+          void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
+          if (activeNav === 'today') void loadBriefing(activeAccountId, true);
+        }
+        if (!nextArchived) {
+          pushToast('Moved back to inbox');
+        }
+      } catch (err) {
+        rollback?.();
+        pushToast(err instanceof Error ? err.message : 'Archive failed');
       }
-      pushToast(
-        nextArchived ? 'Conversation archived' : 'Moved back to inbox',
-        nextArchived ? 'Undo' : undefined,
-        nextArchived
-          ? () => {
-              void api.updateThread(threadId, { isArchived: false }).then(() => {
-                invalidateCaches(threadId);
-                if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
-              });
-            }
-          : undefined
-      );
     },
-    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, activeNav, selectedThreadId, loadThreads, loadBriefing, pushToast, invalidateCaches]
+    [
+      threads,
+      selectedThread,
+      activeAccountId,
+      currentViewParam,
+      searchQuery,
+      activeNav,
+      loadThreads,
+      loadBriefing,
+      pushToast,
+      invalidateCaches,
+      optimisticallyRemoveAndAdvance,
+      openThreadDetail,
+    ]
   );
 
   const handleTrash = useCallback(
     async (threadId: string) => {
       const target = threads.find((t) => t.id === threadId) || selectedThread;
       const nextTrashed = target ? !target.isTrashed : true;
-      await api.updateThread(threadId, { isTrashed: nextTrashed, isUnread: false });
-      invalidateCaches(threadId);
-      if (activeAccountId) await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
-      if (selectedThreadId === threadId) {
-        setSelectedThreadId(null);
-        setSelectedThread(null);
-        setSelectedMessages([]);
+      const rollback = nextTrashed ? optimisticallyRemoveAndAdvance(threadId, 'trash') : null;
+
+      const undoAction = async () => {
+        await api.updateThread(threadId, { isTrashed: false });
+        invalidateCaches(threadId);
+        if (activeAccountId) {
+          await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
+          void openThreadDetail(threadId);
+        }
+        pushToast('Restored from Trash');
+      };
+
+      if (nextTrashed) {
+        lastUndoRef.current = { label: 'trash', run: undoAction };
+        pushToast('Moved to Trash · Z to undo', 'Undo', () => {
+          lastUndoRef.current = null;
+          void undoAction();
+        });
       }
-      pushToast(
-        nextTrashed ? 'Moved to Trash' : 'Restored to inbox',
-        nextTrashed ? 'Undo' : undefined,
-        nextTrashed
-          ? () => {
-              void api.updateThread(threadId, { isTrashed: false }).then(() => {
-                invalidateCaches(threadId);
-                if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
-              });
-            }
-          : undefined
-      );
+
+      try {
+        await api.updateThread(threadId, { isTrashed: nextTrashed, isUnread: false });
+        invalidateCaches(threadId);
+        if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
+        if (!nextTrashed) pushToast('Restored to inbox');
+      } catch (err) {
+        rollback?.();
+        pushToast(err instanceof Error ? err.message : 'Move to Trash failed');
+      }
     },
-    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, pushToast, invalidateCaches]
+    [
+      threads,
+      selectedThread,
+      activeAccountId,
+      currentViewParam,
+      searchQuery,
+      loadThreads,
+      pushToast,
+      invalidateCaches,
+      optimisticallyRemoveAndAdvance,
+      openThreadDetail,
+    ]
   );
 
   const handleSpam = useCallback(
     async (threadId: string) => {
       const target = threads.find((t) => t.id === threadId) || selectedThread;
       const nextSpam = target ? !target.isSpam : true;
-      await api.updateThread(threadId, { isSpam: nextSpam, isUnread: false });
-      invalidateCaches(threadId);
-      if (activeAccountId) await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
-      if (selectedThreadId === threadId) {
-        setSelectedThreadId(null);
-        setSelectedThread(null);
-        setSelectedMessages([]);
+      const rollback = nextSpam ? optimisticallyRemoveAndAdvance(threadId, 'spam') : null;
+
+      try {
+        await api.updateThread(threadId, { isSpam: nextSpam, isUnread: false });
+        invalidateCaches(threadId);
+        if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
+        pushToast(nextSpam ? 'Reported as spam' : 'Moved out of spam');
+      } catch (err) {
+        rollback?.();
+        pushToast(err instanceof Error ? err.message : 'Spam update failed');
       }
-      pushToast(nextSpam ? 'Reported as spam' : 'Moved out of spam');
     },
-    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, pushToast, invalidateCaches]
+    [threads, selectedThread, activeAccountId, currentViewParam, searchQuery, loadThreads, pushToast, invalidateCaches, optimisticallyRemoveAndAdvance]
   );
 
   const handleSnooze = useCallback(
     async (threadId: string, snoozedUntil: string | null) => {
-      await api.snoozeThread(threadId, snoozedUntil);
-      invalidateCaches(threadId);
-      if (activeAccountId) {
-        await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
-        if (activeNav === 'today') void loadBriefing(activeAccountId, true);
+      const rollback = snoozedUntil ? optimisticallyRemoveAndAdvance(threadId, 'snooze') : null;
+
+      const undoAction = async () => {
+        await api.snoozeThread(threadId, null);
+        invalidateCaches(threadId);
+        if (activeAccountId) {
+          await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
+          void openThreadDetail(threadId);
+        }
+        pushToast('Snooze cancelled');
+      };
+
+      if (snoozedUntil) {
+        lastUndoRef.current = { label: 'snooze', run: undoAction };
+        pushToast(
+          `Snoozed until ${new Date(snoozedUntil).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })} · Z to undo`,
+          'Undo',
+          () => {
+            lastUndoRef.current = null;
+            void undoAction();
+          }
+        );
       }
-      if (selectedThreadId === threadId && snoozedUntil) {
-        setSelectedThreadId(null);
-        setSelectedThread(null);
-        setSelectedMessages([]);
+
+      try {
+        await api.snoozeThread(threadId, snoozedUntil);
+        invalidateCaches(threadId);
+        if (activeAccountId) {
+          void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
+          if (activeNav === 'today') void loadBriefing(activeAccountId, true);
+        }
+        if (!snoozedUntil) pushToast('Moved back to inbox');
+      } catch (err) {
+        rollback?.();
+        pushToast(err instanceof Error ? err.message : 'Snooze failed');
       }
-      pushToast(
-        snoozedUntil
-          ? `Snoozed until ${new Date(snoozedUntil).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`
-          : 'Moved back to inbox',
-        snoozedUntil ? 'Undo' : undefined,
-        snoozedUntil
-          ? () => {
-              void api.snoozeThread(threadId, null).then(() => {
-                invalidateCaches(threadId);
-                if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
-              });
-            }
-          : undefined
-      );
     },
-    [activeAccountId, currentViewParam, searchQuery, activeNav, selectedThreadId, loadThreads, loadBriefing, pushToast, invalidateCaches]
+    [
+      activeAccountId,
+      currentViewParam,
+      searchQuery,
+      activeNav,
+      loadThreads,
+      loadBriefing,
+      pushToast,
+      invalidateCaches,
+      optimisticallyRemoveAndAdvance,
+      openThreadDetail,
+    ]
   );
 
   const handleBulkArchive = async (ids: string[]) => {
@@ -837,23 +1039,81 @@ export function App() {
     }
   };
 
-  // Global keyboard shortcuts
+  // Global Superhuman keyboard shortcuts + G-chord navigation
   useEffect(() => {
+    let gChordActive = false;
+    let gChordTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearGChord = () => {
+      gChordActive = false;
+      if (gChordTimer) {
+        clearTimeout(gChordTimer);
+        gChordTimer = null;
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setPaletteMode('commands');
         setAskOpen((v) => !v);
         return;
       }
       if (e.key === 'Escape') {
+        clearGChord();
         setAskOpen(false);
         setConnectOpen(false);
         setComposeOpen(false);
         setShortcutsOpen(false);
         return;
       }
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const lower = e.key.toLowerCase();
+
+      // Handle G + <key> navigation chord
+      if (gChordActive) {
+        clearGChord();
+        if (lower === 'i') {
+          e.preventDefault();
+          setActiveNav('inbox');
+          return;
+        }
+        if (lower === 't') {
+          e.preventDefault();
+          setActiveNav('today');
+          return;
+        }
+        if (lower === 'x') {
+          e.preventDefault();
+          setActiveNav('expenses');
+          return;
+        }
+        if (lower === 'd') {
+          e.preventDefault();
+          setActiveNav('drafts');
+          return;
+        }
+        if (lower === 's') {
+          e.preventDefault();
+          setActiveNav('snoozed');
+          return;
+        }
+        if (lower === 'r') {
+          e.preventDefault();
+          setActiveNav('rules');
+          return;
+        }
+      }
+
+      if (lower === 'g') {
+        gChordActive = true;
+        gChordTimer = setTimeout(clearGChord, 850);
+        return;
+      }
 
       if (e.key === '?') {
         e.preventDefault();
@@ -861,28 +1121,61 @@ export function App() {
         return;
       }
 
-      if (e.key.toLowerCase() === 'c' && activeAccountId) {
+      if (lower === 'z' && lastUndoRef.current) {
+        e.preventDefault();
+        const pending = lastUndoRef.current;
+        lastUndoRef.current = null;
+        void pending.run();
+        return;
+      }
+
+      if (lower === 'c' && activeAccountId) {
         e.preventDefault();
         setComposeOpen(true);
-      } else if ((activeNav === 'inbox' || activeNav === 'drafts' || activeNav === 'snoozed') && threads.length > 0) {
+        return;
+      }
+
+      if ((activeNav === 'inbox' || activeNav === 'drafts' || activeNav === 'snoozed') && threads.length > 0) {
         const idx = threads.findIndex((t) => t.id === selectedThreadId);
-        if (e.key.toLowerCase() === 'j') {
+        if (lower === 'j') {
           e.preventDefault();
           const next = threads[Math.min(threads.length - 1, idx + 1)] || threads[0];
           if (next) void openThreadDetail(next.id);
-        } else if (e.key.toLowerCase() === 'k') {
+        } else if (lower === 'k') {
           e.preventDefault();
           const prev = threads[Math.max(0, idx - 1)] || threads[0];
           if (prev) void openThreadDetail(prev.id);
-        } else if (e.key.toLowerCase() === 'e' && selectedThreadId) {
+        } else if (lower === 'e' && selectedThreadId) {
           e.preventDefault();
           void handleArchive(selectedThreadId);
+        } else if (lower === 's' && selectedThreadId) {
+          e.preventDefault();
+          void handleToggleStar(selectedThreadId);
+        } else if (lower === 'u' && selectedThreadId) {
+          e.preventDefault();
+          void handleToggleUnread(selectedThreadId);
+        } else if (e.key === '#' && selectedThreadId) {
+          e.preventDefault();
+          void handleTrash(selectedThreadId);
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeAccountId, activeNav, threads, selectedThreadId, openThreadDetail, handleArchive]);
+    return () => {
+      clearGChord();
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [
+    activeAccountId,
+    activeNav,
+    threads,
+    selectedThreadId,
+    openThreadDetail,
+    handleArchive,
+    handleToggleStar,
+    handleToggleUnread,
+    handleTrash,
+  ]);
 
   const activeAccount =
     activeAccountId === 'all' ? accounts[0] || null : accounts.find((a) => a.id === activeAccountId) || null;
@@ -1046,7 +1339,10 @@ export function App() {
         }}
         onOpenConnect={() => openConnectFor(null)}
         onOpenCompose={() => setComposeOpen(true)}
-        onOpenAsk={() => setAskOpen(true)}
+        onOpenAsk={() => {
+          setPaletteMode('commands');
+          setAskOpen(true);
+        }}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onSync={handleSync}
         syncing={syncing}
@@ -1067,7 +1363,10 @@ export function App() {
             onRunOrganize={handleRunOrganize}
             onOpenThread={handleJumpToThread}
             onArchiveDigests={handleBulkArchive}
-            onOpenAsk={() => setAskOpen(true)}
+            onOpenAsk={() => {
+              setPaletteMode('ask');
+              setAskOpen(true);
+            }}
             onOpenInbox={() => {
               setActiveNav('inbox');
               setInboxSplit('all');
@@ -1198,11 +1497,36 @@ export function App() {
         )}
       </main>
 
-      <AskInboxDrawer
+      <CommandPalette
         open={askOpen}
+        initialMode={paletteMode}
         accountId={activeAccountId}
+        threads={threads}
+        selectedThread={selectedThread}
+        theme={profile?.theme || 'light'}
         onClose={() => setAskOpen(false)}
         onOpenThread={handleJumpToThread}
+        onSelectNav={(nav) => {
+          setActiveLabelId(null);
+          setActiveNav(nav);
+        }}
+        onSelectSplit={(s) => {
+          setActiveLabelId(null);
+          setInboxSplit(s);
+        }}
+        onCompose={() => setComposeOpen(true)}
+        onSync={() => void handleSync()}
+        onOrganize={() => void handleRunOrganize(false)}
+        onArchive={(tid) => void handleArchive(tid)}
+        onTrash={(tid) => void handleTrash(tid)}
+        onToggleStar={(tid) => void handleToggleStar(tid)}
+        onToggleUnread={(tid) => void handleToggleUnread(tid)}
+        onSnooze={(tid, iso) => void handleSnooze(tid, iso)}
+        onToggleTheme={() => {
+          const nextTheme = profile?.theme === 'dark' ? 'light' : 'dark';
+          void api.updateProfile({ theme: nextTheme }).then((r) => setProfile(r.profile));
+        }}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
       />
 
       <ConnectModal

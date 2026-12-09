@@ -176,11 +176,11 @@ export const Sidebar: React.FC<Props> = ({
             padding: collapsed ? 0 : '0 10px',
             color: 'var(--text-secondary)',
           }}
-          title="Ask your inbox (Cmd+K)"
+          title="Command Palette & Ask AI (Cmd+K)"
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <Search size={14} strokeWidth={1.9} style={{ color: 'var(--icon-secondary)' }} />
-            {!collapsed && <span style={{ color: 'var(--text-primary)' }}>Ask Inbox</span>}
+            {!collapsed && <span style={{ color: 'var(--text-primary)' }}>Command &amp; Ask</span>}
           </span>
           {!collapsed && (
             <kbd

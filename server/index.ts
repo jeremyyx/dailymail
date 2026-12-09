@@ -77,6 +77,7 @@ import {
 import {
   addLocalCalendarEvent,
   computeFreeSlots,
+  createInstantCalendarEvent,
   ensureOAuthCalendarSource,
   listCalendarSources,
   normalizeIcsFeedUrl,
@@ -1680,6 +1681,8 @@ app.patch('/api/profile', (req, res) => {
     autoSyncIntervalSec,
     desktopNotificationsEnabled,
     internalDomains,
+    autoAnalyzeAttachments,
+    autoCollectExpenses,
     theme,
   } = req.body || {};
 
@@ -1712,6 +1715,8 @@ app.patch('/api/profile', (req, res) => {
         auto_sync_interval_sec = COALESCE(?, auto_sync_interval_sec),
         desktop_notifications_enabled = COALESCE(?, desktop_notifications_enabled),
         internal_domains = COALESCE(?, internal_domains),
+        auto_analyze_attachments = COALESCE(?, auto_analyze_attachments),
+        auto_collect_expenses = COALESCE(?, auto_collect_expenses),
         theme = COALESCE(?, theme)
     WHERE id = 'default'
   `).run(
@@ -1728,6 +1733,8 @@ app.patch('/api/profile', (req, res) => {
     autoSyncIntervalSec !== undefined ? Number(autoSyncIntervalSec) : null,
     desktopNotificationsEnabled !== undefined ? (desktopNotificationsEnabled ? 1 : 0) : null,
     internalDomainsStr,
+    autoAnalyzeAttachments !== undefined ? (autoAnalyzeAttachments ? 1 : 0) : null,
+    autoCollectExpenses !== undefined ? (autoCollectExpenses ? 1 : 0) : null,
     theme !== undefined ? String(theme) : null
   );
 
@@ -1929,6 +1936,34 @@ app.post('/api/calendar/events', (req, res) => {
     meetingUrl: meetingUrl ? String(meetingUrl) : undefined,
   });
   res.status(201).json({ event });
+});
+
+app.post('/api/calendar/instant-event', async (req, res) => {
+  try {
+    const { threadId, accountId, title, startIso, endIso, location, description, attendees } = req.body || {};
+    if (!accountId || !title || !startIso || !endIso) {
+      res.status(400).json({ error: 'accountId, title, startIso, and endIso are required' });
+      return;
+    }
+    const result = await createInstantCalendarEvent({
+      threadId: threadId ? String(threadId) : null,
+      accountId: String(accountId),
+      title: String(title),
+      startIso: String(startIso),
+      endIso: String(endIso),
+      location: location ? String(location) : null,
+      description: description ? String(description) : null,
+      attendees: Array.isArray(attendees) ? attendees : [],
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create calendar event' });
+  }
+});
+
+app.post('/api/threads/:id/dismiss-suggested-event', (req, res) => {
+  db.prepare('UPDATE threads SET ai_suggested_event_json = NULL WHERE id = ?').run(req.params.id);
+  res.json({ ok: true });
 });
 
 app.post('/api/calendar/create-invite', (req, res) => {

@@ -4,12 +4,14 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
+  FileSearch,
   Globe,
   KeyRound,
   Mail,
   Moon,
   PenLine,
   Plus,
+  Receipt,
   RefreshCw,
   Server,
   Shield,
@@ -361,6 +363,50 @@ export const SettingsView: React.FC<Props> = ({
                 onClick={() => saveProfile({ autoTriageEnabled: !form.autoTriageEnabled }, true)}
                 role="switch"
                 aria-checked={form.autoTriageEnabled}
+              >
+                <span className="tiiny-switch-thumb" />
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  <FileSearch size={17} />
+                </span>
+                <div>
+                  <div style={{ font: 'var(--Body2)' }}>Auto-analyze key attachments</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Silently summarize PDFs, contracts &amp; receipt photos as mail arrives
+                  </div>
+                </div>
+              </div>
+              <button
+                className={`tiiny-switch ${form.autoAnalyzeAttachments ? 'on' : ''}`}
+                onClick={() => saveProfile({ autoAnalyzeAttachments: !form.autoAnalyzeAttachments }, true)}
+                role="switch"
+                aria-checked={form.autoAnalyzeAttachments}
+              >
+                <span className="tiiny-switch-thumb" />
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-row-left">
+                <span className="setting-row-icon">
+                  <Receipt size={17} />
+                </span>
+                <div>
+                  <div style={{ font: 'var(--Body2)' }}>Auto-collect receipts &amp; invoices</div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                    Automatically file incoming travel, ride &amp; SaaS bills into Expenses
+                  </div>
+                </div>
+              </div>
+              <button
+                className={`tiiny-switch ${form.autoCollectExpenses ? 'on' : ''}`}
+                onClick={() => saveProfile({ autoCollectExpenses: !form.autoCollectExpenses }, true)}
+                role="switch"
+                aria-checked={form.autoCollectExpenses}
               >
                 <span className="tiiny-switch-thumb" />
               </button>
@@ -941,7 +987,7 @@ export const SettingsView: React.FC<Props> = ({
                   />
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8 }}>
                   <div>
                     <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>
                       API Key {aiCfg?.hasApiKey ? `(${aiCfg.apiKeyPreview})` : '(optional)'}
@@ -961,6 +1007,13 @@ export const SettingsView: React.FC<Props> = ({
                     {aiModelsList.length > 0 ? (
                       <select
                         className="input input-compact"
+                        style={{
+                          width: '100%',
+                          height: 32,
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                        }}
                         value={aiModel}
                         onChange={(e) => setAiModel(e.target.value)}
                       >

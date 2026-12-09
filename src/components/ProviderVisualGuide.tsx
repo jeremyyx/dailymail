@@ -872,9 +872,19 @@ export const ProviderVisualGuide: React.FC<Props> = ({ providerId, gmailMode, re
           }}
           onClick={() => openInNewTab(current.actionUrl!)}
         >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <ExternalLink size={14} />
-            <span>{current.actionLabel}</span>
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 8,
+              minWidth: 0,
+              overflow: 'hidden',
+            }}
+          >
+            <ExternalLink size={14} style={{ flexShrink: 0 }} />
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {current.actionLabel}
+            </span>
           </span>
           <span
             style={{
@@ -884,6 +894,8 @@ export const ProviderVisualGuide: React.FC<Props> = ({ providerId, gmailMode, re
               display: 'inline-flex',
               alignItems: 'center',
               gap: 3,
+              flexShrink: 0,
+              whiteSpace: 'nowrap',
             }}
           >
             New tab

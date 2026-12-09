@@ -426,15 +426,32 @@ export const InboxView: React.FC<Props> = ({
             ) : !threadsReady ? null : threads.length === 0 ? (
               <div
                 style={{
-                  padding: '48px 20px',
+                  padding: '52px 24px',
                   textAlign: 'center',
                   color: 'var(--text-tertiary)',
                   display: 'flex',
                   flexDirection: 'column',
-                  gap: 6,
+                  alignItems: 'center',
+                  gap: 10,
                 }}
               >
-                <div style={{ font: 'var(--Title2-regular)', color: 'var(--text-secondary)' }}>
+                {!searchQuery && !filterHasAttachment && !filterUnreadOnly && mode === 'inbox' && (
+                  <div
+                    style={{
+                      width: 38,
+                      height: 38,
+                      borderRadius: 99,
+                      background: 'var(--green-10)',
+                      color: 'var(--state-success)',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Check size={18} strokeWidth={2.5} />
+                  </div>
+                )}
+                <div style={{ font: 'var(--Title2-Emphasized)', color: 'var(--text-primary)' }}>
                   {searchQuery || filterHasAttachment || filterUnreadOnly
                     ? 'No matching emails'
                     : mode === 'drafts'
@@ -442,14 +459,42 @@ export const InboxView: React.FC<Props> = ({
                       : mode === 'snoozed'
                         ? 'No snoozed emails'
                         : split === 'all'
-                          ? 'Your inbox is empty'
-                          : `All clear in ${split}`}
+                          ? 'Inbox Zero'
+                          : `All clear in ${split === 'fyi' ? 'FYI' : split.charAt(0).toUpperCase() + split.slice(1)}`}
                 </div>
-                <div style={{ font: 'var(--Label-regular)' }}>
+                <div style={{ font: 'var(--Label-regular)', maxWidth: 260, lineHeight: '18px' }}>
                   {searchQuery
-                    ? 'Try a different keyword or use Ask Inbox (⌘K).'
-                    : 'Your personal AI keeps this space quiet.'}
+                    ? 'Try a different keyword or press ⌘K to search & ask AI.'
+                    : 'Nothing left to triage here. Enjoy the quiet.'}
                 </div>
+                {!searchQuery && !filterHasAttachment && !filterUnreadOnly && mode === 'inbox' && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 6, marginTop: 4 }}>
+                    {(
+                      [
+                        { id: 'priority' as InboxSplit, label: 'Priority', count: counts.priority },
+                        { id: 'waiting' as InboxSplit, label: 'Waiting', count: counts.waiting },
+                        { id: 'fyi' as InboxSplit, label: 'FYI', count: counts.fyi },
+                        { id: 'digest' as InboxSplit, label: 'Digests', count: counts.digest },
+                        { id: 'all' as InboxSplit, label: 'All', count: counts.all },
+                      ] as const
+                    )
+                      .filter((s) => s.id !== split && s.count > 0)
+                      .slice(0, 3)
+                      .map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          className="chip-btn"
+                          style={{ height: 26, fontSize: 11.5 }}
+                          onClick={() => onSelectSplit(s.id)}
+                        >
+                          <span>
+                            Jump to {s.label} ({s.count})
+                          </span>
+                        </button>
+                      ))}
+                  </div>
+                )}
               </div>
             ) : (
               threads.map((t) => {
@@ -567,6 +612,7 @@ export const InboxView: React.FC<Props> = ({
                       Boolean(t.otpCode) ||
                       t.labels.length > 0 ||
                       t.aiDraft ||
+                      Boolean(t.aiSuggestedEvent && !t.aiSuggestedEvent.createdEventId) ||
                       t.aiUrgency === 'high' ||
                       t.aiDates.length > 0 ||
                       t.snoozedUntil) && (
@@ -613,6 +659,12 @@ export const InboxView: React.FC<Props> = ({
                           <span className="pill pill-green" style={{ height: 18, fontSize: 11 }}>
                             <FileEdit size={10} />
                             Draft ready
+                          </span>
+                        )}
+                        {t.aiSuggestedEvent && !t.aiSuggestedEvent.createdEventId && (
+                          <span className="pill pill-blue" style={{ height: 18, fontSize: 11 }}>
+                            <Calendar size={10} />
+                            Instant event
                           </span>
                         )}
                         {t.snoozedUntil && (

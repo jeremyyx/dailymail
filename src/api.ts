@@ -21,6 +21,7 @@ import type {
   ReplySnippet,
   ScheduledSend,
   SenderPreference,
+  SuggestedEvent,
   ThreadCounts,
   ThreadLabel,
 } from './types';
@@ -464,6 +465,32 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  createInstantEvent: (payload: {
+    threadId?: string | null;
+    accountId: string;
+    title: string;
+    startIso: string;
+    endIso: string;
+    location?: string | null;
+    description?: string | null;
+    attendees?: Array<{ name?: string; email: string }>;
+  }) =>
+    request<{
+      ok: boolean;
+      provider: 'google' | 'outlook' | 'local';
+      eventId: string | null;
+      fallbackReason: string | null;
+      attachment: MailAttachment | null;
+      suggestedEvent: SuggestedEvent | null;
+      freeSlots: FreeSlot[];
+    }>('/api/calendar/instant-event', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  dismissSuggestedEvent: (threadId: string) =>
+    request<{ ok: boolean }>(`/api/threads/${threadId}/dismiss-suggested-event`, { method: 'POST' }),
 
   // Expenses / Invoices
   getExpenses: (accountId = 'all', month?: string) => {

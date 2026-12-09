@@ -118,6 +118,26 @@ export interface CalendarInvite {
   rsvpStatus?: 'accepted' | 'tentative' | 'declined' | 'pending';
 }
 
+export interface SuggestedEventSlot {
+  startIso: string;
+  endIso: string;
+  dayLabel: string;
+  timeRange: string;
+}
+
+export interface SuggestedEvent {
+  title: string;
+  durationMin: number;
+  location?: string | null;
+  preferredTimeHint?: string | null;
+  attendees: Array<{ name?: string; email: string }>;
+  proposedSlots: SuggestedEventSlot[];
+  createdEventId?: string | null;
+  createdProvider?: 'google' | 'outlook' | 'local' | null;
+  createdStartIso?: string | null;
+  createdAt?: string | null;
+}
+
 export interface MailThread {
   id: string;
   accountId: string;
@@ -153,6 +173,7 @@ export interface MailThread {
   aiDraft: string | null;
   aiIntentChips: string[];
   aiDraftUpdatedAt: string | null;
+  aiSuggestedEvent: SuggestedEvent | null;
 }
 
 export interface MailMessage {
@@ -264,6 +285,8 @@ export interface PersonalProfile {
   autoSyncIntervalSec: number;
   desktopNotificationsEnabled: boolean;
   internalDomains: string[];
+  autoAnalyzeAttachments: boolean;
+  autoCollectExpenses: boolean;
   theme: 'system' | 'light' | 'dark';
 }
 

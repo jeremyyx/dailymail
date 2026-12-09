@@ -561,10 +561,84 @@ export const ComposerPanel: React.FC<Props> = ({
     }
   };
 
+  // Quick Cmd+Enter send when a proactive AI draft is ready in the docked preview bar
+  useEffect(() => {
+    if (expanded || !draft.trim() || sending) return;
+    const onQuickSend = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        void executeSend();
+      }
+    };
+    window.addEventListener('keydown', onQuickSend);
+    return () => window.removeEventListener('keydown', onQuickSend);
+  });
+
   // Compact docked bar when minimized
   if (!expanded) {
+    const hasReadyDraft = Boolean(draft.trim());
     return (
       <div className="composer-card" style={{ boxShadow: 'var(--shadow-composer-lift)' }}>
+        {hasReadyDraft && (
+          <div
+            style={{
+              padding: '10px 14px 8px 14px',
+              borderBottom: '1px solid var(--border-subtle)',
+              background: 'var(--fill-bg)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span className="pill pill-green" style={{ height: 19, fontSize: 11 }}>
+                  Draft ready
+                </span>
+                <span style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                  Prepared for {recipientLabel} · Press ⌘Enter to send or R to edit
+                </span>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 22, height: 22 }}
+                onClick={handleDiscard}
+                title="Dismiss draft"
+                aria-label="Dismiss draft"
+              >
+                <X size={12} />
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setExpanded(true);
+                setTimeout(() => textareaRef.current?.focus(), 40);
+              }}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                padding: 0,
+                textAlign: 'left',
+                cursor: 'pointer',
+                font: 'var(--Body2)',
+                color: 'var(--text-primary)',
+                display: '-webkit-box',
+                WebkitLineClamp: 2,
+                WebkitBoxOrient: 'vertical',
+                overflow: 'hidden',
+                lineHeight: '19px',
+              }}
+            >
+              {draft.trim()}
+            </button>
+          </div>
+        )}
         <div
           style={{
             padding: '8px 12px',
@@ -582,7 +656,7 @@ export const ComposerPanel: React.FC<Props> = ({
               setTimeout(() => textareaRef.current?.focus(), 40);
             }}
             style={{
-              flex: '1 1 180px',
+              flex: '1 1 160px',
               minWidth: 0,
               display: 'flex',
               alignItems: 'center',
@@ -596,13 +670,9 @@ export const ComposerPanel: React.FC<Props> = ({
           >
             <Reply size={14} style={{ color: 'var(--icon-secondary)', flexShrink: 0 }} />
             <span style={{ font: 'var(--Title2-regular)', color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
-              {draft ? 'Continue draft' : `Reply to ${recipientLabel}`}
+              {hasReadyDraft ? 'Edit draft' : `Reply to ${recipientLabel}`}
             </span>
-            {draft ? (
-              <span className="pill pill-green" style={{ height: 18, fontSize: 11 }}>
-                Draft saved
-              </span>
-            ) : (
+            {!hasReadyDraft && (
               <span
                 style={{
                   font: 'var(--Label-regular)',
@@ -623,7 +693,7 @@ export const ComposerPanel: React.FC<Props> = ({
               className="btn btn-ghost btn-xs"
               style={{ height: 28 }}
               onClick={() => switchMode('replyAll')}
-              title="Reply all"
+              title="Reply all (A)"
             >
               <ReplyAll size={13} />
               <span>Reply all</span>
@@ -633,21 +703,35 @@ export const ComposerPanel: React.FC<Props> = ({
               className="btn btn-ghost btn-xs"
               style={{ height: 28 }}
               onClick={() => switchMode('forward')}
-              title="Forward"
+              title="Forward (F)"
             >
               <Forward size={13} />
               <span>Forward</span>
             </button>
-            <button
-              type="button"
-              className="btn btn-solid btn-xs"
-              style={{ height: 28, padding: '0 12px', borderRadius: 'var(--radius-10)' }}
-              onClick={() => handleGenerate({})}
-              disabled={generating}
-            >
-              <PenLine size={12} />
-              <span>{generating ? 'Drafting…' : 'Draft with AI'}</span>
-            </button>
+            {hasReadyDraft ? (
+              <button
+                type="button"
+                className="btn btn-solid btn-xs"
+                style={{ height: 28, padding: '0 12px', borderRadius: 'var(--radius-10)' }}
+                onClick={() => void executeSend()}
+                disabled={sending}
+                title="Send ready draft (⌘Enter)"
+              >
+                <Send size={12} />
+                <span>{sending ? 'Sending…' : 'Send'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-solid btn-xs"
+                style={{ height: 28, padding: '0 12px', borderRadius: 'var(--radius-10)' }}
+                onClick={() => handleGenerate({})}
+                disabled={generating}
+              >
+                <PenLine size={12} />
+                <span>{generating ? 'Drafting…' : 'Draft with AI'}</span>
+              </button>
+            )}
             <button
               type="button"
               className="icon-btn"

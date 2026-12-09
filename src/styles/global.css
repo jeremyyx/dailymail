@@ -677,6 +677,15 @@ select:focus-visible,
   }
 }
 
+@media (max-width: 900px) {
+  .sidebar:not(.collapsed) {
+    width: 196px;
+  }
+  .thread-list-col {
+    width: 248px;
+  }
+}
+
 .thread-row {
   padding: 12px 14px;
   border-bottom: 1px solid var(--border-subtle);

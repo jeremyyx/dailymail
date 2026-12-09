@@ -2,15 +2,19 @@ import crypto from 'node:crypto';
 import {
   db,
   safeJsonParse,
+  serializeAttachment,
   serializeCalendarEvent,
   serializeCalendarSource,
   type AccountRow,
   type CalendarEventRow,
   type CalendarSourceRow,
+  type SuggestedEvent,
+  type ThreadRow,
 } from './db.ts';
 import { decryptSecret } from './crypto.ts';
-import { extractMeetingUrl, parseAllIcsEvents, type ParsedCalendarInvite } from './icsParser.ts';
+import { buildIcsMeetingRequest, extractMeetingUrl, parseAllIcsEvents, type ParsedCalendarInvite } from './icsParser.ts';
 import { refreshOAuthAccessToken } from './oauthService.ts';
+import { saveAttachmentBuffer } from './mailService.ts';
 
 export interface FreeSlot {
   startIso: string;
@@ -460,4 +464,181 @@ export function listCalendarSources() {
     .prepare('SELECT * FROM calendar_sources ORDER BY created_at ASC')
     .all() as unknown as CalendarSourceRow[];
   return rows.map(serializeCalendarSource);
+}
+
+/**
+ * Superhuman Go-style Instant Event creator:
+ * Writes directly to Google Calendar / Outlook Calendar when the account has OAuth write scope;
+ * gracefully falls back to Daily Mail local calendar + downloadable/attachable .ics invite.
+ */
+export async function createInstantCalendarEvent(params: {
+  threadId?: string | null;
+  accountId: string;
+  title: string;
+  startIso: string;
+  endIso: string;
+  location?: string | null;
+  description?: string | null;
+  attendees?: Array<{ name?: string; email: string }>;
+}) {
+  const account = db
+    .prepare('SELECT * FROM accounts WHERE id = ?')
+    .get(params.accountId) as unknown as AccountRow | undefined;
+  if (!account) throw new Error('Account not found');
+
+  const title = params.title.trim() || 'Meeting';
+  const startIso = new Date(params.startIso).toISOString();
+  const endIso = new Date(params.endIso).toISOString();
+  const attendees = (params.attendees || []).filter((a) => a.email && a.email.includes('@'));
+
+  let createdProvider: 'google' | 'outlook' | 'local' = 'local';
+  let externalEventId: string | null = null;
+  let fallbackReason: string | null = null;
+
+  if (account.auth_type === 'oauth2' && account.provider === 'gmail') {
+    try {
+      const token = await getValidOAuthToken(account);
+      const resp = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=all', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          summary: title,
+          location: params.location || undefined,
+          description: params.description || undefined,
+          start: { dateTime: startIso },
+          end: { dateTime: endIso },
+          attendees: attendees.map((a) => ({ email: a.email, displayName: a.name || undefined })),
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as { id?: string; hangoutLink?: string };
+        externalEventId = data.id || `gcal-${crypto.randomUUID().slice(0, 8)}`;
+        createdProvider = 'google';
+        const srcId = ensureOAuthCalendarSource(account.id, 'gmail', account.email);
+        addLocalCalendarEvent({
+          summary: title,
+          startIso,
+          endIso,
+          location: params.location || undefined,
+          meetingUrl: data.hangoutLink || undefined,
+          sourceId: srcId,
+        });
+      } else if (resp.status === 403 || resp.status === 401) {
+        fallbackReason = 'Saved locally + .ics ready (reconnect Google OAuth to enable direct calendar write)';
+      } else {
+        fallbackReason = `Saved locally + .ics ready (Google Calendar returned HTTP ${resp.status})`;
+      }
+    } catch {
+      fallbackReason = 'Saved locally + .ics ready (Google Calendar unreachable)';
+    }
+  } else if (account.auth_type === 'oauth2' && account.provider === 'outlook') {
+    try {
+      const token = await getValidOAuthToken(account);
+      const resp = await fetch('https://graph.microsoft.com/v1.0/me/events', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          subject: title,
+          body: params.description ? { contentType: 'Text', content: params.description } : undefined,
+          location: params.location ? { displayName: params.location } : undefined,
+          start: { dateTime: startIso, timeZone: 'UTC' },
+          end: { dateTime: endIso, timeZone: 'UTC' },
+          attendees: attendees.map((a) => ({
+            emailAddress: { address: a.email, name: a.name || a.email },
+            type: 'required',
+          })),
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as { id?: string; onlineMeeting?: { joinUrl?: string } };
+        externalEventId = data.id || `mscal-${crypto.randomUUID().slice(0, 8)}`;
+        createdProvider = 'outlook';
+        const srcId = ensureOAuthCalendarSource(account.id, 'outlook', account.email);
+        addLocalCalendarEvent({
+          summary: title,
+          startIso,
+          endIso,
+          location: params.location || undefined,
+          meetingUrl: data.onlineMeeting?.joinUrl || undefined,
+          sourceId: srcId,
+        });
+      } else if (resp.status === 403 || resp.status === 401) {
+        fallbackReason = 'Saved locally + .ics ready (reconnect Outlook OAuth for direct calendar write)';
+      }
+    } catch {
+      fallbackReason = 'Saved locally + .ics ready';
+    }
+  }
+
+  let localEvent = null;
+  let icsAttachment = null;
+  if (createdProvider === 'local') {
+    localEvent = addLocalCalendarEvent({
+      summary: title,
+      startIso,
+      endIso,
+      location: params.location || undefined,
+    });
+    externalEventId = localEvent.id;
+
+    const icsContent = buildIcsMeetingRequest({
+      summary: title,
+      startIso,
+      endIso,
+      organizerEmail: account.email,
+      organizerName: account.name || account.email,
+      attendees,
+      location: params.location || undefined,
+      description: params.description || undefined,
+    });
+    const savedAtt = saveAttachmentBuffer({
+      accountId: account.id,
+      filename: 'invite.ics',
+      contentType: 'text/calendar; charset=utf-8; method=REQUEST',
+      content: Buffer.from(icsContent, 'utf8'),
+    });
+    icsAttachment = serializeAttachment(savedAtt);
+  }
+
+  let updatedSuggested: SuggestedEvent | null = null;
+  if (params.threadId) {
+    const tRow = db.prepare('SELECT ai_suggested_event_json FROM threads WHERE id = ?').get(params.threadId) as
+      | Pick<ThreadRow, 'ai_suggested_event_json'>
+      | undefined;
+    const prev = safeJsonParse<SuggestedEvent | null>(tRow?.ai_suggested_event_json || null, null);
+    updatedSuggested = {
+      title,
+      durationMin: Math.max(15, Math.round((new Date(endIso).getTime() - new Date(startIso).getTime()) / 60000)),
+      location: params.location || prev?.location || null,
+      preferredTimeHint: prev?.preferredTimeHint || null,
+      attendees: attendees.length > 0 ? attendees : prev?.attendees || [],
+      proposedSlots: prev?.proposedSlots || [],
+      createdEventId: externalEventId,
+      createdProvider,
+      createdStartIso: startIso,
+      createdAt: new Date().toISOString(),
+    };
+    db.prepare('UPDATE threads SET ai_suggested_event_json = ? WHERE id = ?').run(
+      JSON.stringify(updatedSuggested),
+      params.threadId
+    );
+  }
+
+  return {
+    ok: true,
+    provider: createdProvider,
+    eventId: externalEventId,
+    fallbackReason,
+    attachment: icsAttachment,
+    suggestedEvent: updatedSuggested,
+    freeSlots: computeFreeSlots({ daysAhead: 5, durationMin: 30 }).freeSlots,
+  };
 }

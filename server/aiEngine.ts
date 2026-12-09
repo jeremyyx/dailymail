@@ -11,10 +11,12 @@ import {
   type ProfileRow,
   type RuleRow,
   type SenderPreferenceRow,
+  type SuggestedEvent,
   type ThreadRow,
 } from './db.ts';
 import type { ParsedCalendarInvite } from './icsParser.ts';
 import { computeFreeSlots } from './calendarService.ts';
+import { tryAutoCollectThreadExpense } from './expenseService.ts';
 
 interface StoredAiConfigRow {
   id: string;
@@ -476,6 +478,12 @@ interface TriageResult {
   tags: string[];
   intentChips: string[];
   matchedRuleIds: string[];
+  suggestedEvent?: {
+    title: string;
+    durationMin?: number;
+    preferredTimeHint?: string;
+    location?: string;
+  } | null;
 }
 
 export async function triageThread(threadId: string, generateProactiveDraft = true): Promise<ThreadRow> {
@@ -555,7 +563,8 @@ Return JSON with these exact keys:
   "dates": [{"label": "Short event/deadline/bill label", "date": "e.g. Dec 11, 5:00 PM or Dec 18", "type": "deadline" | "event" | "bill" | "travel"}],
   "tags": ["1 or 2 short lowercase tags like client, housing, tax, personal, travel, receipt, newsletter, promo"],
   "intentChips": ["If needsReply is true (or waiting), 3 short specific reply intents under 36 chars each; else []"],
-  "matchedRuleIds": ["array of matching rule ids from Active User Rules, or []"]
+  "matchedRuleIds": ["array of matching rule ids from Active User Rules, or []"],
+  "suggestedEvent": "If the email proposes scheduling a meeting/call/coffee/demo/sync, return {\"title\": \"Short clear meeting title\", \"durationMin\": 30, \"preferredTimeHint\": \"optional hint like Thu 2pm\", \"location\": \"optional Zoom/Meet/office\"}; otherwise null"
 }`;
 
   const raw = await callAi(
@@ -685,6 +694,67 @@ Return JSON with these exact keys:
 
   const oneLineSummary = String(parsed.oneLineSummary || fallback.oneLineSummary).trim().slice(0, 150);
 
+  // Build Instant Event suggestion when scheduling/meeting intent is present (and no .ics invite already exists)
+  const existingSuggested = safeJsonParse<SuggestedEvent | null>(thread.ai_suggested_event_json, null);
+  const hasNativeIcs = messages.some((m) => Boolean(m.calendar_invite_json));
+  let suggestedEvent: SuggestedEvent | null = existingSuggested?.createdEventId ? existingSuggested : null;
+
+  if (!suggestedEvent && !hasNativeIcs && !shouldSpam && !shouldArchive && category !== 'digest') {
+    const rawEv = parsed.suggestedEvent && typeof parsed.suggestedEvent === 'object' ? parsed.suggestedEvent : null;
+    const looksLikeScheduling =
+      Boolean(rawEv?.title) ||
+      (/\b(meet|meeting|call|sync up|catch up|schedule a|availability|coffee|demo|kickoff|times? work|grab time)\b|约时间|约个|开个会|碰一下|有空聊|方便聊|约会议/i.test(
+        `${thread.subject}\n${lastMsg?.body_text?.slice(0, 1200) || ''}`
+      ) &&
+        needsReply);
+
+    if (looksLikeScheduling) {
+      const durationMin = Math.max(15, Math.min(180, Number(rawEv?.durationMin) || 30));
+      const accRow = db.prepare('SELECT email FROM accounts WHERE id = ?').get(thread.account_id) as
+        | { email: string }
+        | undefined;
+      const myEmail = (accRow?.email || '').toLowerCase();
+      const participants = safeJsonParse<Array<{ name: string; email: string }>>(thread.participants_json, []);
+      const attendees = participants
+        .filter((p) => p.email && p.email.toLowerCase() !== myEmail)
+        .slice(0, 6);
+
+      let proposedSlots: SuggestedEvent['proposedSlots'] = [];
+      try {
+        const avail = computeFreeSlots({ daysAhead: 7, durationMin });
+        proposedSlots = avail.freeSlots.slice(0, 3).map((slot) => {
+          const start = new Date(slot.startIso);
+          const end = new Date(Math.min(new Date(slot.endIso).getTime(), start.getTime() + durationMin * 60000));
+          return {
+            startIso: start.toISOString(),
+            endIso: end.toISOString(),
+            dayLabel: slot.dayLabel,
+            timeRange: `${start.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })} – ${end.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`,
+          };
+        });
+      } catch {
+        // fallback empty slots
+      }
+
+      const cleanTitle = (
+        rawEv?.title ||
+        thread.subject.replace(/^(re|fwd?):\s*/i, '').trim() ||
+        'Quick sync'
+      ).slice(0, 80);
+
+      if (proposedSlots.length > 0) {
+        suggestedEvent = {
+          title: cleanTitle,
+          durationMin,
+          location: rawEv?.location ? String(rawEv.location).trim().slice(0, 120) : null,
+          preferredTimeHint: rawEv?.preferredTimeHint ? String(rawEv.preferredTimeHint).trim().slice(0, 80) : null,
+          attendees,
+          proposedSlots,
+        };
+      }
+    }
+  }
+
   db.prepare(`
     UPDATE threads
     SET ai_triaged = 1,
@@ -698,6 +768,7 @@ Return JSON with these exact keys:
         ai_tags_json = ?,
         ai_matched_rules_json = ?,
         ai_intent_chips_json = ?,
+        ai_suggested_event_json = ?,
         is_starred = ?,
         is_archived = ?,
         is_spam = ?
@@ -713,6 +784,7 @@ Return JSON with these exact keys:
     JSON.stringify(tags),
     JSON.stringify(matchedRules),
     JSON.stringify(intentChips),
+    suggestedEvent ? JSON.stringify(suggestedEvent) : null,
     shouldStar ? 1 : 0,
     shouldArchive ? 1 : 0,
     shouldSpam ? 1 : 0,
@@ -724,7 +796,80 @@ Return JSON with these exact keys:
     await generateDraftForThread(threadId);
   }
 
+  // Run secondary proactive enrichment (key attachments + receipt auto-collection) asynchronously
+  // in the background so core triage & Organize progress never block on PDF/Vision calls.
+  if (!shouldSpam) {
+    scheduleBackgroundEnrichment({
+      threadId,
+      subject: thread.subject,
+      category,
+      shouldArchive,
+      autoAnalyzeAttachments: profile.auto_analyze_attachments !== 0,
+      autoCollectExpenses: profile.auto_collect_expenses !== 0,
+    });
+  }
+
   return db.prepare('SELECT * FROM threads WHERE id = ?').get(threadId) as unknown as ThreadRow;
+}
+
+const enrichmentQueue: Array<{
+  threadId: string;
+  subject: string;
+  category: string;
+  shouldArchive: boolean;
+  autoAnalyzeAttachments: boolean;
+  autoCollectExpenses: boolean;
+}> = [];
+let enrichmentWorkerBusy = false;
+
+function scheduleBackgroundEnrichment(task: (typeof enrichmentQueue)[number]) {
+  if (enrichmentQueue.some((t) => t.threadId === task.threadId)) return;
+  enrichmentQueue.push(task);
+  if (enrichmentWorkerBusy) return;
+  enrichmentWorkerBusy = true;
+  void (async () => {
+    try {
+      while (enrichmentQueue.length > 0) {
+        // Yield GPU bandwidth while an active Organize batch is running
+        while (Array.from(organizeJobs.values()).some((j) => j.running)) {
+          await new Promise((r) => setTimeout(r, 400));
+        }
+        const job = enrichmentQueue.shift()!;
+        try {
+          if (job.autoAnalyzeAttachments && !job.shouldArchive) {
+            const unanalyzedAtts = db
+              .prepare(
+                `SELECT id, content_type, filename, size FROM attachments
+                 WHERE thread_id = ? AND is_inline = 0 AND ai_summary IS NULL AND size <= 5242880
+                 ORDER BY created_at ASC LIMIT 2`
+              )
+              .all(job.threadId) as Array<{ id: string; content_type: string; filename: string; size: number }>;
+
+            for (const att of unanalyzedAtts) {
+              const isAnalyzable =
+                /pdf|image\/(png|jpeg|jpg|webp)|text\/(plain|csv|markdown)/i.test(att.content_type) ||
+                /\.(pdf|png|jpe?g|webp|txt|csv|md)$/i.test(att.filename);
+              if (
+                isAnalyzable &&
+                (job.category === 'priority' ||
+                  /invoice|receipt|bill|contract|quote|folio|发票|合同|报价/i.test(`${job.subject} ${att.filename}`))
+              ) {
+                await analyzeAttachment(att.id).catch(() => {});
+              }
+            }
+          }
+
+          if (job.autoCollectExpenses) {
+            await tryAutoCollectThreadExpense(job.threadId, true).catch(() => {});
+          }
+        } catch {
+          // non-fatal background enrichment
+        }
+      }
+    } finally {
+      enrichmentWorkerBusy = false;
+    }
+  })();
 }
 
 export async function generateDraftForThread(

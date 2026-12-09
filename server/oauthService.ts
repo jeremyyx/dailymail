@@ -131,7 +131,7 @@ export function buildOAuthAuthorizeUrl(provider: OAuthProvider, callbackUrl: str
         'profile',
         'https://www.googleapis.com/auth/gmail.modify',
         'https://www.googleapis.com/auth/gmail.send',
-        'https://www.googleapis.com/auth/calendar.readonly',
+        'https://www.googleapis.com/auth/calendar.events',
       ].join(' '),
       access_type: 'offline',
       prompt: 'consent',
@@ -144,7 +144,7 @@ export function buildOAuthAuthorizeUrl(provider: OAuthProvider, callbackUrl: str
     client_id: creds.clientId,
     redirect_uri: callbackUrl,
     response_type: 'code',
-    scope: ['openid', 'email', 'profile', 'offline_access', 'User.Read', 'Mail.ReadWrite', 'Mail.Send', 'Calendars.Read'].join(' '),
+    scope: ['openid', 'email', 'profile', 'offline_access', 'User.Read', 'Mail.ReadWrite', 'Mail.Send', 'Calendars.ReadWrite'].join(' '),
     prompt: 'select_account',
     state,
   });
@@ -296,7 +296,7 @@ export async function refreshOAuthAccessToken(
       client_secret: creds.clientSecret,
       refresh_token: refreshToken,
       grant_type: 'refresh_token',
-      scope: 'openid email profile offline_access User.Read Mail.ReadWrite Mail.Send Calendars.Read',
+      scope: 'openid email profile offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite',
     }),
   });
   const data = (await res.json()) as {

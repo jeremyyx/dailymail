@@ -26,6 +26,7 @@ import {
   Trash2,
   UserCheck,
   Video,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
 import type { ActionItem, MailAttachment, MailMessage, MailThread, ThreadLabel } from '../types';
@@ -127,6 +128,8 @@ export const ThreadDetail: React.FC<Props> = ({
   const [unsubscribing, setUnsubscribing] = useState(false);
   const [analyzingAttId, setAnalyzingAttId] = useState<string | null>(null);
   const [rsvpBusy, setRsvpBusy] = useState<string | null>(null);
+  const [selectedSlotIdx, setSelectedSlotIdx] = useState(0);
+  const [creatingEvent, setCreatingEvent] = useState(false);
   const [composerMode, setComposerMode] = useState<ComposerMode>('reply');
   const [modeNonce, setModeNonce] = useState(0);
   const topBarRef = useRef<HTMLDivElement>(null);
@@ -137,6 +140,7 @@ export const ThreadDetail: React.FC<Props> = ({
     setSenderMenuOpen(false);
     setLabelsOpen(false);
     setCopiedOtp(false);
+    setSelectedSlotIdx(0);
   }, [thread?.id]);
 
   useEffect(() => {
@@ -154,6 +158,11 @@ export const ThreadDetail: React.FC<Props> = ({
         setSnoozeOpen((v) => !v);
         setSenderMenuOpen(false);
         setLabelsOpen(false);
+      } else if (e.key.toLowerCase() === 'l' && !e.metaKey && !e.ctrlKey && !e.altKey && thread) {
+        e.preventDefault();
+        setLabelsOpen((v) => !v);
+        setSnoozeOpen(false);
+        setSenderMenuOpen(false);
       }
     };
     const onPointerDown = (e: MouseEvent) => {
@@ -846,6 +855,182 @@ export const ThreadDetail: React.FC<Props> = ({
                       Matched rule: {thread.aiMatchedRules.map((r) => r.ruleName).join(', ')}
                     </div>
                   )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Proactive Instant Event Card (detected meeting/scheduling intent) */}
+          {thread.aiSuggestedEvent && (
+            <div
+              style={{
+                background: thread.aiSuggestedEvent.createdEventId ? 'var(--green-10)' : 'var(--fill-control-surface)',
+                border: `1px solid ${thread.aiSuggestedEvent.createdEventId ? 'rgba(18, 183, 106, 0.25)' : 'var(--border-default)'}`,
+                borderRadius: 'var(--radius-16)',
+                padding: '12px 16px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                  <span
+                    style={{
+                      width: 28,
+                      height: 28,
+                      borderRadius: 'var(--radius-8)',
+                      background: thread.aiSuggestedEvent.createdEventId ? 'var(--state-success)' : 'var(--blue-05)',
+                      color: thread.aiSuggestedEvent.createdEventId ? '#fff' : 'var(--state-info)',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {thread.aiSuggestedEvent.createdEventId ? <Check size={14} strokeWidth={2.5} /> : <Calendar size={14} />}
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span style={{ font: 'var(--Title2-Emphasized)', color: 'var(--text-primary)' }}>
+                        {thread.aiSuggestedEvent.title}
+                      </span>
+                      <span className="pill pill-neutral" style={{ height: 18, fontSize: 10.5 }}>
+                        {thread.aiSuggestedEvent.durationMin}m
+                      </span>
+                      <span
+                        className={`pill ${thread.aiSuggestedEvent.createdEventId ? 'pill-green' : 'pill-blue'}`}
+                        style={{ height: 18, fontSize: 10.5 }}
+                      >
+                        {thread.aiSuggestedEvent.createdEventId
+                          ? thread.aiSuggestedEvent.createdProvider === 'google'
+                            ? 'Added to Google Calendar'
+                            : thread.aiSuggestedEvent.createdProvider === 'outlook'
+                              ? 'Added to Outlook Calendar'
+                              : 'Added to Daily Mail Calendar'
+                          : 'Instant Event'}
+                      </span>
+                    </div>
+                    <div style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)', marginTop: 2 }}>
+                      {thread.aiSuggestedEvent.attendees.length > 0
+                        ? `With ${thread.aiSuggestedEvent.attendees.map((a) => a.name || a.email).join(', ')}`
+                        : 'Suggested from email scheduling intent'}
+                      {thread.aiSuggestedEvent.preferredTimeHint
+                        ? ` · Mentioned: ${thread.aiSuggestedEvent.preferredTimeHint}`
+                        : ''}
+                    </div>
+                  </div>
+                </div>
+
+                {!thread.aiSuggestedEvent.createdEventId && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 24, height: 24 }}
+                    title="Dismiss suggested event"
+                    onClick={async () => {
+                      await api.dismissSuggestedEvent(thread.id).catch(() => {});
+                      onUpdateThread({ ...thread, aiSuggestedEvent: null });
+                    }}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+
+              {!thread.aiSuggestedEvent.createdEventId && thread.aiSuggestedEvent.proposedSlots.length > 0 && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {thread.aiSuggestedEvent.proposedSlots.map((slot, idx) => {
+                      const active = selectedSlotIdx === idx;
+                      return (
+                        <button
+                          key={slot.startIso}
+                          type="button"
+                          onClick={() => setSelectedSlotIdx(idx)}
+                          className={`chip-btn ${active ? 'emphasis' : ''}`}
+                          style={{
+                            height: 26,
+                            fontSize: 11.5,
+                            fontWeight: active ? 600 : 500,
+                            border: active ? '1.5px solid var(--state-info)' : undefined,
+                          }}
+                        >
+                          <Clock size={11} />
+                          <span>
+                            {slot.dayLabel} · {slot.timeRange}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn btn-solid btn-xs"
+                    style={{ height: 28, padding: '0 12px', flexShrink: 0 }}
+                    disabled={creatingEvent}
+                    onClick={async () => {
+                      const ev = thread.aiSuggestedEvent;
+                      if (!ev) return;
+                      const slot = ev.proposedSlots[Math.min(selectedSlotIdx, ev.proposedSlots.length - 1)];
+                      if (!slot) return;
+                      setCreatingEvent(true);
+                      try {
+                        const res = await api.createInstantEvent({
+                          threadId: thread.id,
+                          accountId: thread.accountId,
+                          title: ev.title,
+                          startIso: slot.startIso,
+                          endIso: slot.endIso,
+                          location: ev.location || undefined,
+                          attendees: ev.attendees,
+                        });
+                        if (res.suggestedEvent) {
+                          onUpdateThread({ ...thread, aiSuggestedEvent: res.suggestedEvent });
+                        }
+                        if (res.provider === 'google') {
+                          onToast(`Created "${ev.title}" on Google Calendar & invited attendees`);
+                        } else if (res.provider === 'outlook') {
+                          onToast(`Created "${ev.title}" on Outlook Calendar & invited attendees`);
+                        } else {
+                          onToast(res.fallbackReason || `Added "${ev.title}" to Daily Mail Calendar`);
+                        }
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : 'Could not create calendar event');
+                      } finally {
+                        setCreatingEvent(false);
+                      }
+                    }}
+                  >
+                    <Calendar size={12} />
+                    <span>{creatingEvent ? 'Creating…' : 'Create event'}</span>
+                  </button>
+                </div>
+              )}
+
+              {thread.aiSuggestedEvent.createdEventId && thread.aiSuggestedEvent.createdStartIso && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--state-success)' }}>
+                    Scheduled for{' '}
+                    {new Date(thread.aiSuggestedEvent.createdStartIso).toLocaleString('en-US', {
+                      weekday: 'short',
+                      month: 'short',
+                      day: 'numeric',
+                      hour: 'numeric',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-xs"
+                    onClick={() => {
+                      setComposerMode('reply');
+                      setModeNonce((n) => n + 1);
+                    }}
+                  >
+                    <span>Confirm in reply</span>
+                  </button>
                 </div>
               )}
             </div>
