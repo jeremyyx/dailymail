@@ -259,38 +259,76 @@ app.post('/api/accounts', async (req, res) => {
       }
     }
 
-    const id = `acc-${crypto.randomUUID().slice(0, 12)}`;
+    const normalizedEmail = email.trim().toLowerCase();
+    const resolvedProvider = provider || detectProviderByEmail(email).id;
     const now = new Date().toISOString();
     const displayName = (name || email.split('@')[0]).trim();
     const encrypted = encryptSecret({ password: password || '' });
 
-    db.prepare(`
-      INSERT INTO accounts (
-        id, name, email, provider, auth_type,
-        imap_host, imap_port, imap_secure,
-        smtp_host, smtp_port, smtp_secure,
-        username, encrypted_secret,
-        sync_days, sync_limit, two_way_sync,
-        sync_status, is_active, created_at
-      ) VALUES (?, ?, ?, ?, 'password', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', 1, ?)
-    `).run(
-      id,
-      displayName,
-      email.trim().toLowerCase(),
-      provider || detectProviderByEmail(email).id,
-      imapHost.trim(),
-      Number(imapPort || 993),
-      imapSecure !== false ? 1 : 0,
-      smtpHost.trim(),
-      Number(smtpPort || 465),
-      smtpSecure !== false ? 1 : 0,
-      (username || email).trim(),
-      encrypted,
-      Number(syncDays || 30),
-      Number(syncLimit || 50),
-      twoWaySync ? 1 : 0,
-      now
-    );
+    const existingAcc =
+      resolvedProvider !== 'demo'
+        ? (db
+            .prepare('SELECT id FROM accounts WHERE email = ? AND provider = ? LIMIT 1')
+            .get(normalizedEmail, resolvedProvider) as { id: string } | undefined)
+        : undefined;
+
+    let id: string;
+    if (existingAcc) {
+      id = existingAcc.id;
+      db.prepare(`
+        UPDATE accounts
+        SET name = ?, auth_type = 'password',
+            imap_host = ?, imap_port = ?, imap_secure = ?,
+            smtp_host = ?, smtp_port = ?, smtp_secure = ?,
+            username = ?, encrypted_secret = ?,
+            sync_days = ?, sync_limit = ?, two_way_sync = ?,
+            sync_status = 'idle', sync_error = NULL
+        WHERE id = ?
+      `).run(
+        displayName,
+        imapHost.trim(),
+        Number(imapPort || 993),
+        imapSecure !== false ? 1 : 0,
+        smtpHost.trim(),
+        Number(smtpPort || 465),
+        smtpSecure !== false ? 1 : 0,
+        (username || email).trim(),
+        encrypted,
+        Number(syncDays || 30),
+        Number(syncLimit || 50),
+        twoWaySync ? 1 : 0,
+        id
+      );
+    } else {
+      id = `acc-${crypto.randomUUID().slice(0, 12)}`;
+      db.prepare(`
+        INSERT INTO accounts (
+          id, name, email, provider, auth_type,
+          imap_host, imap_port, imap_secure,
+          smtp_host, smtp_port, smtp_secure,
+          username, encrypted_secret,
+          sync_days, sync_limit, two_way_sync,
+          sync_status, is_active, created_at
+        ) VALUES (?, ?, ?, ?, 'password', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', 1, ?)
+      `).run(
+        id,
+        displayName,
+        normalizedEmail,
+        resolvedProvider,
+        imapHost.trim(),
+        Number(imapPort || 993),
+        imapSecure !== false ? 1 : 0,
+        smtpHost.trim(),
+        Number(smtpPort || 465),
+        smtpSecure !== false ? 1 : 0,
+        (username || email).trim(),
+        encrypted,
+        Number(syncDays || 30),
+        Number(syncLimit || 50),
+        twoWaySync ? 1 : 0,
+        now
+      );
+    }
 
     const row = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as unknown as AccountRow;
 

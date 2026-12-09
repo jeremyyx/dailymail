@@ -38,7 +38,7 @@ interface Props {
   profile: PersonalProfile | null;
   onProfileUpdated: (p: PersonalProfile) => void;
   onAccountsChanged: () => void;
-  onOpenConnect: (provider?: string) => void;
+  onOpenConnect: (provider?: string, oauthSetup?: boolean) => void;
   onToast: (msg: string) => void;
 }
 
@@ -260,7 +260,7 @@ export const SettingsView: React.FC<Props> = ({
                       </div>
                     </div>
                   </div>
-                  <button className="btn btn-outline btn-xs" onClick={() => onOpenConnect(prov)}>
+                  <button className="btn btn-outline btn-xs" onClick={() => onOpenConnect(prov, true)}>
                     {info?.configured ? 'Manage' : 'Configure'}
                   </button>
                 </div>
@@ -617,7 +617,7 @@ export const SettingsView: React.FC<Props> = ({
               accounts={accounts}
               calendarSources={calendarSources}
               oauth={oauth}
-              onJumpToOAuthConfig={(provider) => onOpenConnect(provider)}
+              onJumpToOAuthConfig={(provider) => onOpenConnect(provider, true)}
               onCalendarUpdated={loadAuxLists}
               onToast={onToast}
             />

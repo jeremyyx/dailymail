@@ -91,6 +91,7 @@ export function App() {
   const [askOpen, setAskOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectProvider, setConnectProvider] = useState<string | null>('gmail');
+  const [connectOAuthSetup, setConnectOAuthSetup] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -540,8 +541,9 @@ export function App() {
     [activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, loadBriefing, loadRules, pushToast]
   );
 
-  const openConnectFor = (provider: string | null = null) => {
+  const openConnectFor = (provider: string | null = null, oauthSetup = false) => {
     setConnectProvider(provider);
+    setConnectOAuthSetup(oauthSetup);
     setConnectOpen(true);
   };
 
@@ -980,6 +982,7 @@ export function App() {
         <ConnectModal
           open={connectOpen}
           initialProvider={connectProvider}
+          initialOAuthSetup={connectOAuthSetup}
           onClose={() => {
             setConnectOpen(false);
             void api.getOAuthConfig().then(setOauthCaps).catch(() => {});
@@ -1189,7 +1192,7 @@ export function App() {
             profile={profile}
             onProfileUpdated={setProfile}
             onAccountsChanged={() => void loadAccounts()}
-            onOpenConnect={(prov) => openConnectFor(prov || null)}
+            onOpenConnect={(prov, oauthSetup) => openConnectFor(prov || null, Boolean(oauthSetup))}
             onToast={pushToast}
           />
         )}
@@ -1205,6 +1208,7 @@ export function App() {
       <ConnectModal
         open={connectOpen}
         initialProvider={connectProvider}
+        initialOAuthSetup={connectOAuthSetup}
         onClose={() => {
           setConnectOpen(false);
           void api.getOAuthConfig().then(setOauthCaps).catch(() => {});

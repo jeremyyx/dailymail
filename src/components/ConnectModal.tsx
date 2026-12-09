@@ -19,6 +19,7 @@ import { ProviderVisualGuide } from './ProviderVisualGuide';
 interface Props {
   open: boolean;
   initialProvider?: string | null; // null => start on Step 1 provider picker
+  initialOAuthSetup?: boolean; // true => jump straight into 1-Click OAuth tab & setup form
   onClose: () => void;
   onConnected: (account: MailAccount) => void;
   onToast: (msg: string) => void;
@@ -39,6 +40,7 @@ const PROVIDER_SUBTITLES: Record<string, string> = {
 export const ConnectModal: React.FC<Props> = ({
   open,
   initialProvider,
+  initialOAuthSetup,
   onClose,
   onConnected,
   onToast,
@@ -73,7 +75,11 @@ export const ConnectModal: React.FC<Props> = ({
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const applyPreset = (p: ProviderPreset, oauthCaps?: OAuthCapabilities | null) => {
+  const applyPreset = (
+    p: ProviderPreset,
+    oauthCaps?: OAuthCapabilities | null,
+    forceOAuthSetup = false
+  ) => {
     setSelectedId(p.id);
     setImapHost(p.imapHost);
     setImapPort(p.imapPort);
@@ -85,21 +91,26 @@ export const ConnectModal: React.FC<Props> = ({
     setTestResult(null);
     const caps = oauthCaps ?? oauth;
     if (p.id === 'gmail') {
-      setShowOAuthSetup(false);
-      setGmailMode(caps?.gmail ? 'oauth' : 'app_password');
+      if (forceOAuthSetup) {
+        setGmailMode('oauth');
+        setShowOAuthSetup(!caps?.gmail);
+      } else {
+        setShowOAuthSetup(false);
+        setGmailMode(caps?.gmail ? 'oauth' : 'app_password');
+      }
     } else if (p.id === 'outlook') {
-      setShowOAuthSetup(!caps?.outlook);
+      setShowOAuthSetup(!caps?.outlook || forceOAuthSetup);
     } else {
       setShowOAuthSetup(false);
     }
   };
 
-  const refreshProviders = async (targetProvider?: string) => {
+  const refreshProviders = async (targetProvider?: string, forceOAuthSetup = false) => {
     const res = await api.getProviders();
     setProviders(res.providers);
     setOauth(res.oauth);
     const chosen = res.providers.find((p) => p.id === (targetProvider || selectedId)) || res.providers[0];
-    if (chosen) applyPreset(chosen, res.oauth);
+    if (chosen) applyPreset(chosen, res.oauth, forceOAuthSetup);
   };
 
   useEffect(() => {
@@ -109,9 +120,9 @@ export const ConnectModal: React.FC<Props> = ({
     setOauthClientId('');
     setOauthClientSecret('');
     setTestResult(null);
-    void refreshProviders(initialProvider || 'gmail');
+    void refreshProviders(initialProvider || 'gmail', Boolean(initialOAuthSetup));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialProvider]);
+  }, [open, initialProvider, initialOAuthSetup]);
 
   const handleEmailBlur = async () => {
     if (!email.includes('@')) return;
