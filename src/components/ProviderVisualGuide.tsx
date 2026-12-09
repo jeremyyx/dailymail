@@ -7,6 +7,7 @@ import {
   ExternalLink,
   KeyRound,
   Lock,
+  PictureInPicture2,
   Server,
   ShieldCheck,
 } from 'lucide-react';
@@ -28,18 +29,195 @@ interface Props {
   onFocusPassword?: () => void;
 }
 
-function openSideBySide(url: string) {
-  const width = 620;
-  const height = 740;
-  const left = Math.max(40, (window.screen?.availWidth || 1440) - width - 40);
-  const top = 60;
-  const win = window.open(
-    url,
-    'tiiny-provider-setup',
-    `width=${width},height=${height},left=${left},top=${top},noopener,noreferrer`
-  );
-  if (!win) {
-    window.open(url, '_blank', 'noopener,noreferrer');
+function openInNewTab(url: string) {
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+function supportsDocumentPiP(): boolean {
+  return typeof window !== 'undefined' && 'documentPictureInPicture' in window;
+}
+
+async function openFloatingGuidePiP(steps: GuideStep[], redirectUri?: string) {
+  const dpip = (window as unknown as {
+    documentPictureInPicture?: {
+      requestWindow: (opts: { width: number; height: number }) => Promise<Window>;
+    };
+  }).documentPictureInPicture;
+  if (!dpip) return false;
+
+  try {
+    const pipWin = await dpip.requestWindow({ width: 390, height: 540 });
+    const doc = pipWin.document;
+    doc.title = 'Daily Mail · Setup Guide';
+
+    const style = doc.createElement('style');
+    style.textContent = `
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 14px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #fafafa;
+        color: #111827;
+        font-size: 13px;
+        line-height: 1.45;
+      }
+      .hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 12px;
+      }
+      .hdr-title { font-weight: 700; font-size: 14px; }
+      .hdr-badge {
+        font-size: 11px;
+        color: #0066cc;
+        background: #eaf4ff;
+        padding: 2px 8px;
+        border-radius: 99px;
+        font-weight: 600;
+      }
+      .card {
+        background: #fff;
+        border: 1px solid #e5e7eb;
+        border-radius: 12px;
+        padding: 11px 12px;
+        margin-bottom: 10px;
+      }
+      .step-top {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+      }
+      .step-top input[type="checkbox"] {
+        margin-top: 3px;
+        accent-color: #111;
+        cursor: pointer;
+      }
+      .step-title { font-weight: 650; font-size: 13px; color: #111; }
+      .step-desc { font-size: 12px; color: #52525b; margin: 4px 0 8px 22px; }
+      .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: 22px; }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        border-radius: 8px;
+        padding: 6px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        text-decoration: none;
+        border: 1px solid #111;
+        background: #111;
+        color: #fff;
+      }
+      .btn:hover { opacity: 0.9; }
+      .btn-outline {
+        background: #fff;
+        color: #111;
+        border-color: #d4d4d8;
+      }
+      .btn-outline:hover { background: #f4f4f5; }
+      .uri-box {
+        margin: 8px 0 0 22px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        background: #f4f4f5;
+        border: 1px solid #e4e4e7;
+        border-radius: 8px;
+        padding: 5px 8px;
+      }
+      .uri-code {
+        flex: 1;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        color: #27272a;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    `;
+    doc.head.appendChild(style);
+
+    const hdr = doc.createElement('div');
+    hdr.className = 'hdr';
+    hdr.innerHTML = `<span class="hdr-title">Daily Mail · Setup Guide</span><span class="hdr-badge">Pinned on top</span>`;
+    doc.body.appendChild(hdr);
+
+    steps.forEach((step, idx) => {
+      const card = doc.createElement('div');
+      card.className = 'card';
+
+      const top = doc.createElement('label');
+      top.className = 'step-top';
+      const cb = doc.createElement('input');
+      cb.type = 'checkbox';
+      const title = doc.createElement('span');
+      title.className = 'step-title';
+      title.textContent = `Step ${idx + 1}. ${step.title}`;
+      cb.addEventListener('change', () => {
+        card.style.opacity = cb.checked ? '0.58' : '1';
+      });
+      top.append(cb, title);
+      card.appendChild(top);
+
+      const desc = doc.createElement('div');
+      desc.className = 'step-desc';
+      desc.textContent = step.description;
+      card.appendChild(desc);
+
+      const actions = doc.createElement('div');
+      actions.className = 'actions';
+      if (step.actionUrl && step.actionLabel) {
+        const a = doc.createElement('a');
+        a.className = 'btn';
+        a.href = step.actionUrl;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = `${step.actionLabel} ↗`;
+        actions.appendChild(a);
+      }
+      if (step.tipLink) {
+        const a2 = doc.createElement('a');
+        a2.className = 'btn btn-outline';
+        a2.href = step.tipLink.url;
+        a2.target = '_blank';
+        a2.rel = 'noopener noreferrer';
+        a2.textContent = `${step.tipLink.label} ↗`;
+        actions.appendChild(a2);
+      }
+      if (actions.childNodes.length > 0) card.appendChild(actions);
+
+      if (redirectUri && step.description.toLowerCase().includes('redirect uri')) {
+        const uriBox = doc.createElement('div');
+        uriBox.className = 'uri-box';
+        const code = doc.createElement('span');
+        code.className = 'uri-code';
+        code.textContent = redirectUri;
+        const copyBtn = doc.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'btn btn-outline';
+        copyBtn.style.padding = '3px 8px';
+        copyBtn.style.fontSize = '11px';
+        copyBtn.textContent = 'Copy URI';
+        copyBtn.addEventListener('click', () => {
+          void pipWin.navigator.clipboard?.writeText(redirectUri).catch(() => {});
+          copyBtn.textContent = 'Copied!';
+          setTimeout(() => {
+            copyBtn.textContent = 'Copy URI';
+          }, 1500);
+        });
+        uriBox.append(code, copyBtn);
+        card.appendChild(uriBox);
+      }
+
+      doc.body.appendChild(card);
+    });
+
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -215,10 +393,15 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
   if (providerId === 'gmail' && gmailMode === 'oauth') {
     return [
       {
-        title: 'Enable Gmail API in Google Cloud',
-        description: 'Open API Library, search "Gmail API", and click Enable.',
+        title: 'Enable Gmail & Calendar APIs',
+        description: 'Open API Library and click Enable on Gmail API, then also enable Google Calendar API so your schedule syncs automatically.',
         actionLabel: 'Open Gmail API Library',
         actionUrl: 'https://console.cloud.google.com/apis/library/gmail.googleapis.com',
+        tip: 'Enabling Google Calendar API lets Daily Mail auto-sync your calendar right after 1-click sign-in.',
+        tipLink: {
+          label: 'Also enable Google Calendar API',
+          url: 'https://console.cloud.google.com/apis/library/calendar-json.googleapis.com',
+        },
         renderVisual: () => (
           <MiniWindow urlBar="console.cloud.google.com/apis/library">
             <HighlightBox>
@@ -614,9 +797,23 @@ export const ProviderVisualGuide: React.FC<Props> = ({ providerId, gmailMode, re
         height: '100%',
       }}
     >
-      {/* Header + Step selector pills */}
+      {/* Header + Pin on top + Step selector pills */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-        <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Visual guide</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Visual guide</span>
+          {supportsDocumentPiP() && (
+            <button
+              type="button"
+              className="btn btn-outline btn-xs"
+              style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+              title="Float all setup steps always-on-top over Google Cloud or Outlook"
+              onClick={() => void openFloatingGuidePiP(steps, redirectUri)}
+            >
+              <PictureInPicture2 size={11} />
+              <span>Pin on top</span>
+            </button>
+          )}
+        </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
           {steps.map((_, i) => (
             <button
@@ -667,7 +864,7 @@ export const ProviderVisualGuide: React.FC<Props> = ({ providerId, gmailMode, re
             padding: '0 14px',
             boxShadow: '0 2px 8px rgba(0, 0, 0, 0.12)',
           }}
-          onClick={() => openSideBySide(current.actionUrl!)}
+          onClick={() => openInNewTab(current.actionUrl!)}
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <ExternalLink size={14} />
@@ -683,7 +880,7 @@ export const ProviderVisualGuide: React.FC<Props> = ({ providerId, gmailMode, re
               gap: 3,
             }}
           >
-            Side window
+            New tab
             <ChevronRight size={12} />
           </span>
         </button>
@@ -712,7 +909,7 @@ export const ProviderVisualGuide: React.FC<Props> = ({ providerId, gmailMode, re
           {current.tipLink && (
             <button
               type="button"
-              onClick={() => openSideBySide(current.tipLink!.url)}
+              onClick={() => openInNewTab(current.tipLink!.url)}
               style={{
                 alignSelf: 'flex-start',
                 border: 'none',

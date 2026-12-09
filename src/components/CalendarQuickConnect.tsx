@@ -87,16 +87,7 @@ const FEED_GUIDES: FeedGuideSpec[] = [
 ];
 
 function openSideWindow(url: string) {
-  const width = 620;
-  const height = 740;
-  const left = Math.max(40, (window.screenX || 0) + window.outerWidth - width - 20);
-  const top = Math.max(40, (window.screenY || 0) + 56);
-  const popup = window.open(
-    url,
-    'dailymail-calendar-setup',
-    `width=${width},height=${height},left=${left},top=${top},noopener,noreferrer`
-  );
-  if (!popup) window.open(url, '_blank', 'noopener,noreferrer');
+  window.open(url, '_blank', 'noopener,noreferrer');
 }
 
 interface Props {
