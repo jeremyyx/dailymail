@@ -1,6 +1,6 @@
 {
   "purpose": "development",
-  "run_id": "dailymail-agentstore-20261209e",
+  "run_id": "dailymail-agentstore-20261209f",
   "execution": {
     "location": "builder",
     "test_daemon_id": "1f197e6d-c1c7-4dbf-b37b-6b3831821119"
@@ -48,7 +48,7 @@
     ]
   },
   "artifact": {
-    "version": "1.0.0-0.5",
+    "version": "1.0.0-0.6",
     "description": "Daily Mail (Tiiny Mail) with ARM64 Docker Compose packaging and the Tiiny local model gateway enabled by default with live model discovery",
     "loading_time": 3
   },

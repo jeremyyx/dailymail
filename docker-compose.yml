@@ -1,6 +1,6 @@
 services:
   app:
-    image: 10.77.61.68:5000/wa-dailymail:1.0.0-0.4
+    image: 10.77.61.68:5000/wa-dailymail:1.0.0-0.5
     container_name: wa-dailymail-app
     restart: unless-stopped
     environment:

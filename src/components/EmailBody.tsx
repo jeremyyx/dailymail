@@ -206,6 +206,9 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
   }, [hasHtml, bodyHtml]);
 
   const srcDoc = useMemo(() => (hasHtml && bodyHtml ? sanitizeEmailHtml(bodyHtml) : ''), [hasHtml, bodyHtml]);
+  // Keep every hook above the HTML early-return below; otherwise switching to
+  // plain text changes the hook count and React throws error #310.
+  const { main, quoted } = useMemo(() => splitQuotedPlainText(bodyText), [bodyText]);
 
   const measureIframe = () => {
     const iframe = iframeRef.current;
@@ -294,7 +297,6 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
     );
   }
 
-  const { main, quoted } = useMemo(() => splitQuotedPlainText(bodyText), [bodyText]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
