@@ -447,7 +447,8 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
       },
       {
         title: 'Create Web Client ID & Import JSON',
-        description: 'Create a Web Application OAuth Client ID, paste the Redirect URI, download JSON, and click "Import Google JSON".',
+        description:
+          'Create a Web Application OAuth Client ID, paste the URI under “Authorized redirect URIs” (NOT JavaScript origins), download JSON, and click “Import JSON”.',
         actionLabel: 'Open Credentials',
         actionUrl: 'https://console.cloud.google.com/apis/credentials',
         renderVisual: () => (

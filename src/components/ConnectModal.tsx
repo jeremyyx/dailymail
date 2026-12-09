@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Calendar,
   Check,
   CheckCircle2,
   Copy,
@@ -26,7 +27,7 @@ interface Props {
 }
 
 const PROVIDER_SUBTITLES: Record<string, string> = {
-  gmail: 'App Password (20s) or 1-Click OAuth',
+  gmail: 'Gmail only (20s) or Gmail + Calendar (OAuth)',
   outlook: '1-Click Microsoft Graph OAuth',
   icloud: 'App-Specific Password · Auto IMAP',
   fastmail: 'App Password · Auto IMAP/SMTP',
@@ -400,26 +401,101 @@ export const ConnectModal: React.FC<Props> = ({
         ) : (
           /* Step 2: Split Guided Connect Workspace (Left: Form | Right: Interactive Visual Guide) */
           <div style={{ overflowY: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
-            {/* Mode switch for Gmail */}
+            {/* Clear 2-option decision cards for Gmail: Email only (App Password) vs Email + Calendar (OAuth) */}
             {selectedId === 'gmail' && (
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                <div className="segment-control">
-                  <button
-                    type="button"
-                    className={`segment-item ${gmailMode === 'app_password' ? 'selected' : ''}`}
-                    onClick={() => setGmailMode('app_password')}
-                  >
-                    Quick Connect (App Password)
-                  </button>
-                  <button
-                    type="button"
-                    className={`segment-item ${gmailMode === 'oauth' ? 'selected' : ''}`}
-                    onClick={() => setGmailMode('oauth')}
-                  >
-                    1-Click Google OAuth
-                  </button>
-                </div>
-                {isOAuthReady && <span className="pill pill-green">1-click ready</span>}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 10 }}>
+                <button
+                  type="button"
+                  onClick={() => setGmailMode('app_password')}
+                  style={{
+                    textAlign: 'left',
+                    padding: '11px 13px',
+                    borderRadius: 'var(--radius-12)',
+                    border:
+                      gmailMode === 'app_password'
+                        ? '1.5px solid var(--fill-primary)'
+                        : '1px solid var(--border-default)',
+                    background:
+                      gmailMode === 'app_password' ? 'var(--fill-control-surface)' : 'var(--fill-bg)',
+                    boxShadow:
+                      gmailMode === 'app_password' ? '0 2px 8px rgba(0, 0, 0, 0.06)' : 'none',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 4,
+                    transition: 'border-color 120ms, background 120ms',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        font: 'var(--Body2)',
+                        fontWeight: 600,
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <Mail size={14} />
+                      <span>Gmail only</span>
+                    </span>
+                    <span className="pill pill-neutral" style={{ height: 19, fontSize: 10.5 }}>
+                      Fastest · 20s
+                    </span>
+                  </div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)', lineHeight: '16px' }}>
+                    Recommended if you only need email — use a 16-char App Password.
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setGmailMode('oauth')}
+                  style={{
+                    textAlign: 'left',
+                    padding: '11px 13px',
+                    borderRadius: 'var(--radius-12)',
+                    border:
+                      gmailMode === 'oauth'
+                        ? '1.5px solid var(--fill-primary)'
+                        : '1px solid var(--border-default)',
+                    background:
+                      gmailMode === 'oauth' ? 'var(--fill-control-surface)' : 'var(--fill-bg)',
+                    boxShadow:
+                      gmailMode === 'oauth' ? '0 2px 8px rgba(0, 0, 0, 0.06)' : 'none',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 4,
+                    transition: 'border-color 120ms, background 120ms',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        font: 'var(--Body2)',
+                        fontWeight: 600,
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <Calendar size={14} />
+                      <span>Gmail + Calendar</span>
+                    </span>
+                    <span
+                      className={`pill ${isOAuthReady ? 'pill-green' : 'pill-blue'}`}
+                      style={{ height: 19, fontSize: 10.5 }}
+                    >
+                      {isOAuthReady ? '1-click ready' : 'Google OAuth'}
+                    </span>
+                  </div>
+                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)', lineHeight: '16px' }}>
+                    Connect mail &amp; Google Calendar together for AI meeting scheduling.
+                  </div>
+                </button>
               </div>
             )}
 
@@ -446,7 +522,9 @@ export const ConnectModal: React.FC<Props> = ({
                               {selectedId === 'gmail' ? 'Sign in with Google' : 'Sign in with Microsoft'}
                             </div>
                             <div style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>
-                              Syncs natively over HTTPS. No passwords stored.
+                              {selectedId === 'gmail'
+                                ? 'Syncs Gmail & Google Calendar natively over HTTPS. No passwords stored.'
+                                : 'Syncs Outlook Mail & Calendar natively over HTTPS. No passwords stored.'}
                             </div>
                           </div>
                           <span className="pill pill-green">Ready</span>
