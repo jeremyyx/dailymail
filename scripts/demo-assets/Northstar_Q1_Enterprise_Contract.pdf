@@ -1,0 +1,79 @@
+%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >> endobj
+4 0 obj << /Length 2198 >>
+stream
+BT
+54 750 Td
+/F2 15 Tf (CONFIDENTIAL ENTERPRISE RETAINER & LOCAL AI AGREEMENT) Tj
+0 -17 Td
+/F1 10 Tf (Contract ID: NS-2026-1208  |  Effective Date: December 8, 2026) Tj
+0 -17 Td
+/F1 10 Tf (Parties: Northstar Labs Inc. \(Client\) & Tiiny AI Inc. \(Provider\)) Tj
+0 -17 Td
+/F1 10 Tf ( ) Tj
+0 -18 Td
+/F2 11 Tf (1. SCOPE & LOCAL DEPLOYMENT DELIVERABLES) Tj
+0 -17 Td
+/F1 10 Tf (Provider will deliver 50 Enterprise Seats of Tiiny Mail paired with 2 Tiiny Local AI) Tj
+0 -17 Td
+/F1 10 Tf (Inference Nodes deployed inside Client's private office network \(zero cloud egress\).) Tj
+0 -17 Td
+/F1 10 Tf ( ) Tj
+0 -18 Td
+/F2 11 Tf (2. COMMERCIAL TERMS & SIGNATURE DEADLINE) Tj
+0 -17 Td
+/F1 10 Tf (Total Contract Value: $18,500.00 USD \(includes $1,500 early-signing partner discount\).) Tj
+0 -17 Td
+/F1 10 Tf (Payment Schedule: 50% deposit \($9,250.00\) upon signing; remaining $9,250.00 due Net-15) Tj
+0 -17 Td
+/F1 10 Tf (following production go-live. Signature Deadline: December 12, 2026 at 5:00 PM PT.) Tj
+0 -17 Td
+/F1 10 Tf ( ) Tj
+0 -18 Td
+/F2 11 Tf (3. STRICT DATA PRIVACY & ZERO CLOUD RETENTION) Tj
+0 -17 Td
+/F1 10 Tf (All email indexing, PDF contract extraction, and Vision image analysis must execute) Tj
+0 -17 Td
+/F1 10 Tf (100% locally on Client-controlled hardware. Zero customer data may be sent to external) Tj
+0 -17 Td
+/F1 10 Tf (cloud LLM APIs \(OpenAI, Anthropic, or Google Cloud\) without written board approval.) Tj
+0 -17 Td
+/F1 10 Tf ( ) Tj
+0 -18 Td
+/F2 11 Tf (4. AUTO-RENEWAL & LIABILITY CAP \(REVIEW CAREFULLY\)) Tj
+0 -17 Td
+/F1 10 Tf (Auto-Renewal Trap: This agreement automatically renews for an additional 12 months at) Tj
+0 -17 Td
+/F1 10 Tf (standard list price \($24,000.00/year, losing the early-signing discount\) unless written) Tj
+0 -17 Td
+/F1 10 Tf (cancellation notice is delivered at least 60 days prior to the renewal date.) Tj
+0 -17 Td
+/F1 10 Tf (Liability Cap: Provider's aggregate liability is capped at 3 months of fees paid.) Tj
+0 -17 Td
+/F1 10 Tf ( ) Tj
+0 -18 Td
+/F2 11 Tf (5. AUTHORIZED SIGNATURES) Tj
+0 -17 Td
+/F1 10 Tf (Client: Sarah Chen, VP of Operations, Northstar Labs Inc. \(sarah@northstarlabs.io\)) Tj
+0 -17 Td
+/F1 10 Tf (Provider: Jeremy, Tiiny AI Inc.) Tj
+ET
+endstream
+endobj
+5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
+6 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000251 00000 n 
+0000002501 00000 n 
+0000002571 00000 n 
+trailer << /Size 7 /Root 1 0 R >>
+startxref
+2646
+%%EOF

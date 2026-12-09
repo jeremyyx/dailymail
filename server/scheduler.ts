@@ -115,7 +115,7 @@ async function runBackgroundAutoSync(): Promise<void> {
   lastAutoSyncAt = Date.now();
   try {
     const accounts = db
-      .prepare("SELECT * FROM accounts WHERE is_active = 1 AND sync_status != 'syncing'")
+      .prepare("SELECT * FROM accounts WHERE is_active = 1 AND provider != 'demo' AND sync_status != 'syncing'")
       .all() as unknown as AccountRow[];
 
     for (const acc of accounts) {

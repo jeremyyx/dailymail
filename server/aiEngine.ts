@@ -1094,7 +1094,7 @@ export async function askInbox(accountId: string, question: string): Promise<Ask
       .all(tid) as Array<{ filename: string; ai_summary: string | null }>;
     const attContext =
       attRows.length > 0
-        ? `\nAttachments: ${attRows.map((a) => (a.ai_summary ? `${a.filename} (${a.ai_summary.slice(0, 260)})` : a.filename)).join('; ')}`
+        ? `\nAttachments:\n${attRows.map((a) => (a.ai_summary ? `- ${a.filename}: ${a.ai_summary.slice(0, 1200)}` : `- ${a.filename}`)).join('\n')}`
         : '';
 
     candidates.push({

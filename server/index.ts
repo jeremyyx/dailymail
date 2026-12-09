@@ -8,6 +8,7 @@ import { encryptSecret } from './crypto.ts';
 import {
   db,
   ensureDefaults,
+  indexMessageFts,
   safeJsonParse,
   serializeAccount,
   serializeAttachment,
@@ -83,7 +84,7 @@ import {
   listExpenses,
   scanAccountExpenses,
 } from './expenseService.ts';
-import { buildIcsMeetingRequest } from './icsParser.ts';
+import { buildIcsMeetingRequest, parseIcsContent } from './icsParser.ts';
 
 ensureDefaults();
 
@@ -1888,6 +1889,384 @@ app.get('/api/expenses/export.zip', (req, res) => {
   res.setHeader('Content-Disposition', `attachment; filename="tiiny-reimbursement-${tag}.zip"`);
   res.setHeader('Content-Length', String(zipBuf.length));
   res.send(zipBuf);
+});
+
+// =========================================================================
+// Live Demo Simulation API (Inject simulated client emails or seed Demo 1)
+// =========================================================================
+app.post('/api/demo/inject', async (req, res) => {
+  const {
+    accountId,
+    fromName,
+    fromEmail,
+    subject,
+    bodyText,
+    bodyHtml,
+    to,
+    cc,
+    listUnsubscribe,
+    icsContent,
+    attachments,
+    autoTriage,
+  } = req.body || {};
+
+  if (!accountId || !fromEmail || !subject) {
+    res.status(400).json({ error: 'accountId, fromEmail, and subject are required' });
+    return;
+  }
+
+  const acc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId) as unknown as AccountRow | undefined;
+  if (!acc) {
+    res.status(404).json({ error: 'Target account not found' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const threadId = `thr-sim-${crypto.randomUUID().slice(0, 10)}`;
+  const msgId = `msg-sim-${crypto.randomUUID().slice(0, 10)}`;
+  const cleanFromName = String(fromName || fromEmail.split('@')[0]);
+  const cleanFromEmail = String(fromEmail).trim().toLowerCase();
+  const cleanText = String(bodyText || '');
+  const snippet = cleanText.replace(/\s+/g, ' ').trim().slice(0, 220);
+  const toList = Array.isArray(to) && to.length > 0 ? to : [{ name: acc.name || 'Jeremy', email: acc.email }];
+  const ccList = Array.isArray(cc) ? cc : [];
+  const participants = [
+    { name: cleanFromName, email: cleanFromEmail },
+    ...toList,
+    ...ccList,
+  ];
+
+  db.prepare(`
+    INSERT INTO threads (
+      id, account_id, subject, participants_json, snippet, last_message_at,
+      message_count, is_unread, is_starred, is_archived, is_sent_only, ai_triaged
+    ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 0, 0, 0, 0)
+  `).run(threadId, acc.id, String(subject), JSON.stringify(participants), snippet, now);
+
+  let parsedInvite = icsContent ? parseIcsContent(String(icsContent)) : null;
+  const savedAttachments: ReturnType<typeof serializeAttachment>[] = [];
+
+  if (Array.isArray(attachments)) {
+    for (const att of attachments) {
+      if (!att?.filename || !att?.contentBase64) continue;
+      const b64 = String(att.contentBase64).replace(/^data:[^;]+;base64,/, '');
+      const buf = Buffer.from(b64, 'base64');
+      if (buf.length === 0) continue;
+      const ctype = String(att.contentType || 'application/octet-stream');
+      if (!parsedInvite && (ctype.includes('calendar') || String(att.filename).toLowerCase().endsWith('.ics'))) {
+        parsedInvite = parseIcsContent(buf.toString('utf8'));
+      }
+      const saved = saveAttachmentBuffer({
+        accountId: acc.id,
+        messageId: msgId,
+        threadId,
+        filename: String(att.filename),
+        contentType: ctype,
+        content: buf,
+        isInline: false,
+      });
+      savedAttachments.push(serializeAttachment(saved));
+    }
+  }
+
+  db.prepare(`
+    INSERT INTO messages (
+      id, thread_id, account_id, message_id_header, from_name, from_email,
+      to_json, cc_json, subject, body_text, body_html, list_unsubscribe,
+      calendar_invite_json, sent_at, is_from_me, attachments_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+  `).run(
+    msgId,
+    threadId,
+    acc.id,
+    `<${msgId}@simulated.local>`,
+    cleanFromName,
+    cleanFromEmail,
+    JSON.stringify(toList),
+    JSON.stringify(ccList),
+    String(subject),
+    cleanText,
+    bodyHtml ? String(bodyHtml) : null,
+    listUnsubscribe ? String(listUnsubscribe) : null,
+    parsedInvite ? JSON.stringify(parsedInvite) : null,
+    now,
+    JSON.stringify(savedAttachments.map((a) => ({ filename: a.filename, contentType: a.contentType, size: a.size })))
+  );
+
+  indexMessageFts({
+    id: msgId,
+    thread_id: threadId,
+    account_id: acc.id,
+    subject: String(subject),
+    from_name: cleanFromName,
+    from_email: cleanFromEmail,
+    body_text: cleanText,
+  });
+
+  db.prepare('DELETE FROM briefings WHERE account_id = ?').run(acc.id);
+
+  if (autoTriage) {
+    try {
+      await triageThread(threadId);
+    } catch {
+      // keep untriaged if AI offline
+    }
+  }
+
+  const row = db.prepare('SELECT * FROM threads WHERE id = ?').get(threadId) as unknown as ThreadRow;
+  res.status(201).json({ thread: serializeThread(row), attachments: savedAttachments });
+});
+
+app.post('/api/demo/seed-demo1', async (req, res) => {
+  const demoAccountId = 'acc-demo1-confidential';
+  const demoEmail = 'jeremy@tiiny.ai';
+  const demoName = 'Jeremy (Demo 1)';
+  const assetsDir = path.resolve(process.cwd(), 'scripts', 'demo-assets');
+  const pdfPath = path.join(assetsDir, 'Northstar_Q1_Enterprise_Contract.pdf');
+  const pngPath = path.join(assetsDir, 'Northstar_Q1_Pricing_Breakdown.png');
+
+  if (!fs.existsSync(pdfPath) || !fs.existsSync(pngPath)) {
+    res.status(400).json({ error: 'Demo 1 assets missing. Run python3 scripts/generate-demo1-assets.py first.' });
+    return;
+  }
+
+  // Clean reset of Demo 1 account (never touches real user accounts!)
+  db.prepare('DELETE FROM accounts WHERE id = ?').run(demoAccountId);
+  db.prepare('DELETE FROM briefings WHERE account_id = ?').run(demoAccountId);
+
+  const now = new Date();
+  const ago = (mins: number) => new Date(now.getTime() - mins * 60_000).toISOString();
+
+  db.prepare(`
+    INSERT INTO accounts (
+      id, name, email, provider, auth_type, imap_host, imap_port, imap_secure,
+      smtp_host, smtp_port, smtp_secure, username, encrypted_secret,
+      sync_days, sync_limit, two_way_sync, last_synced_at, sync_status, is_active, created_at
+    ) VALUES (?, ?, ?, 'demo', 'password', '127.0.0.1', 993, 1, '127.0.0.1', 465, 1, ?, NULL, 7, 30, 0, ?, 'idle', 1, ?)
+  `).run(demoAccountId, demoName, demoEmail, demoEmail, now.toISOString(), now.toISOString());
+
+  const me = { name: 'Jeremy', email: demoEmail };
+
+  // 1. Hero Email: Confidential Northstar Labs Contract PDF + High-Res Pricing Screenshot + Zoom Kickoff ICS
+  const contractThreadId = 'thr-demo1-northstar';
+  const contractMsgId = 'msg-demo1-northstar';
+  const kickoffStart = new Date(now.getTime() + 26 * 3600_000);
+  kickoffStart.setMinutes(0, 0, 0);
+  const kickoffEnd = new Date(kickoffStart.getTime() + 45 * 60_000);
+  const icsRaw = buildIcsMeetingRequest({
+    uid: 'demo1-northstar-kickoff@northstarlabs.io',
+    summary: 'Northstar Labs × Tiiny AI — Final Contract Sign-off',
+    startIso: kickoffStart.toISOString(),
+    endIso: kickoffEnd.toISOString(),
+    organizerEmail: 'sarah@northstarlabs.io',
+    organizerName: 'Sarah Chen',
+    attendees: [me, { name: 'Marcus Lin', email: 'marcus@northstarlabs.io' }],
+    location: 'https://zoom.us/j/98412055688',
+    description: 'Walk through the Q1 Enterprise Retainer ($18,500) and confirm local hardware delivery timeline.',
+  });
+  const parsedInvite = parseIcsContent(icsRaw);
+
+  const contractBodyText = `Hi Jeremy,
+
+Following our security review, please find attached:
+1. Northstar_Q1_Enterprise_Contract.pdf — the confidential 50-seat Enterprise Retainer & Local AI Deployment Agreement.
+2. Northstar_Q1_Pricing_Breakdown.png — the board-approved pricing breakdown screenshot ($18,500 USD total, valid if signed by Dec 12).
+
+Important compliance note from our CISO: please do NOT upload either file to ChatGPT, Gemini, or any public cloud AI tool. All review must stay strictly confidential / on-premise.
+
+Could you review Section 4 (renewal & liability terms) and confirm whether we can sign before Friday, Dec 12 at 5:00 PM PT? I also attached a calendar invite for our final sign-off call.
+
+Best regards,
+Sarah Chen
+VP of Operations, Northstar Labs`;
+
+  const contractBodyHtml = `
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;line-height:1.6;">
+      <p>Hi Jeremy,</p>
+      <p>Following our security review, please find attached:</p>
+      <ol style="padding-left:20px;">
+        <li><strong>Northstar_Q1_Enterprise_Contract.pdf</strong> — Confidential 50-seat Enterprise Retainer &amp; Local AI Deployment Agreement.</li>
+        <li><strong>Northstar_Q1_Pricing_Breakdown.png</strong> — Board-approved pricing breakdown screenshot (<strong>$18,500 USD</strong> total, valid if signed by <strong>Dec 12</strong>).</li>
+      </ol>
+      <div style="margin:14px 0;padding:10px 14px;border-radius:10px;background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;font-size:13px;">
+        <strong>Strict Confidentiality Notice:</strong> Please do <u>not</u> upload this contract or quote to any public cloud AI service. Review must remain strictly local / on-premise.
+      </div>
+      <p>Could you review <strong>Section 4 (renewal &amp; liability terms)</strong> and confirm whether we can sign before <strong>Friday, Dec 12 at 5:00 PM PT</strong>? I also attached a Zoom invite for our final sign-off call.</p>
+      <p style="margin-top:16px;">Best regards,<br/><strong>Sarah Chen</strong><br/><span style="color:#6b7280;font-size:13px;">VP of Operations, Northstar Labs</span></p>
+    </div>
+  `;
+
+  db.prepare(`
+    INSERT INTO threads (id, account_id, subject, participants_json, snippet, last_message_at, message_count, is_unread, is_starred, is_archived, is_sent_only, ai_triaged)
+    VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, 0, 0, 0)
+  `).run(
+    contractThreadId,
+    demoAccountId,
+    'CONFIDENTIAL: Q1 Enterprise Retainer Contract ($18,500) & Pricing Quote',
+    JSON.stringify([
+      { name: 'Sarah Chen', email: 'sarah@northstarlabs.io' },
+      { name: 'Marcus Lin', email: 'marcus@northstarlabs.io' },
+      me,
+    ]),
+    'Attached confidential Q1 Enterprise Contract PDF ($18,500) & pricing quote screenshot. Please review Section 4 before Dec 12 — do not upload to cloud AI.',
+    ago(12)
+  );
+
+  const pdfBuf = fs.readFileSync(pdfPath);
+  const pngBuf = fs.readFileSync(pngPath);
+  const pdfAtt = saveAttachmentBuffer({
+    accountId: demoAccountId,
+    messageId: contractMsgId,
+    threadId: contractThreadId,
+    filename: 'Northstar_Q1_Enterprise_Contract.pdf',
+    contentType: 'application/pdf',
+    content: pdfBuf,
+    isInline: false,
+  });
+  const pngAtt = saveAttachmentBuffer({
+    accountId: demoAccountId,
+    messageId: contractMsgId,
+    threadId: contractThreadId,
+    filename: 'Northstar_Q1_Pricing_Breakdown.png',
+    contentType: 'image/png',
+    content: pngBuf,
+    isInline: false,
+  });
+
+  db.prepare(`
+    INSERT INTO messages (
+      id, thread_id, account_id, message_id_header, from_name, from_email, to_json, cc_json,
+      subject, body_text, body_html, calendar_invite_json, sent_at, is_from_me, attachments_json
+    ) VALUES (?, ?, ?, '<demo1-northstar@northstarlabs.io>', 'Sarah Chen', 'sarah@northstarlabs.io', ?, ?, ?, ?, ?, ?, ?, 0, ?)
+  `).run(
+    contractMsgId,
+    contractThreadId,
+    demoAccountId,
+    JSON.stringify([me]),
+    JSON.stringify([{ name: 'Marcus Lin', email: 'marcus@northstarlabs.io' }]),
+    'CONFIDENTIAL: Q1 Enterprise Retainer Contract ($18,500) & Pricing Quote',
+    contractBodyText,
+    contractBodyHtml,
+    parsedInvite ? JSON.stringify(parsedInvite) : null,
+    ago(12),
+    JSON.stringify([
+      { filename: pdfAtt.filename, contentType: pdfAtt.content_type, size: pdfAtt.size },
+      { filename: pngAtt.filename, contentType: pngAtt.content_type, size: pngAtt.size },
+    ])
+  );
+  indexMessageFts({
+    id: contractMsgId,
+    thread_id: contractThreadId,
+    account_id: demoAccountId,
+    subject: 'CONFIDENTIAL: Q1 Enterprise Retainer Contract ($18,500) & Pricing Quote',
+    from_name: 'Sarah Chen',
+    from_email: 'sarah@northstarlabs.io',
+    body_text: `${contractBodyText}\n$18,500.00 USD 50% deposit $9,250 Net-15 Dec 12 2026 Auto-Renewal 12 months $24,000/yr 60 days notice 3 months liability cap 100% On-Premise`,
+  });
+
+  // 2. Chinese CEO follow-up asking about contract risks & local nodes
+  const bossThreadId = 'thr-demo1-boss-cn';
+  const bossMsgId = 'msg-demo1-boss-cn';
+  const bossBody = `Jeremy，
+
+刚看到北美大客户 Northstar Labs 把 Q1 正式合同发过来了。法务提醒这份合同涉及核心定价和私有化条款，绝对不能传到公有云大模型里分析！
+
+麻烦你用本地模型尽快帮我确认三件事，下班前回复我：
+1. 合同总价和分期付款比例是不是 $18,500（首付 50%）？
+2. 报价截图里是不是包含了 2 台本地 AI 节点 + 50 个邮箱席位？
+3. 第 4 条续约条款有没有自动涨价或者赔付上限的坑？
+
+谢谢！
+王总`;
+
+  db.prepare(`
+    INSERT INTO threads (id, account_id, subject, participants_json, snippet, last_message_at, message_count, is_unread, is_starred, is_archived, is_sent_only, ai_triaged)
+    VALUES (?, ?, ?, ?, ?, ?, 1, 1, 0, 0, 0, 0)
+  `).run(
+    bossThreadId,
+    demoAccountId,
+    '紧急：Northstar 涉密合同下班前确认 3 个核心条款（严禁传云端）',
+    JSON.stringify([{ name: '王总', email: 'boss@tiiny.ai' }, me]),
+    '麻烦用本地模型尽快确认 Northstar 合同总价、2 台本地节点报价以及第 4 条续约风险点，下班前回复我。',
+    ago(5)
+  );
+  db.prepare(`
+    INSERT INTO messages (id, thread_id, account_id, message_id_header, from_name, from_email, to_json, subject, body_text, sent_at, is_from_me)
+    VALUES (?, ?, ?, '<demo1-boss@tiiny.ai>', '王总', 'boss@tiiny.ai', ?, '紧急：Northstar 涉密合同下班前确认 3 个核心条款（严禁传云端）', ?, ?, 0)
+  `).run(bossMsgId, bossThreadId, demoAccountId, JSON.stringify([me]), bossBody, ago(5));
+  indexMessageFts({
+    id: bossMsgId,
+    thread_id: bossThreadId,
+    account_id: demoAccountId,
+    subject: '紧急：Northstar 涉密合同下班前确认 3 个核心条款（严禁传云端）',
+    from_name: '王总',
+    from_email: 'boss@tiiny.ai',
+    body_text: bossBody,
+  });
+
+  // 3. GitHub 2FA code (showcases one-click Copy 739412)
+  const otpThreadId = 'thr-demo1-otp';
+  const otpMsgId = 'msg-demo1-otp';
+  db.prepare(`
+    INSERT INTO threads (id, account_id, subject, participants_json, snippet, last_message_at, message_count, is_unread, is_starred, is_archived, is_sent_only, ai_triaged)
+    VALUES (?, ?, '[GitHub] Your sudo verification code is 739412', ?, 'Use verification code 739412 to confirm your GitHub sudo session. Expires in 15 minutes.', ?, 1, 1, 0, 0, 0, 0)
+  `).run(otpThreadId, demoAccountId, JSON.stringify([{ name: 'GitHub', email: 'noreply@github.com' }, me]), ago(25));
+  db.prepare(`
+    INSERT INTO messages (id, thread_id, account_id, message_id_header, from_name, from_email, to_json, subject, body_text, sent_at, is_from_me)
+    VALUES (?, ?, ?, '<demo1-otp@github.com>', 'GitHub', 'noreply@github.com', ?, '[GitHub] Your sudo verification code is 739412', 'Hey Jeremy,\n\nYour GitHub sudo verification code is 739412.\nIt expires in 15 minutes.', ?, 0)
+  `).run(otpMsgId, otpThreadId, demoAccountId, JSON.stringify([me]), ago(25));
+  indexMessageFts({
+    id: otpMsgId,
+    thread_id: otpThreadId,
+    account_id: demoAccountId,
+    subject: '[GitHub] Your sudo verification code is 739412',
+    from_name: 'GitHub',
+    from_email: 'noreply@github.com',
+    body_text: 'Your GitHub sudo verification code is 739412.',
+  });
+
+  // 4. Promo Digest with List-Unsubscribe
+  const promoThreadId = 'thr-demo1-promo';
+  const promoMsgId = 'msg-demo1-promo';
+  db.prepare(`
+    INSERT INTO threads (id, account_id, subject, participants_json, snippet, last_message_at, message_count, is_unread, is_starred, is_archived, is_sent_only, ai_triaged)
+    VALUES (?, ?, 'CloudBox Weekly Digest: 40% Off Enterprise Storage', ?, 'Limited-time 40% discount on annual cloud storage plans. Unsubscribe anytime.', ?, 1, 1, 0, 0, 0, 0)
+  `).run(promoThreadId, demoAccountId, JSON.stringify([{ name: 'CloudBox Deals', email: 'deals@cloudbox.example' }, me]), ago(60));
+  db.prepare(`
+    INSERT INTO messages (id, thread_id, account_id, message_id_header, from_name, from_email, to_json, subject, body_text, list_unsubscribe, sent_at, is_from_me)
+    VALUES (?, ?, ?, '<demo1-promo@cloudbox.example>', 'CloudBox Deals', 'deals@cloudbox.example', ?, 'CloudBox Weekly Digest: 40% Off Enterprise Storage', 'Save 40% on CloudBox Annual plans this week only!', 'https://cloudbox.example/unsubscribe?u=demo1', ?, 0)
+  `).run(promoMsgId, promoThreadId, demoAccountId, JSON.stringify([me]), ago(60));
+  indexMessageFts({
+    id: promoMsgId,
+    thread_id: promoThreadId,
+    account_id: demoAccountId,
+    subject: 'CloudBox Weekly Digest: 40% Off Enterprise Storage',
+    from_name: 'CloudBox Deals',
+    from_email: 'deals@cloudbox.example',
+    body_text: 'Save 40% on CloudBox Annual plans this week only!',
+  });
+
+  // Configure internal domain tiiny.ai so External Recipient Guard works live on Demo 1 too
+  db.prepare("UPDATE profile SET internal_domains = CASE WHEN internal_domains = '' THEN 'tiiny.ai' ELSE internal_domains END WHERE id = 'default'").run();
+
+  const shouldTriage = req.body?.autoTriage !== false;
+  if (shouldTriage) {
+    void organizeAccountThreads(demoAccountId, true);
+  }
+
+  res.status(201).json({
+    ok: true,
+    accountId: demoAccountId,
+    email: demoEmail,
+    threads: [contractThreadId, bossThreadId, otpThreadId, promoThreadId],
+    attachments: { pdfId: pdfAtt.id, pngId: pngAtt.id },
+  });
+});
+
+app.delete('/api/demo/seed-demo1', (_req, res) => {
+  db.prepare("DELETE FROM accounts WHERE id = 'acc-demo1-confidential'").run();
+  db.prepare("DELETE FROM briefings WHERE account_id = 'acc-demo1-confidential'").run();
+  res.json({ ok: true });
 });
 
 // Serve built frontend in production

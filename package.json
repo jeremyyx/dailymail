@@ -10,7 +10,8 @@
     "build": "vite build",
     "start": "NODE_ENV=production tsx server/index.ts",
     "typecheck": "tsc --noEmit",
-    "test:e2e": "tsx scripts/e2e-whitecollar-test.ts"
+    "test:e2e": "tsx scripts/e2e-whitecollar-test.ts",
+    "demo:1": "tsx scripts/demo1-setup.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",

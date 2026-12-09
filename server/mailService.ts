@@ -817,7 +817,9 @@ export async function syncMailAccount(accountId: string): Promise<{ syncedCount:
     const auth = await resolveAccountAuth(account);
     let result: { syncedCount: number; newThreads: string[] };
 
-    if (account.auth_type === 'oauth2' && account.provider === 'gmail' && auth.accessToken) {
+    if (account.provider === 'demo') {
+      result = { syncedCount: 0, newThreads: [] };
+    } else if (account.auth_type === 'oauth2' && account.provider === 'gmail' && auth.accessToken) {
       result = await syncGmailOAuthAccount(account, auth.accessToken);
     } else if (account.auth_type === 'oauth2' && account.provider === 'outlook' && auth.accessToken) {
       result = await syncOutlookOAuthAccount(account, auth.accessToken);
@@ -1165,7 +1167,10 @@ export async function sendEmailMessage(params: {
     ? params.bcc.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', ')
     : undefined;
 
-  if (account.auth_type === 'oauth2' && account.provider === 'gmail' && auth.accessToken) {
+  if (account.provider === 'demo') {
+    // Offline-safe local Demo mailbox: record outgoing message locally without external SMTP
+    messageIdHeader = `<demo-sent-${crypto.randomUUID().slice(0, 10)}@tiiny.mail>`;
+  } else if (account.auth_type === 'oauth2' && account.provider === 'gmail' && auth.accessToken) {
     const rawMime = buildMimeWithAttachments({
       from: fromStr,
       to: toStr,
