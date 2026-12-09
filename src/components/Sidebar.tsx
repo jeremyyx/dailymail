@@ -130,65 +130,90 @@ export const Sidebar: React.FC<Props> = ({
           display: 'flex',
           alignItems: 'center',
           justifyContent: collapsed ? 'center' : 'space-between',
-          height: 36,
-          padding: collapsed ? 0 : '0 6px 0 8px',
+          height: 32,
+          padding: collapsed ? 0 : '0 2px 0 8px',
           marginBottom: 10,
         }}
       >
         {!collapsed && <BrandMark size="sm" />}
         <button
           className="icon-btn"
+          style={{ width: 26, height: 26 }}
           onClick={onToggleCollapse}
           title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           aria-label="Toggle sidebar"
         >
-          <PanelLeft size={16} strokeWidth={1.75} />
+          <PanelLeft size={15} strokeWidth={1.75} />
         </button>
       </div>
 
       {/* Compose + Ask Inbox quick actions */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 14 }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginBottom: 14 }}>
         <button
           className="btn btn-solid btn-sm"
           onClick={onOpenCompose}
           style={{
             width: '100%',
-            height: 36,
-            borderRadius: 'var(--radius-12)',
-            justifyContent: collapsed ? 'center' : 'flex-start',
-            padding: collapsed ? 0 : '0 12px',
-          }}
-          title="Compose new email"
-        >
-          <PenSquare size={15} strokeWidth={1.9} />
-          {!collapsed && <span>Compose</span>}
-        </button>
-
-        <button
-          className="btn btn-outline btn-sm"
-          onClick={onOpenAsk}
-          style={{
-            width: '100%',
             height: 32,
-            borderRadius: 'var(--radius-10)',
-            background: 'var(--fill-control-surface)',
+            borderRadius: 'var(--radius-8)',
             justifyContent: collapsed ? 'center' : 'space-between',
             padding: collapsed ? 0 : '0 10px',
-            color: 'var(--text-secondary)',
+            fontWeight: 560,
           }}
-          title="Command Palette & Ask AI (Cmd+K)"
+          title="Compose new email (C)"
         >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Search size={14} strokeWidth={1.9} style={{ color: 'var(--icon-secondary)' }} />
-            {!collapsed && <span style={{ color: 'var(--text-primary)' }}>Command &amp; Ask</span>}
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <PenSquare size={14} strokeWidth={1.9} />
+            {!collapsed && <span>Compose</span>}
           </span>
           {!collapsed && (
             <kbd
               style={{
-                font: 'var(--Label-regular)',
+                fontFamily: 'var(--font-family-code)',
+                fontSize: 10.5,
+                opacity: 0.55,
+                padding: '0 4px',
+                borderRadius: 4,
+                border: '1px solid currentColor',
+                lineHeight: '15px',
+              }}
+            >
+              C
+            </kbd>
+          )}
+        </button>
+
+        <button
+          className="btn btn-ghost btn-sm"
+          onClick={onOpenAsk}
+          style={{
+            width: '100%',
+            height: 30,
+            borderRadius: 'var(--radius-8)',
+            background: 'var(--fill-control-surface)',
+            border: '1px solid var(--border-default)',
+            boxShadow: 'var(--shadow-xs)',
+            justifyContent: collapsed ? 'center' : 'space-between',
+            padding: collapsed ? 0 : '0 9px',
+            color: 'var(--text-secondary)',
+          }}
+          title="Command Palette & Ask AI (Cmd+K)"
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <Search size={13.5} strokeWidth={1.9} style={{ color: 'var(--icon-secondary)' }} />
+            {!collapsed && <span style={{ color: 'var(--text-secondary)', fontSize: 12.5 }}>Search or ask…</span>}
+          </span>
+          {!collapsed && (
+            <kbd
+              style={{
                 color: 'var(--text-tertiary)',
                 fontFamily: 'var(--font-family-code)',
-                fontSize: 11,
+                fontSize: 10.5,
+                padding: '0 4px',
+                borderRadius: 4,
+                background: 'var(--fill-bg)',
+                border: '1px solid var(--border-subtle)',
+                lineHeight: '16px',
               }}
             >
               ⌘K
@@ -198,7 +223,7 @@ export const Sidebar: React.FC<Props> = ({
       </div>
 
       {/* Primary navigation */}
-      <nav style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+      <nav style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
         {navItems.map((item) => {
           const isSelected = activeNav === item.id && !(item.id === 'inbox' && activeLabelId);
           return (
@@ -230,16 +255,26 @@ export const Sidebar: React.FC<Props> = ({
 
       {/* Custom Labels / Project Folders */}
       {!collapsed && (
-        <div style={{ marginTop: 12 }}>
+        <div style={{ marginTop: 14, paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}>
           <div
             style={{
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              padding: '0 8px 4px 10px',
+              padding: '0 4px 4px 9px',
             }}
           >
-            <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Labels</span>
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 600,
+                letterSpacing: '0.05em',
+                textTransform: 'uppercase',
+                color: 'var(--text-tertiary)',
+              }}
+            >
+              Labels
+            </span>
             <button
               type="button"
               className="icon-btn"
@@ -393,16 +428,26 @@ export const Sidebar: React.FC<Props> = ({
 
       {/* Connected Mailboxes */}
       {!collapsed && accounts.length > 0 && (
-        <div style={{ marginBottom: 8 }}>
+        <div style={{ marginBottom: 8, paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}>
           <div
             style={{
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              padding: '0 8px 6px 8px',
+              padding: '0 4px 6px 9px',
             }}
           >
-            <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Mailboxes</span>
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 600,
+                letterSpacing: '0.05em',
+                textTransform: 'uppercase',
+                color: 'var(--text-tertiary)',
+              }}
+            >
+              Mailboxes
+            </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
               <button
                 className="icon-btn"
@@ -474,26 +519,29 @@ export const Sidebar: React.FC<Props> = ({
                     display: 'flex',
                     alignItems: 'center',
                     gap: 8,
-                    padding: '6px 8px',
-                    borderRadius: 'var(--radius-10)',
-                    border: 'none',
-                    background: isSelected ? 'var(--fill-hover)' : 'transparent',
+                    padding: '5px 8px',
+                    borderRadius: 'var(--radius-8)',
+                    border: isSelected ? 'var(--nav-selected-border)' : '1px solid transparent',
+                    background: isSelected ? 'var(--nav-selected-bg)' : 'transparent',
+                    boxShadow: isSelected ? 'var(--nav-selected-shadow)' : 'none',
                     cursor: 'pointer',
                     textAlign: 'left',
                     width: '100%',
+                    transition: 'background 120ms ease',
                   }}
                 >
                   <span
                     style={{
-                      width: 24,
-                      height: 24,
+                      width: 22,
+                      height: 22,
                       borderRadius: 'var(--radius-full)',
-                      background: isSelected ? 'var(--fill-primary)' : 'var(--border-default)',
+                      background: isSelected ? 'var(--fill-primary)' : 'var(--fill-hover)',
                       color: isSelected ? 'var(--text-primary-inverse)' : 'var(--text-primary)',
                       display: 'inline-flex',
                       alignItems: 'center',
                       justifyContent: 'center',
-                      font: 'var(--Label-Emphasized)',
+                      fontSize: 11,
+                      fontWeight: 600,
                       flexShrink: 0,
                     }}
                   >

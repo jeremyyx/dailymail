@@ -12,13 +12,13 @@ export function BrandMark({ size = 'sm' }: { size?: 'sm' | 'lg' }) {
           width: tileSize,
           height: tileSize,
           borderRadius: radius,
-          background: 'var(--fill-control-selected)',
-          color: 'var(--icon-primary-inverse)',
+          background: 'var(--fill-primary)',
+          color: 'var(--text-primary-inverse)',
           display: 'inline-flex',
           alignItems: 'center',
           justifyContent: 'center',
           flexShrink: 0,
-          boxShadow: '0 1px 2px rgba(0, 0, 0, 0.12)',
+          boxShadow: '0 1px 2px rgba(0, 0, 0, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.16)',
         }}
       >
         <svg

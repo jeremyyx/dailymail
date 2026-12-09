@@ -187,12 +187,14 @@ export const ExpensesView: React.FC<Props> = ({
   const zipUrl = `/api/expenses/export.zip?accountId=${encodeURIComponent(accountId || 'all')}${selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : ''}`;
 
   return (
-    <div style={{ flex: 1, overflowY: 'auto', padding: '28px 32px' }}>
+    <div style={{ flex: 1, overflowY: 'auto', padding: '28px 34px 48px 34px', background: 'var(--fill-bg)' }}>
       <div style={{ maxWidth: 1000, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 }}>
         {/* Header */}
         <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
           <div>
-            <h1 style={{ font: 'var(--Heading2)', margin: 0 }}>Expenses &amp; invoices</h1>
+            <h1 style={{ fontSize: 24, lineHeight: '30px', fontWeight: 670, letterSpacing: '-0.028em', margin: 0 }}>
+              Expenses &amp; invoices
+            </h1>
             <p style={{ font: 'var(--Body2)', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>
               Local AI reads flight PDFs, hotel receipt photos (Vision), transit &amp; SaaS bills into a one-click reimbursement pack.
             </p>
@@ -248,15 +250,16 @@ export const ExpensesView: React.FC<Props> = ({
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 12 }}>
           <div
             style={{
-              background: 'var(--fill-bg)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 'var(--radius-16)',
-              padding: 16,
+              background: 'var(--fill-container)',
+              border: '1px solid var(--border-default)',
+              boxShadow: 'var(--shadow-card)',
+              borderRadius: 'var(--radius-12)',
+              padding: '14px 16px',
             }}
           >
-            <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>Reimbursable receipts</div>
+            <div style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Reimbursable receipts</div>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginTop: 4 }}>
-              <span style={{ font: 'var(--Heading2)' }}>{expenses.length}</span>
+              <span className="tabular-nums" style={{ font: 'var(--Heading2)' }}>{expenses.length}</span>
               {aiVerifiedCount > 0 && (
                 <span className="pill pill-blue">{aiVerifiedCount} AI verified</span>
               )}
@@ -265,18 +268,19 @@ export const ExpensesView: React.FC<Props> = ({
 
           <div
             style={{
-              background: 'var(--fill-bg)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 'var(--radius-16)',
-              padding: 16,
+              background: 'var(--fill-container)',
+              border: '1px solid var(--border-default)',
+              boxShadow: 'var(--shadow-card)',
+              borderRadius: 'var(--radius-12)',
+              padding: '14px 16px',
             }}
           >
-            <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+            <div style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>
               {selectedIds.size > 0 && selectedIds.size < expenses.length
                 ? `Selected spend (${selectedIds.size})`
                 : 'Total reimbursable spend'}
             </div>
-            <div style={{ font: 'var(--Heading3)', marginTop: 6, display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <div className="tabular-nums" style={{ font: 'var(--Heading3)', marginTop: 6, display: 'flex', flexDirection: 'column', gap: 2 }}>
               {totalsByCurrency.length === 0 ? (
                 <span>0.00</span>
               ) : (
@@ -291,14 +295,15 @@ export const ExpensesView: React.FC<Props> = ({
 
           <div
             style={{
-              background: 'var(--fill-bg)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 'var(--radius-16)',
-              padding: 16,
+              background: 'var(--fill-container)',
+              border: '1px solid var(--border-default)',
+              boxShadow: 'var(--shadow-card)',
+              borderRadius: 'var(--radius-12)',
+              padding: '14px 16px',
             }}
           >
-            <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>Original invoices attached</div>
-            <div style={{ font: 'var(--Heading2)', marginTop: 4 }}>{attachmentCount}</div>
+            <div style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Original invoices attached</div>
+            <div className="tabular-nums" style={{ font: 'var(--Heading2)', marginTop: 4 }}>{attachmentCount}</div>
           </div>
         </div>
 
@@ -312,9 +317,10 @@ export const ExpensesView: React.FC<Props> = ({
         ) : expenses.length === 0 ? (
           <div
             style={{
-              background: 'var(--fill-bg)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 'var(--radius-16)',
+              background: 'var(--fill-container)',
+              border: '1px solid var(--border-default)',
+              boxShadow: 'var(--shadow-card)',
+              borderRadius: 'var(--radius-12)',
               padding: '44px 24px',
               textAlign: 'center',
               display: 'flex',
@@ -336,9 +342,10 @@ export const ExpensesView: React.FC<Props> = ({
         ) : (
           <div
             style={{
-              background: 'var(--fill-control-surface)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 'var(--radius-16)',
+              background: 'var(--fill-container)',
+              border: '1px solid var(--border-default)',
+              boxShadow: 'var(--shadow-card)',
+              borderRadius: 'var(--radius-12)',
               overflow: 'hidden',
             }}
           >
@@ -406,7 +413,7 @@ export const ExpensesView: React.FC<Props> = ({
                             {checked && <Check size={11} strokeWidth={2.5} />}
                           </button>
                         </td>
-                        <td style={{ padding: '10px 12px', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
+                        <td className="tabular-nums" style={{ padding: '10px 12px', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
                           {exp.expenseDate}
                         </td>
                         <td style={{ padding: '10px 12px' }}>
@@ -440,7 +447,7 @@ export const ExpensesView: React.FC<Props> = ({
                         <td style={{ padding: '10px 12px', whiteSpace: 'nowrap' }}>
                           <span className={`pill ${CATEGORY_PILL[exp.category] || 'pill-neutral'}`}>{exp.category}</span>
                         </td>
-                        <td style={{ padding: '10px 12px', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 600 }}>
+                        <td className="tabular-nums" style={{ padding: '10px 12px', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 600 }}>
                           {exp.currency} {exp.amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         </td>
                         <td style={{ padding: '10px 12px' }}>

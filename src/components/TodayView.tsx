@@ -27,6 +27,7 @@ interface Props {
   onArchiveDigests: (threadIds: string[]) => void;
   onOpenAsk: () => void;
   onOpenInbox: () => void;
+  onJumpSplit?: (target: 'priority' | 'drafts' | 'waiting' | 'digest') => void;
 }
 
 export const TodayView: React.FC<Props> = ({
@@ -43,19 +44,38 @@ export const TodayView: React.FC<Props> = ({
   onArchiveDigests,
   onOpenAsk,
   onOpenInbox,
+  onJumpSplit,
 }) => {
   const isOrganizing = Boolean(organizeStatus?.running);
 
   return (
-    <div style={{ flex: 1, overflowY: 'auto', padding: '28px 36px 48px 36px' }}>
-      <div style={{ maxWidth: 960, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 24 }}>
+    <div style={{ flex: 1, overflowY: 'auto', padding: '28px 36px 48px 36px', background: 'var(--fill-bg)' }}>
+      <div style={{ maxWidth: 960, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 22 }}>
         {/* Hero Header */}
         <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
           <div style={{ maxWidth: 640 }}>
-            <div style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', marginBottom: 4 }}>
+            <div
+              style={{
+                fontSize: 11.5,
+                fontWeight: 600,
+                letterSpacing: '0.04em',
+                textTransform: 'uppercase',
+                color: 'var(--text-tertiary)',
+                marginBottom: 5,
+              }}
+            >
               {new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}
             </div>
-            <h1 style={{ font: 'var(--Large-Title-Emphasized)', margin: '0 0 6px 0', color: 'var(--text-primary)' }}>
+            <h1
+              style={{
+                fontSize: 26,
+                lineHeight: '32px',
+                fontWeight: 670,
+                letterSpacing: '-0.03em',
+                margin: '0 0 6px 0',
+                color: 'var(--text-primary)',
+              }}
+            >
               {briefing?.greeting || 'Today’s briefing'}
             </h1>
             <p style={{ font: 'var(--Body1)', color: 'var(--text-secondary)', margin: 0 }}>
@@ -65,9 +85,9 @@ export const TodayView: React.FC<Props> = ({
             </p>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
             <button className="btn btn-solid btn-sm" onClick={onSync} disabled={syncing}>
-              <RefreshCw size={14} className={syncing ? 'spin' : ''} />
+              <RefreshCw size={13.5} className={syncing ? 'spin' : ''} />
               <span>{syncing ? 'Syncing mail…' : 'Sync mail'}</span>
             </button>
             <button
@@ -75,7 +95,7 @@ export const TodayView: React.FC<Props> = ({
               onClick={() => onRunOrganize(untriagedCount === 0)}
               disabled={isOrganizing}
             >
-              <Layers size={14} style={{ color: 'var(--icon-primary)' }} />
+              <Layers size={13.5} style={{ color: 'var(--icon-primary)' }} />
               <span>
                 {isOrganizing
                   ? `Organizing ${organizeStatus?.completed}/${organizeStatus?.total}…`
@@ -85,8 +105,8 @@ export const TodayView: React.FC<Props> = ({
               </span>
             </button>
             <button className="btn btn-ghost btn-sm" onClick={onRefreshBriefing} disabled={loading}>
-              <RefreshCw size={14} className={loading ? 'spin' : ''} />
-              <span>Refresh brief</span>
+              <RefreshCw size={13.5} className={loading ? 'spin' : ''} />
+              <span>Refresh</span>
             </button>
           </div>
         </div>
@@ -94,27 +114,47 @@ export const TodayView: React.FC<Props> = ({
         {/* Calm KPI strip */}
         {briefing && (
           <div className="today-stats-grid">
-            {[
-              { label: 'Priority', value: briefing.counts.priority, accent: 'var(--state-info)' },
-              { label: 'Drafts ready', value: briefing.counts.draftsReady, accent: 'var(--state-success)' },
-              { label: 'Waiting on others', value: briefing.counts.waiting, accent: 'var(--state-warning)' },
-              { label: 'Quiet digests', value: briefing.counts.digest, accent: 'var(--text-secondary)' },
-            ].map((stat) => (
-              <div
-                key={stat.label}
+            {(
+              [
+                { id: 'priority', label: 'Priority', value: briefing.counts.priority, accent: 'var(--state-info)' },
+                { id: 'drafts', label: 'Drafts ready', value: briefing.counts.draftsReady, accent: 'var(--state-success)' },
+                { id: 'waiting', label: 'Waiting on others', value: briefing.counts.waiting, accent: 'var(--state-warning)' },
+                { id: 'digest', label: 'Quiet digests', value: briefing.counts.digest, accent: 'var(--text-secondary)' },
+              ] as const
+            ).map((stat) => (
+              <button
+                key={stat.id}
+                type="button"
+                onClick={() => (onJumpSplit ? onJumpSplit(stat.id) : onOpenInbox())}
                 style={{
-                  background: 'var(--fill-bg)',
-                  border: '1px solid var(--border-subtle)',
-                  borderRadius: 'var(--radius-16)',
-                  padding: '14px 16px',
+                  background: 'var(--fill-container)',
+                  border: '1px solid var(--border-default)',
+                  boxShadow: 'var(--shadow-card)',
+                  borderRadius: 'var(--radius-12)',
+                  padding: '13px 15px',
                   display: 'flex',
                   flexDirection: 'column',
-                  gap: 2,
+                  alignItems: 'flex-start',
+                  gap: 4,
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  transition: 'border-color 140ms ease, transform 130ms var(--ease-out)',
                 }}
               >
-                <span style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>{stat.label}</span>
-                <span style={{ font: 'var(--Large-Title-Emphasized)', color: stat.accent }}>{stat.value}</span>
-              </div>
+                <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>{stat.label}</span>
+                <span
+                  className="tabular-nums"
+                  style={{
+                    fontSize: 24,
+                    lineHeight: '28px',
+                    fontWeight: 660,
+                    letterSpacing: '-0.025em',
+                    color: stat.value > 0 ? stat.accent : 'var(--text-tertiary)',
+                  }}
+                >
+                  {stat.value}
+                </span>
+              </button>
             ))}
           </div>
         )}
@@ -371,19 +411,21 @@ export const TodayView: React.FC<Props> = ({
             <button
               onClick={onOpenAsk}
               style={{
-                background: 'var(--fill-bg)',
-                border: '1px solid var(--border-subtle)',
-                borderRadius: 'var(--radius-16)',
-                padding: '14px 16px',
+                background: 'var(--fill-container)',
+                border: '1px solid var(--border-default)',
+                boxShadow: 'var(--shadow-card)',
+                borderRadius: 'var(--radius-12)',
+                padding: '13px 15px',
                 cursor: 'pointer',
                 textAlign: 'left',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: 12,
+                transition: 'border-color 140ms ease, background 140ms ease',
               }}
               onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--fill-hover)')}
-              onMouseLeave={(e) => (e.currentTarget.style.background = 'var(--fill-bg)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'var(--fill-container)')}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                 <Search size={15} style={{ color: 'var(--icon-secondary)' }} />

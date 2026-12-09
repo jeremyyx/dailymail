@@ -193,9 +193,10 @@ export const InboxView: React.FC<Props> = ({
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
       {/* Top Toolbar */}
       <div
+        className="chrome-bar"
         style={{
-          minHeight: 52,
-          padding: '10px 16px',
+          minHeight: 48,
+          padding: '8px 14px',
           borderBottom: '1px solid var(--border-subtle)',
           display: 'flex',
           alignItems: 'center',
@@ -408,8 +409,8 @@ export const InboxView: React.FC<Props> = ({
       {/* Master-Detail Split */}
       <div className="split-pane">
         {/* Thread list column */}
-        <div className="thread-list-col">
-          <div style={{ flex: 1, overflowY: 'auto' }}>
+        <div className={`thread-list-col ${checkedIds.size > 0 ? 'thread-list-selecting' : ''}`}>
+          <div style={{ flex: 1, overflowY: 'auto', padding: '6px 0' }}>
             {loadingThreads && (!threadsReady || threads.length === 0) ? (
               <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 14 }}>
                 {[0, 1, 2, 3, 4].map((i) => (
@@ -504,10 +505,21 @@ export const InboxView: React.FC<Props> = ({
                   t.participants.find((p) => p.email.toLowerCase() !== accountEmail.toLowerCase()) ||
                   t.participants[0];
                 const senderLabel = primarySender?.name || primarySender?.email || 'Unknown';
+                const hasPills = Boolean(
+                  (mode === 'inbox' && split === 'all') ||
+                    !t.aiTriaged ||
+                    t.otpCode ||
+                    t.labels.length > 0 ||
+                    t.aiDraft ||
+                    (t.aiSuggestedEvent && !t.aiSuggestedEvent.createdEventId) ||
+                    t.aiUrgency === 'high' ||
+                    t.aiDates.length > 0 ||
+                    t.snoozedUntil
+                );
                 return (
                   <div
                     key={t.id}
-                    className={`thread-row ${isSelected ? 'selected' : ''}`}
+                    className={`thread-row ${isSelected ? 'selected' : ''} ${isChecked ? 'checked' : ''}`}
                     onClick={() => onSelectThread(t.id)}
                     role="button"
                     tabIndex={0}
@@ -520,41 +532,58 @@ export const InboxView: React.FC<Props> = ({
                   >
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                        <button
-                          type="button"
-                          onClick={(e) => toggleChecked(t.id, e)}
-                          aria-label="Select conversation"
+                        {/* Clean left gutter: unread dot at rest, checkbox revealed on hover or multi-select */}
+                        <div
                           style={{
-                            width: 16,
-                            height: 16,
-                            borderRadius: 'var(--radius-4)',
-                            border: isChecked ? 'none' : '1px solid var(--border-default)',
-                            background: isChecked ? 'var(--fill-control-selected)' : 'transparent',
-                            color: 'var(--icon-primary-inverse)',
+                            position: 'relative',
+                            width: 15,
+                            height: 15,
+                            flexShrink: 0,
                             display: 'inline-flex',
                             alignItems: 'center',
                             justifyContent: 'center',
-                            cursor: 'pointer',
-                            flexShrink: 0,
-                            padding: 0,
                           }}
                         >
-                          {isChecked && <Check size={11} strokeWidth={2.5} />}
-                        </button>
-                        {t.isUnread && (
-                          <span
+                          {t.isUnread && !isChecked && (
+                            <span
+                              style={{
+                                width: 6.5,
+                                height: 6.5,
+                                borderRadius: 99,
+                                background: 'var(--state-info)',
+                              }}
+                            />
+                          )}
+                          <button
+                            type="button"
+                            className="thread-checkbox"
+                            onClick={(e) => toggleChecked(t.id, e)}
+                            aria-label="Select conversation"
                             style={{
-                              width: 7,
-                              height: 7,
-                              borderRadius: 99,
-                              background: 'var(--state-info)',
-                              flexShrink: 0,
+                              position: 'absolute',
+                              inset: 0,
+                              width: 15,
+                              height: 15,
+                              borderRadius: 'var(--radius-4)',
+                              border: isChecked ? 'none' : '1px solid var(--border-default)',
+                              background: isChecked ? 'var(--fill-control-selected)' : 'var(--fill-control-surface)',
+                              color: 'var(--icon-primary-inverse)',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              cursor: 'pointer',
+                              padding: 0,
                             }}
-                          />
-                        )}
+                          >
+                            {isChecked && <Check size={10} strokeWidth={2.6} />}
+                          </button>
+                        </div>
                         <span
                           style={{
-                            font: t.isUnread ? 'var(--Title2-Emphasized)' : 'var(--Title2-regular)',
+                            fontSize: 13,
+                            lineHeight: '18px',
+                            letterSpacing: '-0.01em',
+                            fontWeight: t.isUnread ? 620 : 500,
                             color: 'var(--text-primary)',
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
@@ -564,30 +593,86 @@ export const InboxView: React.FC<Props> = ({
                           {senderLabel}
                         </span>
                         {t.messageCount > 1 && (
-                          <span style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                          <span
+                            className="tabular-nums"
+                            style={{
+                              fontSize: 11,
+                              color: 'var(--text-tertiary)',
+                              background: 'var(--fill-hover)',
+                              padding: '0 4.5px',
+                              borderRadius: 4,
+                              lineHeight: '16px',
+                            }}
+                          >
                             {t.messageCount}
                           </span>
                         )}
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
-                        {t.hasCalendarInvite && <Calendar size={12} style={{ color: 'var(--state-info)' }} />}
-                        {t.hasAttachments && <Paperclip size={12} style={{ color: 'var(--icon-secondary)' }} />}
-                        {t.isStarred && <Star size={12} fill="var(--state-warning)" color="var(--state-warning)" />}
-                        <span style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
-                          {formatShortTime(t.lastMessageAt)}
-                        </span>
+                      <div style={{ position: 'relative', display: 'flex', alignItems: 'center', flexShrink: 0 }}>
+                        <div className="thread-row-time" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                          {t.hasCalendarInvite && <Calendar size={11.5} style={{ color: 'var(--state-info)' }} />}
+                          {t.hasAttachments && <Paperclip size={11.5} style={{ color: 'var(--icon-secondary)' }} />}
+                          {t.isStarred && <Star size={11.5} fill="var(--state-warning)" color="var(--state-warning)" />}
+                          <span
+                            className="tabular-nums"
+                            style={{ font: 'var(--Label-regular)', fontSize: 11.5, color: 'var(--text-tertiary)' }}
+                          >
+                            {formatShortTime(t.lastMessageAt)}
+                          </span>
+                        </div>
+                        {/* Hover-reveal instant triage actions */}
+                        <div
+                          className="thread-quick-actions"
+                          style={{
+                            position: 'absolute',
+                            right: 0,
+                            top: '50%',
+                            transform: 'translateY(-50%)',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 2,
+                          }}
+                        >
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onArchive(t.id);
+                            }}
+                            title={t.isArchived ? 'Move to inbox' : 'Archive (E)'}
+                            aria-label="Archive"
+                          >
+                            <Archive size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onTrash(t.id);
+                            }}
+                            title="Trash (#)"
+                            aria-label="Trash"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
                       </div>
                     </div>
 
                     <div
                       style={{
-                        font: 'var(--Body2)',
-                        fontWeight: t.isUnread ? 500 : 400,
-                        color: 'var(--text-primary)',
+                        fontSize: 12.5,
+                        lineHeight: '17px',
+                        fontWeight: t.isUnread ? 540 : 420,
+                        color: t.isUnread ? 'var(--text-primary)' : 'var(--text-secondary)',
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                         whiteSpace: 'nowrap',
-                        paddingLeft: 23,
+                        paddingLeft: 22,
                       }}
                     >
                       {t.subject}
@@ -595,28 +680,21 @@ export const InboxView: React.FC<Props> = ({
 
                     <div
                       style={{
-                        font: 'var(--Label-regular)',
-                        color: 'var(--text-secondary)',
+                        fontSize: 12,
+                        lineHeight: '16.5px',
+                        color: 'var(--text-tertiary)',
                         display: '-webkit-box',
-                        WebkitLineClamp: 2,
+                        WebkitLineClamp: hasPills ? 1 : 2,
                         WebkitBoxOrient: 'vertical',
                         overflow: 'hidden',
-                        paddingLeft: 23,
+                        paddingLeft: 22,
                       }}
                     >
                       {stripMarkdown(t.aiSummary || t.snippet)}
                     </div>
 
-                    {((mode === 'inbox' && split === 'all') ||
-                      !t.aiTriaged ||
-                      Boolean(t.otpCode) ||
-                      t.labels.length > 0 ||
-                      t.aiDraft ||
-                      Boolean(t.aiSuggestedEvent && !t.aiSuggestedEvent.createdEventId) ||
-                      t.aiUrgency === 'high' ||
-                      t.aiDates.length > 0 ||
-                      t.snoozedUntil) && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 3, paddingLeft: 23, flexWrap: 'wrap' }}>
+                    {hasPills && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 3, paddingLeft: 22, flexWrap: 'wrap' }}>
                         {t.otpCode && (
                           <button
                             type="button"

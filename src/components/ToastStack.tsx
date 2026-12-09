@@ -24,11 +24,13 @@ export const ToastStack: React.FC<Props> = ({ toasts, onDismiss }) => {
             <button
               className="btn btn-xs"
               style={{
-                background: 'transparent',
+                background: 'rgba(128, 128, 140, 0.22)',
                 color: 'var(--text-primary-inverse)',
-                borderColor: 'var(--border-inverse-strong)',
+                borderColor: 'transparent',
                 height: 22,
                 padding: '0 8px',
+                borderRadius: 'var(--radius-6)',
+                fontWeight: 600,
               }}
               onClick={() => {
                 t.onAction?.();

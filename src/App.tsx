@@ -1382,6 +1382,15 @@ export function App() {
               setActiveNav('inbox');
               setInboxSplit('all');
             }}
+            onJumpSplit={(target) => {
+              setActiveLabelId(null);
+              if (target === 'drafts') {
+                setActiveNav('drafts');
+              } else {
+                setActiveNav('inbox');
+                setInboxSplit(target);
+              }
+            }}
           />
         )}
 

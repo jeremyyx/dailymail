@@ -160,9 +160,9 @@ export const SettingsView: React.FC<Props> = ({
   };
 
   return (
-    <div style={{ flex: 1, overflowY: 'auto', padding: '28px 36px 56px 36px' }}>
-      <div style={{ maxWidth: 680, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 28 }}>
-        <h1 style={{ font: 'var(--Large-Title-Emphasized)', margin: 0 }}>Settings</h1>
+    <div style={{ flex: 1, overflowY: 'auto', padding: '28px 36px 56px 36px', background: 'var(--fill-bg)' }}>
+      <div style={{ maxWidth: 680, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 26 }}>
+        <h1 style={{ fontSize: 24, lineHeight: '30px', fontWeight: 670, letterSpacing: '-0.028em', margin: 0 }}>Settings</h1>
 
         {/* Connected Mailboxes */}
         <section>
@@ -221,7 +221,7 @@ export const SettingsView: React.FC<Props> = ({
                     alignItems: 'center',
                     gap: 10,
                     flexWrap: 'wrap',
-                    paddingLeft: 28,
+                    paddingLeft: 39,
                   }}
                 >
                   <select

@@ -506,18 +506,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   return (
     <div
-      className="modal-overlay"
+      className="modal-overlay instant"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      style={{ alignItems: 'flex-start', paddingTop: '9vh' }}
+      style={{ alignItems: 'flex-start', paddingTop: '10vh' }}
     >
       <div
         className="modal-panel"
         style={{
-          maxWidth: 640,
+          maxWidth: 620,
           width: '94vw',
-          maxHeight: '78vh',
+          maxHeight: '76vh',
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden',
@@ -526,7 +526,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         {/* Top Spotlight Input + Mode Switch */}
         <div
           style={{
-            padding: '12px 14px',
+            padding: '11px 14px',
             borderBottom: '1px solid var(--border-subtle)',
             display: 'flex',
             alignItems: 'center',
@@ -534,12 +534,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           }}
         >
           {mode === 'commands' ? (
-            <Search size={16} style={{ color: 'var(--icon-secondary)', flexShrink: 0 }} />
+            <Search size={15} style={{ color: 'var(--icon-secondary)', flexShrink: 0 }} />
           ) : (
-            <MessageSquareText size={16} style={{ color: 'var(--state-info)', flexShrink: 0 }} />
+            <MessageSquareText size={15} style={{ color: 'var(--state-info)', flexShrink: 0 }} />
           )}
           <input
             ref={inputRef}
+            className="spotlight-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -554,7 +555,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               border: 'none',
               outline: 'none',
               background: 'transparent',
-              font: 'var(--Body1)',
+              fontSize: 14,
+              lineHeight: '20px',
               color: 'var(--text-primary)',
             }}
           />
@@ -594,10 +596,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               <div key={group.section} style={{ marginBottom: 8 }}>
                 <div
                   style={{
-                    padding: '4px 10px',
-                    font: 'var(--Label-Emphasized)',
+                    padding: '5px 10px 3px 10px',
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    letterSpacing: '0.05em',
+                    textTransform: 'uppercase',
                     color: 'var(--text-tertiary)',
-                    fontSize: 11,
                   }}
                 >
                   {group.section}
@@ -613,8 +617,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                       style={{
                         width: '100%',
                         border: 'none',
-                        borderRadius: 'var(--radius-10)',
-                        padding: '8px 10px',
+                        borderRadius: 'var(--radius-8)',
+                        padding: '7px 10px',
                         background: active ? 'var(--fill-hover)' : 'transparent',
                         display: 'flex',
                         alignItems: 'center',

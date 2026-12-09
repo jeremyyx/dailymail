@@ -66,7 +66,7 @@ export const RulesView: React.FC<Props> = ({
   };
 
   return (
-    <div style={{ flex: 1, overflowY: 'auto', padding: '28px 36px 48px 36px' }}>
+    <div style={{ flex: 1, overflowY: 'auto', padding: '28px 36px 48px 36px', background: 'var(--fill-bg)' }}>
       <div style={{ maxWidth: 740, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 24 }}>
         {/* Header */}
         <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16 }}>
@@ -86,9 +86,10 @@ export const RulesView: React.FC<Props> = ({
         <form
           onSubmit={handleCreate}
           style={{
-            background: 'var(--fill-bg)',
-            border: '1px solid var(--border-subtle)',
-            borderRadius: 'var(--radius-16)',
+            background: 'var(--fill-container)',
+            border: '1px solid var(--border-default)',
+            boxShadow: 'var(--shadow-card)',
+            borderRadius: 'var(--radius-12)',
             padding: 16,
             display: 'flex',
             flexDirection: 'column',

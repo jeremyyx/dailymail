@@ -712,19 +712,29 @@ export const ComposerPanel: React.FC<Props> = ({
               <button
                 type="button"
                 className="btn btn-solid btn-xs"
-                style={{ height: 28, padding: '0 12px', borderRadius: 'var(--radius-10)' }}
+                style={{ height: 28, padding: '0 11px', borderRadius: 'var(--radius-8)' }}
                 onClick={() => void executeSend()}
                 disabled={sending}
                 title="Send ready draft (⌘Enter)"
               >
                 <Send size={12} />
                 <span>{sending ? 'Sending…' : 'Send'}</span>
+                <kbd
+                  style={{
+                    fontFamily: 'var(--font-family-code)',
+                    fontSize: 10,
+                    opacity: 0.7,
+                    marginLeft: 2,
+                  }}
+                >
+                  ⌘↵
+                </kbd>
               </button>
             ) : (
               <button
                 type="button"
                 className="btn btn-solid btn-xs"
-                style={{ height: 28, padding: '0 12px', borderRadius: 'var(--radius-10)' }}
+                style={{ height: 28, padding: '0 11px', borderRadius: 'var(--radius-8)' }}
                 onClick={() => handleGenerate({})}
                 disabled={generating}
               >
@@ -1207,6 +1217,7 @@ export const ComposerPanel: React.FC<Props> = ({
 
           {inviteOpen && (
             <div
+              className="popover-menu"
               style={{
                 position: 'absolute',
                 left: 0,
@@ -1215,11 +1226,7 @@ export const ComposerPanel: React.FC<Props> = ({
                 maxHeight: 380,
                 overflowY: 'auto',
                 zIndex: 75,
-                background: 'var(--floating-glass-bg)',
-                backdropFilter: 'blur(60px)',
-                WebkitBackdropFilter: 'blur(60px)',
-                borderRadius: 'var(--radius-12)',
-                boxShadow: 'var(--shadow-dropdown)',
+                transformOrigin: 'bottom left',
                 padding: 10,
                 display: 'flex',
                 flexDirection: 'column',
@@ -1317,17 +1324,14 @@ export const ComposerPanel: React.FC<Props> = ({
 
           {snippetsOpen && (
             <div
+              className="popover-menu"
               style={{
                 position: 'absolute',
                 left: 0,
                 bottom: 'calc(100% + 8px)',
                 width: 260,
                 zIndex: 70,
-                background: 'var(--floating-glass-bg)',
-                backdropFilter: 'blur(60px)',
-                WebkitBackdropFilter: 'blur(60px)',
-                borderRadius: 'var(--radius-12)',
-                boxShadow: 'var(--shadow-dropdown)',
+                transformOrigin: 'bottom left',
                 padding: 5,
               }}
             >
@@ -1435,17 +1439,14 @@ export const ComposerPanel: React.FC<Props> = ({
 
           {scheduleOpen && (
             <div
+              className="popover-menu"
               style={{
                 position: 'absolute',
                 right: 0,
                 bottom: 'calc(100% + 8px)',
                 width: 248,
                 zIndex: 70,
-                background: 'var(--floating-glass-bg)',
-                backdropFilter: 'blur(60px)',
-                WebkitBackdropFilter: 'blur(60px)',
-                borderRadius: 'var(--radius-12)',
-                boxShadow: 'var(--shadow-dropdown)',
+                transformOrigin: 'bottom right',
                 padding: 6,
                 display: 'flex',
                 flexDirection: 'column',

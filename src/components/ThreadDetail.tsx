@@ -362,9 +362,10 @@ export const ThreadDetail: React.FC<Props> = ({
       {/* Top Action Bar */}
       <div
         ref={topBarRef}
+        className="chrome-bar"
         style={{
-          minHeight: 52,
-          padding: '10px 20px',
+          minHeight: 48,
+          padding: '8px 20px',
           borderBottom: '1px solid var(--border-subtle)',
           display: 'flex',
           alignItems: 'center',
@@ -372,6 +373,7 @@ export const ThreadDetail: React.FC<Props> = ({
           gap: 10,
           flexWrap: 'wrap',
           position: 'relative',
+          zIndex: 10,
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: '1 1 180px', flexWrap: 'wrap', position: 'relative' }}>
@@ -425,17 +427,14 @@ export const ThreadDetail: React.FC<Props> = ({
           {/* Deterministic Sender Guardrail Menu */}
           {senderMenuOpen && primarySender && (
             <div
+              className="popover-menu"
               style={{
                 position: 'absolute',
                 left: 0,
                 top: 'calc(100% + 6px)',
                 width: 264,
                 zIndex: 80,
-                background: 'var(--floating-glass-bg)',
-                backdropFilter: 'blur(60px)',
-                WebkitBackdropFilter: 'blur(60px)',
-                borderRadius: 'var(--radius-12)',
-                boxShadow: 'var(--shadow-dropdown)',
+                transformOrigin: 'top left',
                 padding: 5,
                 display: 'flex',
                 flexDirection: 'column',
@@ -521,17 +520,13 @@ export const ThreadDetail: React.FC<Props> = ({
 
           {labelsOpen && (
             <div
+              className="popover-menu"
               style={{
                 position: 'absolute',
                 right: 120,
                 top: 'calc(100% + 6px)',
                 width: 230,
                 zIndex: 80,
-                background: 'var(--floating-glass-bg)',
-                backdropFilter: 'blur(60px)',
-                WebkitBackdropFilter: 'blur(60px)',
-                borderRadius: 'var(--radius-12)',
-                boxShadow: 'var(--shadow-dropdown)',
                 padding: 6,
                 display: 'flex',
                 flexDirection: 'column',
@@ -604,17 +599,13 @@ export const ThreadDetail: React.FC<Props> = ({
 
           {snoozeOpen && (
             <div
+              className="popover-menu"
               style={{
                 position: 'absolute',
                 right: 90,
                 top: 'calc(100% + 6px)',
                 width: 248,
                 zIndex: 80,
-                background: 'var(--floating-glass-bg)',
-                backdropFilter: 'blur(60px)',
-                WebkitBackdropFilter: 'blur(60px)',
-                borderRadius: 'var(--radius-12)',
-                boxShadow: 'var(--shadow-dropdown)',
                 padding: 6,
                 display: 'flex',
                 flexDirection: 'column',
@@ -719,10 +710,19 @@ export const ThreadDetail: React.FC<Props> = ({
       </div>
 
       {/* Scrollable Thread Content */}
-      <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '20px 24px 28px 24px' }}>
-        <div style={{ maxWidth: 760, width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
+      <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '22px 26px 28px 26px' }}>
+        <div style={{ maxWidth: 748, width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
           {/* Subject */}
-          <h1 style={{ font: 'var(--Title1-Emphasized)', fontSize: 19, lineHeight: '26px', margin: 0 }}>
+          <h1
+            style={{
+              fontSize: 20,
+              lineHeight: '27px',
+              fontWeight: 650,
+              letterSpacing: '-0.026em',
+              color: 'var(--text-primary)',
+              margin: '0 0 2px 0',
+            }}
+          >
             {thread.subject}
           </h1>
 
@@ -761,8 +761,8 @@ export const ThreadDetail: React.FC<Props> = ({
               style={{
                 background: 'var(--fill-bg)',
                 border: '1px solid var(--border-subtle)',
-                borderRadius: 'var(--radius-16)',
-                padding: '12px 14px',
+                borderRadius: 'var(--radius-12)',
+                padding: '11px 14px',
               }}
             >
               <button
@@ -864,10 +864,11 @@ export const ThreadDetail: React.FC<Props> = ({
           {thread.aiSuggestedEvent && (
             <div
               style={{
-                background: thread.aiSuggestedEvent.createdEventId ? 'var(--green-10)' : 'var(--fill-control-surface)',
-                border: `1px solid ${thread.aiSuggestedEvent.createdEventId ? 'rgba(18, 183, 106, 0.25)' : 'var(--border-default)'}`,
-                borderRadius: 'var(--radius-16)',
-                padding: '12px 16px',
+                background: thread.aiSuggestedEvent.createdEventId ? 'var(--green-10)' : 'var(--fill-container)',
+                border: `1px solid ${thread.aiSuggestedEvent.createdEventId ? 'rgba(24, 152, 90, 0.25)' : 'var(--border-default)'}`,
+                boxShadow: thread.aiSuggestedEvent.createdEventId ? 'none' : 'var(--shadow-card)',
+                borderRadius: 'var(--radius-12)',
+                padding: '12px 15px',
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 10,
@@ -1037,14 +1038,15 @@ export const ThreadDetail: React.FC<Props> = ({
           )}
 
           {/* Message List */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {messages.map((m) => (
               <article
                 key={m.id}
                 style={{
-                  background: m.isFromMe ? 'var(--fill-bg)' : 'var(--fill-input)',
-                  border: '1px solid var(--border-subtle)',
-                  borderRadius: 'var(--radius-16)',
+                  background: m.isFromMe ? 'var(--fill-bg)' : 'var(--fill-container)',
+                  border: '1px solid var(--border-default)',
+                  boxShadow: m.isFromMe ? 'none' : 'var(--shadow-xs)',
+                  borderRadius: 'var(--radius-12)',
                   padding: '16px 18px',
                   minWidth: 0,
                   overflow: 'hidden',
@@ -1063,11 +1065,12 @@ export const ThreadDetail: React.FC<Props> = ({
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
                     <div
                       style={{
-                        width: 30,
-                        height: 30,
+                        width: 28,
+                        height: 28,
                         borderRadius: 'var(--radius-full)',
-                        background: m.isFromMe ? 'var(--fill-primary)' : 'var(--blue-10)',
-                        color: m.isFromMe ? 'var(--text-primary-inverse)' : 'var(--state-info)',
+                        background: m.isFromMe ? 'var(--fill-primary)' : 'var(--fill-bg)',
+                        color: m.isFromMe ? 'var(--text-primary-inverse)' : 'var(--text-primary)',
+                        border: m.isFromMe ? 'none' : '1px solid var(--border-default)',
                         display: 'inline-flex',
                         alignItems: 'center',
                         justifyContent: 'center',
@@ -1106,7 +1109,10 @@ export const ThreadDetail: React.FC<Props> = ({
                       </div>
                     </div>
                   </div>
-                  <span style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)', flexShrink: 0, whiteSpace: 'nowrap' }}>
+                  <span
+                    className="tabular-nums"
+                    style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)', flexShrink: 0, whiteSpace: 'nowrap' }}
+                  >
                     {formatFullDate(m.sentAt)}
                   </span>
                 </div>
@@ -1271,14 +1277,14 @@ export const ThreadDetail: React.FC<Props> = ({
 
       {/* Pinned Bottom-Right Personal AI Reply Dock */}
       <div
+        className="chrome-bar"
         style={{
           flexShrink: 0,
-          padding: '10px 24px 14px 24px',
+          padding: '10px 26px 13px 26px',
           borderTop: '1px solid var(--border-subtle)',
-          background: 'var(--fill-app)',
         }}
       >
-        <div style={{ maxWidth: 760, width: '100%', margin: '0 auto' }}>
+        <div style={{ maxWidth: 748, width: '100%', margin: '0 auto' }}>
           <ComposerPanel
             thread={thread}
             messages={messages}

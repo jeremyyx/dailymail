@@ -10,7 +10,7 @@ interface Props {
 
 export const ScheduledView: React.FC<Props> = ({ items, onCancel, onRefresh }) => {
   return (
-    <div style={{ flex: 1, overflowY: 'auto', padding: '28px 36px 48px 36px' }}>
+    <div style={{ flex: 1, overflowY: 'auto', padding: '28px 36px 48px 36px', background: 'var(--fill-bg)' }}>
       <div style={{ maxWidth: 740, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
           <div>
@@ -27,9 +27,10 @@ export const ScheduledView: React.FC<Props> = ({ items, onCancel, onRefresh }) =
         {items.length === 0 ? (
           <div
             style={{
-              background: 'var(--fill-bg)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 'var(--radius-16)',
+              background: 'var(--fill-container)',
+              border: '1px solid var(--border-default)',
+              boxShadow: 'var(--shadow-card)',
+              borderRadius: 'var(--radius-12)',
               padding: '44px 20px',
               textAlign: 'center',
               color: 'var(--text-tertiary)',
