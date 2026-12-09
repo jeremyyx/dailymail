@@ -63,6 +63,9 @@ importers:
       concurrently:
         specifier: ^9.1.2
         version: 9.2.5
+      playwright-core:
+        specifier: ^1.65.2
+        version: 1.65.2
       tsx:
         specifier: ^4.19.3
         version: 4.23.15
@@ -1178,6 +1181,11 @@ packages:
 
   pino@10.3.1:
     resolution: {integrity: sha512-r34yH/GlQpKZbU1BvFFqOjhISRo1MNx1tWYsYvmj6KIRHSPMT2+yHOEb1SG6NMvRoHRF0a07kCOox/9yakl1vg==}
+    hasBin: true
+
+  playwright-core@1.65.2:
+    resolution: {integrity: sha512-aHu9F46Mx5ha9iiB+VLZMUUtex3PBw4am9MHptc0IXaJhz++6YXsH96eEyThwCwMkIUiB8TdZcwXqnb3xKDzmA==}
+    engines: {node: '>=20'}
     hasBin: true
 
   postcss@8.5.34:
@@ -2443,6 +2451,8 @@ snapshots:
       safe-stable-stringify: 2.5.0
       sonic-boom: 4.2.1
       thread-stream: 4.2.1
+
+  playwright-core@1.65.2: {}
 
   postcss@8.5.34:
     dependencies:

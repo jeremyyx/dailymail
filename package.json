@@ -11,7 +11,8 @@
     "start": "NODE_ENV=production tsx server/index.ts",
     "typecheck": "tsc --noEmit",
     "test:e2e": "tsx scripts/e2e-whitecollar-test.ts",
-    "demo:1": "tsx scripts/demo1-setup.ts"
+    "demo:1": "tsx scripts/demo1-setup.ts",
+    "demo:1:video": "tsx scripts/record-demo1-video.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",
@@ -34,6 +35,7 @@
     "@types/react-dom": "^19.0.4",
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
+    "playwright-core": "^1.65.2",
     "tsx": "^4.19.3",
     "typescript": "^5.7.3",
     "vite": "^6.1.0"
