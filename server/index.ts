@@ -1552,9 +1552,8 @@ if (fs.existsSync(distDir)) {
   });
 }
 
-const host = process.env.HOST || '0.0.0.0';
-app.listen(config.port, host, () => {
-  console.log(`Tiiny Mail server running on http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${config.port}`);
+app.listen(config.port, config.host, () => {
+  console.log(`Tiiny Mail server running on http://${config.host}:${config.port}`);
   startBackgroundSchedulers();
 
   // Auto-resume AI organization for any accounts that still have untriaged emails
