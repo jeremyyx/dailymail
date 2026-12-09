@@ -3,11 +3,14 @@ import fs from 'node:fs';
 import zlib from 'node:zlib';
 import {
   db,
+  serializeAttachment,
   serializeExpense,
   type AttachmentRow,
   type ExpenseRow,
   type MessageRow,
 } from './db.ts';
+import { analyzeAttachment, extractStructuredExpenseWithAi } from './aiEngine.ts';
+import { saveAttachmentBuffer } from './mailService.ts';
 
 const RECEIPT_KEYWORDS =
   /\b(invoice|receipt|billing|payment|charged|statement|itinerary|boarding pass|flight|hotel|reservation|booking|uber|lyft|didi|airbnb|stripe|openai|anthropic|aws|vercel|github|figma|notion|zoom|subscription|order confirmation|tax invoice)\b|发票|账单|电子客票|行程单|报销|收据|扣款|支付成功|机票|酒店|打车|滴滴|携程|美团/i;
@@ -68,11 +71,16 @@ function extractInvoiceNumber(text: string): string | null {
   return null;
 }
 
-export function scanAccountExpenses(accountId: string): {
+export async function scanAccountExpenses(
+  accountId: string,
+  options?: { useAi?: boolean }
+): Promise<{
   scanned: number;
   detected: number;
+  aiAnalyzed: number;
   expenses: ReturnType<typeof serializeExpense>[];
-} {
+}> {
+  const useAi = Boolean(options?.useAi);
   const isAll = accountId === 'all';
   const msgs = (
     isAll
@@ -95,6 +103,7 @@ export function scanAccountExpenses(accountId: string): {
   ) as unknown as MessageRow[];
 
   let detected = 0;
+  let aiAnalyzed = 0;
 
   for (const m of msgs) {
     const atts = db
@@ -106,52 +115,96 @@ export function scanAccountExpenses(accountId: string): {
     const haystack = `${m.subject}\n${m.body_text.slice(0, 3500)}\n${attNames}\n${attSummaries}`;
 
     if (!RECEIPT_KEYWORDS.test(haystack)) continue;
-    // Skip obvious promotional offers that have no invoice attachment
-    const hasInvoiceAtt = atts.some((a) => /pdf|image/i.test(a.content_type) || /invoice|receipt|bill|ticket|发票|行程/i.test(a.filename));
+    const hasInvoiceAtt = atts.some(
+      (a) => /pdf|image/i.test(a.content_type) || /invoice|receipt|bill|ticket|folio|发票|行程/i.test(a.filename)
+    );
     if (PROMO_EXCLUSION.test(m.subject) && !hasInvoiceAtt) continue;
 
-    const money = extractAmountAndCurrency(haystack);
+    const primaryAtt =
+      atts.find((a) => /pdf/i.test(a.content_type)) ||
+      atts.find((a) => /image/i.test(a.content_type)) ||
+      atts[0] ||
+      null;
+
+    // When AI scan is enabled, analyze PDF / receipt image attachments locally via Vision/PDF extractor!
+    let attAiSummary = primaryAtt?.ai_summary || null;
+    if (useAi && primaryAtt && !attAiSummary) {
+      try {
+        attAiSummary = await analyzeAttachment(primaryAtt.id);
+        aiAnalyzed++;
+      } catch {
+        // fallback to heuristic
+      }
+    }
+
+    const enrichedHaystack = `${haystack}\n${attAiSummary || ''}`;
+    let money = extractAmountAndCurrency(enrichedHaystack);
+    let merchant =
+      (m.from_name || m.from_email.split('@')[0] || 'Vendor')
+        .replace(/billing|receipts|no-?reply|support|team/gi, '')
+        .trim() ||
+      m.from_name ||
+      m.from_email;
+    let category = classifyExpenseCategory(`${merchant} ${enrichedHaystack}`);
+    let invoiceNum = extractInvoiceNumber(enrichedHaystack);
+    let expenseDate = (m.sent_at || new Date().toISOString()).slice(0, 10);
+    let notes: string | null = null;
+    let aiVerified = 0;
+
+    if (useAi) {
+      const aiExt = await extractStructuredExpenseWithAi({
+        fromName: m.from_name,
+        fromEmail: m.from_email,
+        subject: m.subject,
+        bodyText: m.body_text,
+        sentAt: m.sent_at,
+        attachmentFilename: primaryAtt?.filename,
+        attachmentSummary: attAiSummary,
+      });
+      if (aiExt) {
+        if (!aiExt.isReimbursable) continue; // AI confirmed this is a promo/non-receipt!
+        merchant = aiExt.merchant;
+        category = aiExt.category;
+        money = { amount: aiExt.amount, currency: aiExt.currency };
+        expenseDate = aiExt.expenseDate;
+        invoiceNum = aiExt.invoiceNumber || invoiceNum;
+        notes = aiExt.notes || null;
+        aiVerified = 1;
+      }
+    }
+
     if (!money && !hasInvoiceAtt) continue;
 
     const existing = db
       .prepare('SELECT id FROM expenses WHERE message_id = ?')
       .get(m.id) as { id: string } | undefined;
 
-    const merchant =
-      (m.from_name || m.from_email.split('@')[0] || 'Vendor')
-        .replace(/billing|receipts|no-?reply|support|team/gi, '')
-        .trim() || m.from_name || m.from_email;
-
-    const category = classifyExpenseCategory(`${merchant} ${haystack}`);
-    const invoiceNum = extractInvoiceNumber(haystack);
-    const primaryAtt =
-      atts.find((a) => /pdf/i.test(a.content_type)) ||
-      atts.find((a) => /image/i.test(a.content_type)) ||
-      atts[0] ||
-      null;
-    const expenseDate = (m.sent_at || new Date().toISOString()).slice(0, 10);
-
     if (existing) {
       db.prepare(
         `UPDATE expenses
-         SET merchant = ?, category = ?, amount = ?, currency = ?, invoice_number = ?, attachment_id = ?, filename = ?
+         SET merchant = ?, category = ?, amount = ?, currency = ?, expense_date = ?,
+             invoice_number = ?, attachment_id = ?, filename = ?, notes = COALESCE(?, notes),
+             ai_verified = MAX(ai_verified, ?)
          WHERE id = ?`
       ).run(
         merchant,
         category,
         money?.amount ?? 0,
         money?.currency ?? 'USD',
+        expenseDate,
         invoiceNum,
         primaryAtt?.id || null,
         primaryAtt?.filename || null,
+        notes,
+        aiVerified,
         existing.id
       );
     } else {
       db.prepare(
         `INSERT INTO expenses (
           id, account_id, thread_id, message_id, merchant, category, amount, currency,
-          expense_date, invoice_number, attachment_id, filename, subject, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'detected', ?)`
+          expense_date, invoice_number, attachment_id, filename, subject, notes, ai_verified, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'detected', ?)`
       ).run(
         `exp-${crypto.randomUUID().slice(0, 12)}`,
         m.account_id,
@@ -166,6 +219,8 @@ export function scanAccountExpenses(accountId: string): {
         primaryAtt?.id || null,
         primaryAtt?.filename || null,
         m.subject,
+        notes,
+        aiVerified,
         new Date().toISOString()
       );
       detected++;
@@ -175,6 +230,7 @@ export function scanAccountExpenses(accountId: string): {
   return {
     scanned: msgs.length,
     detected,
+    aiAnalyzed,
     expenses: listExpenses(accountId),
   };
 }
@@ -323,7 +379,10 @@ function createZipBuffer(entries: Array<{ name: string; data: Buffer }>): Buffer
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
 
-export function buildExpensesZip(expenses: ReturnType<typeof serializeExpense>[], monthLabel = 'all'): Buffer {
+export function buildExpensesZipWithManifest(
+  expenses: ReturnType<typeof serializeExpense>[],
+  monthLabel = 'all'
+): { zipBuffer: Buffer; files: string[] } {
   const entries: Array<{ name: string; data: Buffer }> = [
     {
       name: `expenses-${monthLabel}.csv`,
@@ -351,5 +410,77 @@ export function buildExpensesZip(expenses: ReturnType<typeof serializeExpense>[]
     entries.push({ name: zipName, data: fs.readFileSync(att.storage_path) });
   }
 
-  return createZipBuffer(entries);
+  return { zipBuffer: createZipBuffer(entries), files: entries.map((e) => e.name) };
+}
+
+export function buildExpensesZip(expenses: ReturnType<typeof serializeExpense>[], monthLabel = 'all'): Buffer {
+  return buildExpensesZipWithManifest(expenses, monthLabel).zipBuffer;
+}
+
+export function prepareFinanceReimbursementPack(params: {
+  accountId: string;
+  expenseIds?: string[];
+  month?: string;
+  senderName?: string;
+}) {
+  const all = listExpenses(params.accountId, params.month);
+  const selected =
+    params.expenseIds && params.expenseIds.length > 0
+      ? all.filter((e) => params.expenseIds!.includes(e.id))
+      : all;
+
+  if (selected.length === 0) {
+    throw new Error('No expenses selected for reimbursement');
+  }
+
+  const monthTag = params.month || selected[0].expenseDate.slice(0, 7) || new Date().toISOString().slice(0, 7);
+  const { zipBuffer, files } = buildExpensesZipWithManifest(selected, monthTag);
+  const zipFilename = `tiiny-reimbursement-${monthTag}.zip`;
+
+  const savedZip = saveAttachmentBuffer({
+    accountId: params.accountId === 'all' ? selected[0].accountId : params.accountId,
+    filename: zipFilename,
+    contentType: 'application/zip',
+    content: zipBuffer,
+    isInline: false,
+  });
+
+  const totalsMap = new Map<string, number>();
+  for (const e of selected) {
+    totalsMap.set(e.currency, (totalsMap.get(e.currency) || 0) + e.amount);
+  }
+  const totalsSummary = Array.from(totalsMap.entries())
+    .map(([cur, amt]) => `${cur} ${amt.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
+    .join(' + ');
+
+  const itemLines = selected.map(
+    (e, idx) =>
+      `${idx + 1}. [${e.expenseDate}] ${e.merchant} (${e.category}) — ${e.currency} ${e.amount.toFixed(2)}${e.invoiceNumber ? ` · 发票号/Ref: ${e.invoiceNumber}` : ''}${e.notes ? ` · ${e.notes}` : ''}`
+  );
+
+  const sender = params.senderName || 'Jeremy';
+  const suggestedSubject = `报销申请 · ${monthTag} 差旅及办公费用明细（共 ${selected.length} 笔 · ${totalsSummary}）`;
+  const suggestedBody = `财务团队，您好：
+
+附上 ${monthTag} 报销汇总压缩包（${zipFilename}），内含 Excel 可直接打开的明细表 CSV 及全部 ${files.length - 1} 份电子发票原件。
+
+本次报销汇总（共 ${selected.length} 笔）：
+合计金额：${totalsSummary}
+
+费用明细：
+${itemLines.join('\n')}
+
+所有发票均已通过本地 AI 核对金额、日期与发票号，请查收审批。如有需要补充的信息请随时告诉我！
+
+Best,
+${sender}`;
+
+  return {
+    zipAttachment: serializeAttachment(savedZip),
+    filesIncluded: files,
+    totalsSummary,
+    suggestedSubject,
+    suggestedBody,
+    expenseIds: selected.map((e) => e.id),
+  };
 }

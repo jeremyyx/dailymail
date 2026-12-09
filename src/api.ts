@@ -443,10 +443,29 @@ export const api = {
     return request<{ expenses: ExpenseItem[] }>(`/api/expenses?${params.toString()}`);
   },
 
-  scanExpenses: (accountId = 'all') =>
-    request<{ scanned: number; detected: number; expenses: ExpenseItem[] }>('/api/expenses/scan', {
+  scanExpenses: (accountId = 'all', useAi = false) =>
+    request<{ scanned: number; detected: number; aiAnalyzed?: number; expenses: ExpenseItem[] }>('/api/expenses/scan', {
       method: 'POST',
-      body: JSON.stringify({ accountId }),
+      body: JSON.stringify({ accountId, useAi }),
+    }),
+
+  prepareFinancePack: (payload: { accountId: string; expenseIds?: string[]; month?: string }) =>
+    request<{
+      zipAttachment: MailAttachment;
+      filesIncluded: string[];
+      totalsSummary: string;
+      suggestedSubject: string;
+      suggestedBody: string;
+      expenseIds: string[];
+    }>('/api/expenses/prepare-finance-pack', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  markExpensesSubmitted: (expenseIds: string[]) =>
+    request<{ ok: boolean; count: number }>('/api/expenses/mark-submitted', {
+      method: 'POST',
+      body: JSON.stringify({ expenseIds }),
     }),
 
   updateExpense: (id: string, patch: Partial<ExpenseItem>) =>

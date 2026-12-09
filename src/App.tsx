@@ -1140,7 +1140,9 @@ export function App() {
         {activeNav === 'expenses' && (
           <ExpensesView
             accountId={activeAccountId}
+            undoSendSeconds={undoSendSeconds}
             onOpenThread={handleJumpToThread}
+            onQueuedSend={handleQueuedSend}
             onToast={pushToast}
           />
         )}

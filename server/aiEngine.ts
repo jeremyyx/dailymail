@@ -1276,3 +1276,92 @@ export async function analyzeAttachment(attachmentId: string, forceRefresh = fal
   db.prepare('UPDATE attachments SET ai_summary = ? WHERE id = ?').run(finalSummary, att.id);
   return finalSummary;
 }
+
+export interface StructuredExpenseExtraction {
+  isReimbursable: boolean;
+  merchant: string;
+  category: 'Flight' | 'Hotel' | 'Transit' | 'Software / SaaS' | 'Dining' | 'Other';
+  amount: number;
+  currency: string;
+  expenseDate: string;
+  invoiceNumber: string | null;
+  notes: string;
+}
+
+export async function extractStructuredExpenseWithAi(params: {
+  fromName: string;
+  fromEmail: string;
+  subject: string;
+  bodyText: string;
+  sentAt: string;
+  attachmentFilename?: string | null;
+  attachmentSummary?: string | null;
+}): Promise<StructuredExpenseExtraction | null> {
+  const prompt = `Extract structured business expense / reimbursement details from this email and its analyzed attachment.
+Return ONLY valid JSON:
+{
+  "isReimbursable": true or false (false if this is a promotional offer, marketing coupon, or newsletter rather than a real paid receipt/invoice),
+  "merchant": "clean vendor name",
+  "category": "Flight" | "Hotel" | "Transit" | "Software / SaaS" | "Dining" | "Other",
+  "amount": number (exact total paid, e.g. 2180.00),
+  "currency": "CNY" | "USD" | "EUR" | "GBP" | "HKD" | "JPY",
+  "expenseDate": "YYYY-MM-DD",
+  "invoiceNumber": "string or null",
+  "notes": "short 6-14 word summary of trip/item (same language as email/receipt, plain text)"
+}
+
+From: ${params.fromName} <${params.fromEmail}>
+Date: ${params.sentAt.slice(0, 10)}
+Subject: ${params.subject}
+Email Body:
+${params.bodyText.slice(0, 1800)}
+${params.attachmentFilename ? `\nAttachment (${params.attachmentFilename}) AI Extraction:\n${params.attachmentSummary || '(no summary)'}` : ''}`;
+
+  try {
+    const raw = await callAi(
+      [
+        {
+          role: 'system',
+          content:
+            'You are a meticulous Finance & Reimbursement AI assistant. Extract exact invoice totals, currencies, dates, and invoice numbers with zero hallucination. Reject promotional coupons as isReimbursable: false. Return ONLY valid JSON.',
+        },
+        { role: 'user', content: prompt },
+      ],
+      { temperature: 0.1, maxTokens: 320, thinking: false }
+    );
+    const parsed = parseJsonLoose<Partial<StructuredExpenseExtraction>>(raw, {});
+    if (parsed.isReimbursable === false) {
+      return {
+        isReimbursable: false,
+        merchant: '',
+        category: 'Other',
+        amount: 0,
+        currency: 'USD',
+        expenseDate: params.sentAt.slice(0, 10),
+        invoiceNumber: null,
+        notes: '',
+      };
+    }
+    const validCategories = ['Flight', 'Hotel', 'Transit', 'Software / SaaS', 'Dining', 'Other'] as const;
+    const cat = validCategories.includes(parsed.category as (typeof validCategories)[number])
+      ? (parsed.category as StructuredExpenseExtraction['category'])
+      : 'Other';
+    const amt = Number(parsed.amount);
+    if (!Number.isFinite(amt) || amt <= 0) return null;
+    return {
+      isReimbursable: true,
+      merchant: String(parsed.merchant || params.fromName || 'Vendor').trim(),
+      category: cat,
+      amount: Math.round(amt * 100) / 100,
+      currency: String(parsed.currency || 'USD').toUpperCase().slice(0, 6),
+      expenseDate:
+        parsed.expenseDate && /^\d{4}-\d{2}-\d{2}$/.test(parsed.expenseDate)
+          ? parsed.expenseDate
+          : params.sentAt.slice(0, 10),
+      invoiceNumber: parsed.invoiceNumber ? String(parsed.invoiceNumber).trim() : null,
+      notes: String(parsed.notes || '').trim().slice(0, 140),
+    };
+  } catch {
+    return null;
+  }
+}

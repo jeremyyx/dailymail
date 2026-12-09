@@ -1,20 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Archive,
+  Check,
+  CheckCircle2,
   Download,
   ExternalLink,
   FileSpreadsheet,
   Paperclip,
   Receipt,
   RefreshCw,
+  Send,
+  Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { ExpenseItem } from '../types';
+import type { ExpenseItem, MailAttachment } from '../types';
 
 interface Props {
   accountId: string | null;
+  undoSendSeconds: number;
   onOpenThread: (threadId: string) => void;
+  onQueuedSend: (scheduledId: string, recipientLabel: string, isScheduledLater: boolean) => void;
   onToast: (msg: string) => void;
 }
 
@@ -27,11 +34,29 @@ const CATEGORY_PILL: Record<string, string> = {
   Other: 'pill-neutral',
 };
 
-export const ExpensesView: React.FC<Props> = ({ accountId, onOpenThread, onToast }) => {
+export const ExpensesView: React.FC<Props> = ({
+  accountId,
+  undoSendSeconds,
+  onOpenThread,
+  onQueuedSend,
+  onToast,
+}) => {
   const [expenses, setExpenses] = useState<ExpenseItem[]>([]);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [selectedMonth, setSelectedMonth] = useState<string>('');
+
+  // Send-to-Finance modal state
+  const [financeOpen, setFinanceOpen] = useState(false);
+  const [preparingPack, setPreparingPack] = useState(false);
+  const [sendingFinance, setSendingFinance] = useState(false);
+  const [financeTo, setFinanceTo] = useState('finance@tiiny.ai');
+  const [financeSubject, setFinanceSubject] = useState('');
+  const [financeBody, setFinanceBody] = useState('');
+  const [financeZip, setFinanceZip] = useState<MailAttachment | null>(null);
+  const [financeFiles, setFinanceFiles] = useState<string[]>([]);
+  const [financeExpenseIds, setFinanceExpenseIds] = useState<string[]>([]);
 
   const loadExpenses = useCallback(async () => {
     if (!accountId) return;
@@ -39,6 +64,7 @@ export const ExpensesView: React.FC<Props> = ({ accountId, onOpenThread, onToast
     try {
       const res = await api.getExpenses(accountId, selectedMonth || undefined);
       setExpenses(res.expenses);
+      setSelectedIds(new Set(res.expenses.filter((e) => e.status !== 'submitted').map((e) => e.id)));
     } catch {
       // ignore
     } finally {
@@ -50,18 +76,20 @@ export const ExpensesView: React.FC<Props> = ({ accountId, onOpenThread, onToast
     void loadExpenses();
   }, [loadExpenses]);
 
-  const handleScan = async () => {
+  const handleScan = async (useAi = true) => {
     if (!accountId) return;
     setScanning(true);
     try {
-      const res = await api.scanExpenses(accountId);
-      setExpenses(
-        selectedMonth ? res.expenses.filter((e) => e.expenseDate.startsWith(selectedMonth)) : res.expenses
-      );
+      const res = await api.scanExpenses(accountId, useAi);
+      const filtered = selectedMonth
+        ? res.expenses.filter((e) => e.expenseDate.startsWith(selectedMonth))
+        : res.expenses;
+      setExpenses(filtered);
+      setSelectedIds(new Set(filtered.filter((e) => e.status !== 'submitted').map((e) => e.id)));
       onToast(
-        res.detected > 0
-          ? `Found ${res.detected} new receipt${res.detected === 1 ? '' : 's'} across ${res.scanned} emails`
-          : `Scanned ${res.scanned} emails — receipts are up to date`
+        useAi
+          ? `Local AI scanned ${res.scanned} emails & analyzed ${res.aiAnalyzed || 0} PDF/image invoices (${filtered.length} reimbursable)`
+          : `Scanned ${res.scanned} emails — ${filtered.length} receipts ready`
       );
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Expense scan failed');
@@ -70,40 +98,110 @@ export const ExpensesView: React.FC<Props> = ({ accountId, onOpenThread, onToast
     }
   };
 
+  const handleOpenFinanceModal = async () => {
+    if (!accountId || expenses.length === 0) return;
+    const ids = selectedIds.size > 0 ? Array.from(selectedIds) : expenses.map((e) => e.id);
+    setPreparingPack(true);
+    try {
+      const pack = await api.prepareFinancePack({
+        accountId,
+        expenseIds: ids,
+        month: selectedMonth || undefined,
+      });
+      setFinanceZip(pack.zipAttachment);
+      setFinanceFiles(pack.filesIncluded);
+      setFinanceSubject(pack.suggestedSubject);
+      setFinanceBody(pack.suggestedBody);
+      setFinanceExpenseIds(pack.expenseIds);
+      setFinanceOpen(true);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not prepare reimbursement pack');
+    } finally {
+      setPreparingPack(false);
+    }
+  };
+
+  const handleSendToFinance = async () => {
+    if (!accountId || !financeTo.trim() || !financeZip) return;
+    setSendingFinance(true);
+    try {
+      const targetAccountId = accountId === 'all' ? expenses[0]?.accountId || accountId : accountId;
+      const res = await api.queueSend({
+        accountId: targetAccountId,
+        to: [{ name: 'Finance Team', email: financeTo.trim() }],
+        subject: financeSubject.trim(),
+        bodyText: financeBody.trim(),
+        attachmentIds: [financeZip.id],
+        undoSeconds: undoSendSeconds,
+      });
+      await api.markExpensesSubmitted(financeExpenseIds);
+      setExpenses((prev) =>
+        prev.map((e) => (financeExpenseIds.includes(e.id) ? { ...e, status: 'submitted' } : e))
+      );
+      setSelectedIds(new Set());
+      setFinanceOpen(false);
+      onQueuedSend(res.scheduled.id, financeTo.trim(), false);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not send reimbursement email');
+    } finally {
+      setSendingFinance(false);
+    }
+  };
+
   const handleDelete = async (id: string) => {
     await api.deleteExpense(id);
     setExpenses((prev) => prev.filter((e) => e.id !== id));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
     onToast('Removed item from reimbursement list');
   };
 
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const activeForTotals = useMemo(() => {
+    if (selectedIds.size === 0) return expenses;
+    return expenses.filter((e) => selectedIds.has(e.id));
+  }, [expenses, selectedIds]);
+
   const totalsByCurrency = useMemo(() => {
     const map = new Map<string, number>();
-    for (const e of expenses) {
+    for (const e of activeForTotals) {
       map.set(e.currency, (map.get(e.currency) || 0) + e.amount);
     }
     return Array.from(map.entries());
-  }, [expenses]);
+  }, [activeForTotals]);
 
   const attachmentCount = expenses.filter((e) => Boolean(e.attachmentId)).length;
+  const aiVerifiedCount = expenses.filter((e) => e.aiVerified).length;
   const csvUrl = `/api/expenses/export.csv?accountId=${encodeURIComponent(accountId || 'all')}${selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : ''}`;
   const zipUrl = `/api/expenses/export.zip?accountId=${encodeURIComponent(accountId || 'all')}${selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : ''}`;
 
   return (
     <div style={{ flex: 1, overflowY: 'auto', padding: '28px 32px' }}>
-      <div style={{ maxWidth: 960, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 }}>
+      <div style={{ maxWidth: 1000, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 }}>
         {/* Header */}
         <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
           <div>
             <h1 style={{ font: 'var(--Heading2)', margin: 0 }}>Expenses &amp; invoices</h1>
             <p style={{ font: 'var(--Body2)', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>
-              Auto-aggregated flights, hotels, transit, and SaaS receipts ready for month-end reimbursement.
+              Local AI reads flight PDFs, hotel receipt photos (Vision), transit &amp; SaaS bills into a one-click reimbursement pack.
             </p>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <input
               type="month"
               className="input input-compact"
-              style={{ width: 150 }}
+              style={{ width: 146 }}
               value={selectedMonth}
               onChange={(e) => setSelectedMonth(e.target.value)}
               title="Filter by month"
@@ -113,23 +211,41 @@ export const ExpensesView: React.FC<Props> = ({ accountId, onOpenThread, onToast
                 All months
               </button>
             )}
-            <button type="button" className="btn btn-outline btn-sm" onClick={handleScan} disabled={scanning}>
-              <RefreshCw size={13} className={scanning ? 'spin' : ''} />
-              <span>{scanning ? 'Scanning…' : 'Scan inbox'}</span>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm"
+              onClick={() => void handleScan(true)}
+              disabled={scanning}
+            >
+              {scanning ? (
+                <RefreshCw size={13} className="spin" />
+              ) : (
+                <Sparkles size={13} style={{ color: 'var(--icon-emphasis)' }} />
+              )}
+              <span>{scanning ? 'AI reading PDFs & photos…' : 'AI Scan Inbox'}</span>
             </button>
             <a href={csvUrl} download className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
               <FileSpreadsheet size={13} />
-              <span>Export CSV</span>
+              <span>CSV</span>
             </a>
-            <a href={zipUrl} download className="btn btn-solid btn-sm" style={{ textDecoration: 'none' }}>
+            <a href={zipUrl} download className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
               <Archive size={13} />
               <span>Download ZIP</span>
             </a>
+            <button
+              type="button"
+              className="btn btn-solid btn-sm"
+              disabled={expenses.length === 0 || preparingPack}
+              onClick={handleOpenFinanceModal}
+            >
+              <Send size={13} />
+              <span>{preparingPack ? 'Packing ZIP…' : 'Send to Finance'}</span>
+            </button>
           </div>
         </div>
 
         {/* Summary KPI Strip */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 12 }}>
           <div
             style={{
               background: 'var(--fill-bg)',
@@ -138,8 +254,13 @@ export const ExpensesView: React.FC<Props> = ({ accountId, onOpenThread, onToast
               padding: 16,
             }}
           >
-            <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>Receipts detected</div>
-            <div style={{ font: 'var(--Heading2)', marginTop: 4 }}>{expenses.length}</div>
+            <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>Reimbursable receipts</div>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginTop: 4 }}>
+              <span style={{ font: 'var(--Heading2)' }}>{expenses.length}</span>
+              {aiVerifiedCount > 0 && (
+                <span className="pill pill-blue">{aiVerifiedCount} AI verified</span>
+              )}
+            </div>
           </div>
 
           <div
@@ -150,7 +271,11 @@ export const ExpensesView: React.FC<Props> = ({ accountId, onOpenThread, onToast
               padding: 16,
             }}
           >
-            <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>Total spend</div>
+            <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+              {selectedIds.size > 0 && selectedIds.size < expenses.length
+                ? `Selected spend (${selectedIds.size})`
+                : 'Total reimbursable spend'}
+            </div>
             <div style={{ font: 'var(--Heading3)', marginTop: 6, display: 'flex', flexDirection: 'column', gap: 2 }}>
               {totalsByCurrency.length === 0 ? (
                 <span>0.00</span>
@@ -172,7 +297,7 @@ export const ExpensesView: React.FC<Props> = ({ accountId, onOpenThread, onToast
               padding: 16,
             }}
           >
-            <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>Invoice files attached</div>
+            <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>Original invoices attached</div>
             <div style={{ font: 'var(--Heading2)', marginTop: 4 }}>{attachmentCount}</div>
           </div>
         </div>
@@ -200,12 +325,12 @@ export const ExpensesView: React.FC<Props> = ({ accountId, onOpenThread, onToast
           >
             <Receipt size={28} strokeWidth={1.5} style={{ color: 'var(--icon-secondary)' }} />
             <div style={{ font: 'var(--Title2-Emphasized)' }}>No receipts collected yet</div>
-            <div style={{ font: 'var(--Body2)', color: 'var(--text-secondary)', maxWidth: 420 }}>
-              Click <strong>Scan inbox</strong> to automatically extract flights, hotels, ride receipts, SaaS bills, and PDF invoices into a one-click reimbursement pack.
+            <div style={{ font: 'var(--Body2)', color: 'var(--text-secondary)', maxWidth: 460 }}>
+              Click <strong>AI Scan Inbox</strong> to read flight PDFs, hotel folio photos (via Local Vision), ride receipts &amp; SaaS bills — while automatically ignoring promotional spam.
             </div>
-            <button type="button" className="btn btn-solid btn-sm" onClick={handleScan} disabled={scanning}>
-              <RefreshCw size={13} className={scanning ? 'spin' : ''} />
-              <span>{scanning ? 'Scanning…' : 'Scan inbox for receipts'}</span>
+            <button type="button" className="btn btn-solid btn-sm" onClick={() => void handleScan(true)} disabled={scanning}>
+              {scanning ? <RefreshCw size={13} className="spin" /> : <Sparkles size={13} />}
+              <span>{scanning ? 'AI reading PDFs & photos…' : 'AI Scan Inbox for Receipts'}</span>
             </button>
           </div>
         ) : (
@@ -221,80 +346,279 @@ export const ExpensesView: React.FC<Props> = ({ accountId, onOpenThread, onToast
               <table style={{ width: '100%', borderCollapse: 'collapse', font: 'var(--Body2)' }}>
                 <thead>
                   <tr style={{ background: 'var(--fill-bg)', borderBottom: '1px solid var(--border-subtle)', textAlign: 'left' }}>
-                    <th style={{ padding: '10px 14px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Date</th>
-                    <th style={{ padding: '10px 14px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Merchant</th>
-                    <th style={{ padding: '10px 14px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Category</th>
-                    <th style={{ padding: '10px 14px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', textAlign: 'right' }}>Amount</th>
-                    <th style={{ padding: '10px 14px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Attachment</th>
-                    <th style={{ padding: '10px 14px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', textAlign: 'right' }}>Actions</th>
+                    <th style={{ padding: '10px 12px', width: 34 }}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (selectedIds.size === expenses.length) setSelectedIds(new Set());
+                          else setSelectedIds(new Set(expenses.map((e) => e.id)));
+                        }}
+                        aria-label="Select all expenses"
+                        style={{
+                          width: 16,
+                          height: 16,
+                          borderRadius: 'var(--radius-4)',
+                          border: selectedIds.size === expenses.length ? 'none' : '1px solid var(--border-default)',
+                          background: selectedIds.size === expenses.length ? 'var(--fill-control-selected)' : 'transparent',
+                          color: 'var(--icon-primary-inverse)',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          cursor: 'pointer',
+                          padding: 0,
+                        }}
+                      >
+                        {selectedIds.size === expenses.length && <Check size={11} strokeWidth={2.5} />}
+                      </button>
+                    </th>
+                    <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Date</th>
+                    <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Merchant &amp; Details</th>
+                    <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Category</th>
+                    <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', textAlign: 'right' }}>Amount</th>
+                    <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Invoice File</th>
+                    <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {expenses.map((exp) => (
-                    <tr key={exp.id} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
-                      <td style={{ padding: '10px 14px', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
-                        {exp.expenseDate}
-                      </td>
-                      <td style={{ padding: '10px 14px' }}>
-                        <div style={{ fontWeight: 500, color: 'var(--text-primary)' }}>{exp.merchant}</div>
-                        <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)', maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {exp.subject}
-                        </div>
-                      </td>
-                      <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
-                        <span className={`pill ${CATEGORY_PILL[exp.category] || 'pill-neutral'}`}>{exp.category}</span>
-                      </td>
-                      <td style={{ padding: '10px 14px', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 600 }}>
-                        {exp.currency} {exp.amount.toFixed(2)}
-                      </td>
-                      <td style={{ padding: '10px 14px' }}>
-                        {exp.downloadUrl ? (
-                          <a
-                            href={`${exp.downloadUrl}?download=1`}
-                            download={exp.filename || undefined}
-                            className="btn btn-outline btn-xs"
-                            style={{ textDecoration: 'none', height: 24 }}
-                          >
-                            <Paperclip size={11} />
-                            <span style={{ maxWidth: 130, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {exp.filename || 'Invoice'}
-                            </span>
-                            <Download size={10} />
-                          </a>
-                        ) : (
-                          <span style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>Email receipt</span>
-                        )}
-                      </td>
-                      <td style={{ padding: '10px 14px', textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  {expenses.map((exp) => {
+                    const checked = selectedIds.has(exp.id);
+                    return (
+                      <tr key={exp.id} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                        <td style={{ padding: '10px 12px' }}>
                           <button
                             type="button"
-                            className="icon-btn"
-                            style={{ width: 26, height: 26 }}
-                            onClick={() => onOpenThread(exp.threadId)}
-                            title="Open source email"
+                            onClick={() => toggleSelect(exp.id)}
+                            aria-label={`Select ${exp.merchant}`}
+                            style={{
+                              width: 16,
+                              height: 16,
+                              borderRadius: 'var(--radius-4)',
+                              border: checked ? 'none' : '1px solid var(--border-default)',
+                              background: checked ? 'var(--fill-control-selected)' : 'transparent',
+                              color: 'var(--icon-primary-inverse)',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              cursor: 'pointer',
+                              padding: 0,
+                            }}
                           >
-                            <ExternalLink size={13} />
+                            {checked && <Check size={11} strokeWidth={2.5} />}
                           </button>
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            style={{ width: 26, height: 26 }}
-                            onClick={() => void handleDelete(exp.id)}
-                            title="Remove expense"
+                        </td>
+                        <td style={{ padding: '10px 12px', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
+                          {exp.expenseDate}
+                        </td>
+                        <td style={{ padding: '10px 12px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span style={{ fontWeight: 500, color: 'var(--text-primary)' }}>{exp.merchant}</span>
+                            {exp.aiVerified && (
+                              <span className="pill pill-blue" style={{ height: 18, fontSize: 10 }}>
+                                <Sparkles size={9} /> AI
+                              </span>
+                            )}
+                            {exp.status === 'submitted' && (
+                              <span className="pill pill-green" style={{ height: 18, fontSize: 10 }}>
+                                <CheckCircle2 size={9} /> Submitted
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            style={{
+                              font: 'var(--Label-regular)',
+                              color: 'var(--text-tertiary)',
+                              maxWidth: 230,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
                           >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                            {exp.invoiceNumber ? `#${exp.invoiceNumber} · ` : ''}
+                            {exp.notes || exp.subject}
+                          </div>
+                        </td>
+                        <td style={{ padding: '10px 12px', whiteSpace: 'nowrap' }}>
+                          <span className={`pill ${CATEGORY_PILL[exp.category] || 'pill-neutral'}`}>{exp.category}</span>
+                        </td>
+                        <td style={{ padding: '10px 12px', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 600 }}>
+                          {exp.currency} {exp.amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </td>
+                        <td style={{ padding: '10px 12px' }}>
+                          {exp.downloadUrl ? (
+                            <a
+                              href={`${exp.downloadUrl}?download=1`}
+                              download={exp.filename || undefined}
+                              className="btn btn-outline btn-xs"
+                              style={{ textDecoration: 'none', height: 24 }}
+                            >
+                              <Paperclip size={11} />
+                              <span style={{ maxWidth: 115, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {exp.filename || 'Invoice'}
+                              </span>
+                              <Download size={10} />
+                            </a>
+                          ) : (
+                            <span style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>Email receipt</span>
+                          )}
+                        </td>
+                        <td style={{ padding: '10px 12px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 26, height: 26 }}
+                              onClick={() => onOpenThread(exp.threadId)}
+                              title="Open source email"
+                            >
+                              <ExternalLink size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 26, height: 26 }}
+                              onClick={() => void handleDelete(exp.id)}
+                              title="Remove expense"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           </div>
         )}
       </div>
+
+      {/* Send Reimbursement Pack to Finance Modal */}
+      {financeOpen && (
+        <div
+          className="modal-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setFinanceOpen(false);
+          }}
+        >
+          <div className="modal-panel" style={{ maxWidth: 640 }}>
+            <div
+              style={{
+                padding: '14px 18px',
+                borderBottom: '1px solid var(--border-subtle)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Receipt size={16} />
+                <span style={{ font: 'var(--Title2-Emphasized)' }}>Send reimbursement pack to Finance</span>
+              </div>
+              <button className="icon-btn" onClick={() => setFinanceOpen(false)} aria-label="Close">
+                <X size={16} />
+              </button>
+            </div>
+
+            <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12, overflowY: 'auto' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', width: 52 }}>To</span>
+                <input
+                  className="input input-compact"
+                  value={financeTo}
+                  onChange={(e) => setFinanceTo(e.target.value)}
+                  placeholder="finance@company.com"
+                />
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', width: 52 }}>Subject</span>
+                <input
+                  className="input input-compact"
+                  value={financeSubject}
+                  onChange={(e) => setFinanceSubject(e.target.value)}
+                />
+              </div>
+
+              <textarea
+                className="textarea"
+                rows={9}
+                value={financeBody}
+                onChange={(e) => setFinanceBody(e.target.value)}
+              />
+
+              {/* Attached ZIP Manifest Card */}
+              {financeZip && (
+                <div
+                  style={{
+                    background: 'var(--fill-bg)',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 'var(--radius-12)',
+                    padding: '10px 12px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, font: 'var(--Label-Emphasized)' }}>
+                      <Archive size={13} style={{ color: 'var(--state-info)' }} />
+                      <span>{financeZip.filename}</span>
+                      <span className="pill pill-blue" style={{ height: 18, fontSize: 10 }}>
+                        {financeFiles.length} files · {Math.max(1, Math.round(financeZip.size / 1024))} KB
+                      </span>
+                    </span>
+                    {financeZip.downloadUrl && (
+                      <a
+                        href={`${financeZip.downloadUrl}?download=1`}
+                        download={financeZip.filename}
+                        className="btn btn-ghost btn-xs"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        <Download size={11} /> Download copy
+                      </a>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                    {financeFiles.map((fname) => (
+                      <span
+                        key={fname}
+                        style={{
+                          font: 'var(--Label-regular)',
+                          fontFamily: 'var(--font-family-code)',
+                          fontSize: 11,
+                          padding: '2px 7px',
+                          borderRadius: 'var(--radius-6)',
+                          background: 'var(--fill-input)',
+                          border: '1px solid var(--border-subtle)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        {fname}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, paddingTop: 4 }}>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setFinanceOpen(false)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-solid btn-sm"
+                  disabled={sendingFinance || !financeTo.trim()}
+                  onClick={handleSendToFinance}
+                >
+                  <Send size={13} />
+                  <span>{sendingFinance ? 'Sending…' : 'Send to Finance'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

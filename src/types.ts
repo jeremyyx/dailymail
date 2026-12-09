@@ -323,6 +323,8 @@ export interface ExpenseItem {
   filename: string | null;
   downloadUrl: string | null;
   subject: string;
+  notes: string | null;
+  aiVerified: boolean;
   status: string;
   createdAt: string;
 }

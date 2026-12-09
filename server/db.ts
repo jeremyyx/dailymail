@@ -308,6 +308,8 @@ ensureColumn('profile', 'undo_send_seconds', 'INTEGER NOT NULL DEFAULT 8');
 ensureColumn('profile', 'auto_sync_interval_sec', 'INTEGER NOT NULL DEFAULT 90');
 ensureColumn('profile', 'desktop_notifications_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('profile', 'internal_domains', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('expenses', 'notes', 'TEXT');
+ensureColumn('expenses', 'ai_verified', 'INTEGER NOT NULL DEFAULT 0');
 
 export interface AccountRow {
   id: string;
@@ -516,6 +518,8 @@ export interface ExpenseRow {
   attachment_id: string | null;
   filename: string | null;
   subject: string;
+  notes: string | null;
+  ai_verified: number;
   status: string;
   created_at: string;
 }
@@ -969,6 +973,8 @@ export function serializeExpense(row: ExpenseRow) {
     filename: row.filename,
     downloadUrl: row.attachment_id ? `/api/attachments/${row.attachment_id}/content` : null,
     subject: row.subject,
+    notes: row.notes || null,
+    aiVerified: Boolean(row.ai_verified),
     status: row.status,
     createdAt: row.created_at,
   };

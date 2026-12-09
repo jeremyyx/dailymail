@@ -82,6 +82,7 @@ import {
   buildExpensesCsv,
   buildExpensesZip,
   listExpenses,
+  prepareFinanceReimbursementPack,
   scanAccountExpenses,
 } from './expenseService.ts';
 import { buildIcsMeetingRequest, parseIcsContent } from './icsParser.ts';
@@ -1826,10 +1827,44 @@ app.get('/api/expenses', (req, res) => {
   res.json({ expenses });
 });
 
-app.post('/api/expenses/scan', (req, res) => {
-  const accountId = String(req.body?.accountId || 'all');
-  const result = scanAccountExpenses(accountId);
-  res.json(result);
+app.post('/api/expenses/scan', async (req, res) => {
+  try {
+    const accountId = String(req.body?.accountId || 'all');
+    const useAi = Boolean(req.body?.useAi);
+    const result = await scanAccountExpenses(accountId, { useAi });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Expense scan failed' });
+  }
+});
+
+app.post('/api/expenses/prepare-finance-pack', (req, res) => {
+  try {
+    const accountId = String(req.body?.accountId || 'all');
+    const expenseIds = Array.isArray(req.body?.expenseIds) ? req.body.expenseIds.map(String) : undefined;
+    const month = req.body?.month ? String(req.body.month) : undefined;
+    const prof = db.prepare('SELECT display_name FROM profile WHERE id = ?').get('default') as
+      | { display_name?: string }
+      | undefined;
+    const pack = prepareFinanceReimbursementPack({
+      accountId,
+      expenseIds,
+      month,
+      senderName: prof?.display_name || 'Jeremy',
+    });
+    res.status(201).json(pack);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not prepare reimbursement pack' });
+  }
+});
+
+app.post('/api/expenses/mark-submitted', (req, res) => {
+  const ids = Array.isArray(req.body?.expenseIds) ? req.body.expenseIds.map(String) : [];
+  if (ids.length > 0) {
+    const stmt = db.prepare("UPDATE expenses SET status = 'submitted' WHERE id = ?");
+    for (const id of ids) stmt.run(id);
+  }
+  res.json({ ok: true, count: ids.length });
 });
 
 app.patch('/api/expenses/:id', (req, res) => {
@@ -2266,6 +2301,192 @@ VP of Operations, Northstar Labs`;
 app.delete('/api/demo/seed-demo1', (_req, res) => {
   db.prepare("DELETE FROM accounts WHERE id = 'acc-demo1-confidential'").run();
   db.prepare("DELETE FROM briefings WHERE account_id = 'acc-demo1-confidential'").run();
+  res.json({ ok: true });
+});
+
+app.post('/api/demo/seed-expenses', async (req, res) => {
+  const demoAccountId = 'acc-demo-expenses';
+  const demoEmail = 'jeremy@tiiny.ai';
+  const demoName = 'Jeremy (Expenses Demo)';
+  const assetsDir = path.resolve(process.cwd(), 'scripts', 'demo-expenses-assets');
+
+  const files = {
+    flight: path.join(assetsDir, 'AirChina_Flight_Itinerary_CA986.pdf'),
+    hotel: path.join(assetsDir, 'ShangriLa_Hotel_Folio_Receipt.png'),
+    didi: path.join(assetsDir, 'DiDi_Trip_Invoice_20261208.pdf'),
+    openai: path.join(assetsDir, 'OpenAI_Invoice_2026_12.pdf'),
+  };
+  for (const fp of Object.values(files)) {
+    if (!fs.existsSync(fp)) {
+      res.status(400).json({ error: `Missing demo expense asset: ${path.basename(fp)}. Run python3 scripts/generate-demo-expenses-assets.py first.` });
+      return;
+    }
+  }
+
+  db.prepare('DELETE FROM accounts WHERE id = ?').run(demoAccountId);
+  db.prepare('DELETE FROM briefings WHERE account_id = ?').run(demoAccountId);
+
+  const now = new Date();
+  const me = { name: 'Jeremy', email: demoEmail };
+
+  db.prepare(`
+    INSERT INTO accounts (
+      id, name, email, provider, auth_type, imap_host, imap_port, imap_secure,
+      smtp_host, smtp_port, smtp_secure, username, encrypted_secret,
+      sync_days, sync_limit, two_way_sync, last_synced_at, sync_status, is_active, created_at
+    ) VALUES (?, ?, ?, 'demo', 'password', '127.0.0.1', 993, 1, '127.0.0.1', 465, 1, ?, NULL, 14, 30, 0, ?, 'idle', 1, ?)
+  `).run(demoAccountId, demoName, demoEmail, demoEmail, now.toISOString(), now.toISOString());
+
+  const seedReceipt = (opts: {
+    idSuffix: string;
+    fromName: string;
+    fromEmail: string;
+    subject: string;
+    snippet: string;
+    bodyText: string;
+    bodyHtml?: string;
+    sentAt: string;
+    aiCategory: 'fyi' | 'digest';
+    attachment?: { path: string; filename: string; contentType: string };
+  }) => {
+    const tid = `thr-expdemo-${opts.idSuffix}`;
+    const mid = `msg-expdemo-${opts.idSuffix}`;
+    db.prepare(`
+      INSERT INTO threads (id, account_id, subject, participants_json, snippet, last_message_at, message_count, is_unread, is_starred, is_archived, is_sent_only, ai_triaged, ai_category, ai_summary)
+      VALUES (?, ?, ?, ?, ?, ?, 1, 1, 0, 0, 0, 1, ?, ?)
+    `).run(
+      tid,
+      demoAccountId,
+      opts.subject,
+      JSON.stringify([{ name: opts.fromName, email: opts.fromEmail }, me]),
+      opts.snippet,
+      opts.sentAt,
+      opts.aiCategory,
+      opts.snippet
+    );
+
+    const attMeta: Array<{ filename: string; contentType: string; size: number }> = [];
+    if (opts.attachment) {
+      const buf = fs.readFileSync(opts.attachment.path);
+      const saved = saveAttachmentBuffer({
+        accountId: demoAccountId,
+        messageId: mid,
+        threadId: tid,
+        filename: opts.attachment.filename,
+        contentType: opts.attachment.contentType,
+        content: buf,
+        isInline: false,
+      });
+      attMeta.push({ filename: saved.filename, contentType: saved.content_type, size: saved.size });
+    }
+
+    db.prepare(`
+      INSERT INTO messages (
+        id, thread_id, account_id, message_id_header, from_name, from_email, to_json,
+        subject, body_text, body_html, sent_at, is_from_me, attachments_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `).run(
+      mid,
+      tid,
+      demoAccountId,
+      `<${mid}@expdemo.local>`,
+      opts.fromName,
+      opts.fromEmail,
+      JSON.stringify([me]),
+      opts.subject,
+      opts.bodyText,
+      opts.bodyHtml || null,
+      opts.sentAt,
+      JSON.stringify(attMeta)
+    );
+
+    indexMessageFts({
+      id: mid,
+      thread_id: tid,
+      account_id: demoAccountId,
+      subject: opts.subject,
+      from_name: opts.fromName,
+      from_email: opts.fromEmail,
+      body_text: opts.bodyText,
+    });
+  };
+
+  // 1. Air China Flight Itinerary PDF (CNY 4,280.00)
+  seedReceipt({
+    idSuffix: 'flight',
+    fromName: 'Air China 电子客票',
+    fromEmail: 'eticket@airchina.com',
+    subject: '电子客票行程单 · CA986 北京→上海往返（已出票）',
+    snippet: '尊敬的 Jeremy，您乘坐的 CA986 商务出差往返机票电子行程单 PDF 已附在邮件中，请查收报销。',
+    bodyText: '尊敬的 Jeremy，\n\n感谢选乘中国国际航空 CA986（PEK-PVG 往返）。您的航空运输电子客票行程单 PDF 已附在本邮件中，票号 CA-20261206-8891，总金额请以附件发票为准。\n\n祝旅途愉快！',
+    sentAt: '2026-12-06T09:15:00.000Z',
+    aiCategory: 'fyi',
+    attachment: { path: files.flight, filename: 'AirChina_Flight_Itinerary_CA986.pdf', contentType: 'application/pdf' },
+  });
+
+  // 2. Shangri-La Hotel Receipt PHOTO (Body deliberately omits amount so Local Vision AI reads CNY 2,180.00 from PNG!)
+  seedReceipt({
+    idSuffix: 'hotel',
+    fromName: '上海静安香格里拉大酒店',
+    fromEmail: 'billing@shangri-la.com',
+    subject: '住宿账单与电子发票凭证 · 退房结账单 (Jing An Shangri-La)',
+    snippet: '尊敬的 Jeremy，感谢下榻上海静安香格里拉大酒店，本次 2 晚商务住宿结算单图片已附在邮件中，请查收。',
+    bodyText: '尊敬的 Jeremy，\n\n感谢您于 12 月 5 日至 12 月 7 日下榻上海静安香格里拉大酒店。退房水单及增值税电子发票截图已附在本邮件附件中，明细金额与发票号详见附件图片。\n\n祝商祺！',
+    sentAt: '2026-12-07T04:30:00.000Z',
+    aiCategory: 'fyi',
+    attachment: { path: files.hotel, filename: 'ShangriLa_Hotel_Folio_Receipt.png', contentType: 'image/png' },
+  });
+
+  // 3. DiDi Transit Invoice PDF (CNY 168.50)
+  seedReceipt({
+    idSuffix: 'didi',
+    fromName: '滴滴出行发票服务',
+    fromEmail: 'invoice@didiglobal.com',
+    subject: '【滴滴出行】您的电子发票与行程单已开具 (浦东机场→静安寺)',
+    snippet: '您好，您申请开具的商务用车电子发票（PDF）已生成，请下载附件用于企业报销。',
+    bodyText: '您好，\n\n您于 2026-12-08 的滴滴专车行程（浦东机场 → 静安香格里拉）电子发票已开具，发票号 DD-902184，实付金额详见附件 PDF。\n\n滴滴出行',
+    sentAt: '2026-12-08T02:20:00.000Z',
+    aiCategory: 'fyi',
+    attachment: { path: files.didi, filename: 'DiDi_Trip_Invoice_20261208.pdf', contentType: 'application/pdf' },
+  });
+
+  // 4. OpenAI SaaS Invoice PDF ($200.00 USD)
+  seedReceipt({
+    idSuffix: 'openai',
+    fromName: 'OpenAI Billing',
+    fromEmail: 'billing@openai.com',
+    subject: 'Your receipt from OpenAI, LLC #OAI-2026-1208',
+    snippet: 'Thank you for your payment. Your December 2026 OpenAI Team & API invoice PDF is attached.',
+    bodyText: 'Hi Jeremy,\n\nThanks for using OpenAI. Your December 2026 receipt and tax invoice (#OAI-2026-1208) is attached as a PDF for your corporate accounting records.\n\nOpenAI Billing',
+    sentAt: '2026-12-08T10:05:00.000Z',
+    aiCategory: 'fyi',
+    attachment: { path: files.openai, filename: 'OpenAI_Invoice_2026_12.pdf', contentType: 'application/pdf' },
+  });
+
+  // 5. Promo Noise: Uber 85% Off Promotional Email (AI MUST ignore this and NOT add it to expenses!)
+  seedReceipt({
+    idSuffix: 'promo-uber',
+    fromName: 'Uber',
+    fromEmail: 'uber@uber.com',
+    subject: 'Jeremy，您收到了一项优惠：下 2 次行程最高立减 85%！',
+    snippet: 'Uber promotional offer: up to 85% off on your next 2 rides, valid until Dec 14.',
+    bodyText: '恭喜！您获得限时促销优惠券，下 2 次打车最高立减 85%（优惠上限 ¥50）。此为营销推广邮件，非实际消费账单。',
+    sentAt: '2026-12-08T16:40:00.000Z',
+    aiCategory: 'digest',
+  });
+
+  // Ensure Finance contact exists so autocomplete & Send to Finance feel instant
+  res.status(201).json({
+    ok: true,
+    accountId: demoAccountId,
+    email: demoEmail,
+    seededEmails: 5,
+  });
+});
+
+app.delete('/api/demo/seed-expenses', (_req, res) => {
+  db.prepare("DELETE FROM accounts WHERE id = 'acc-demo-expenses'").run();
+  db.prepare("DELETE FROM briefings WHERE account_id = 'acc-demo-expenses'").run();
   res.json({ ok: true });
 });
 
