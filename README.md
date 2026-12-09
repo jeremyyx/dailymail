@@ -4,18 +4,34 @@
 
 ## One-Click Deploy
 
-```bash
-chmod +x scripts/deploy.sh
-./scripts/deploy.sh
-```
-
-Or with Docker Compose directly:
+The Agent Store package runs the prebuilt ARM64 image `wa-dailymail` with Docker
+Compose and keeps all mailbox data in `./data`:
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
 
 Open **http://127.0.0.1:3001**.
+
+### Local model (Tiiny)
+
+AI features use the box-local Tiiny gateway by default
+(`TIINY_BASE_URL=http://host.docker.internal:8800/v1`). The running chat model is
+discovered live from `GET /v1/models`; no model ID is pinned in the image or
+Compose file. A custom OpenAI-compatible endpoint can still be configured at
+runtime in **Settings -> Advanced · AI provider**.
+
+### Ports in Agent Store
+
+The container always listens on **3001** internally. When deployed through
+compose-manager, the platform assigns an external host port from its managed
+pool (currently `51019`) and rewrites the Compose publication. Use the actual
+published port in the browser, e.g. `http://10.77.54.241:51019`.
+
+OAuth providers must allow the redirect URI shown in the app (for the example
+above: `http://10.77.54.241:51019/api/oauth/gmail/callback` and the matching
+Outlook URI). Local development with `scripts/deploy.sh` and `docker compose up`
+keeps using port 3001.
 
 ## Enabling 1-Click Gmail & Outlook Sign-In
 
@@ -34,7 +50,7 @@ Gmail (App Password), iCloud Mail, Fastmail, Yahoo, Zoho, QQ Mail, 163 Mail, and
 - **Full Mail Actions**: Reply, Reply All, Forward, editable To/CC/BCC with contact autocomplete, file attachments (upload/download/inline `cid:` images), Forgot-Attachment guard, Trash/Spam/Restore, multi-select Bulk Actions, and search operators (`from:`, `has:attachment`, `is:unread`, `is:starred`).
 - **Send Safety & Focus**: Configurable **Undo Send** recall window, **Schedule Send** outbox, **Snooze** (`H`) with automatic wake-up, **Remind if no reply** follow-up escalations, **RFC 8058 One-Click Unsubscribe**, and **Background Auto-Sync**.
 - **Native Calendar & Multimodal AI**: Native `.ics` invite card with Zoom/Meet/Teams join link & Yes/Maybe/No RSVP, **AI PDF & Vision image attachment summaries**, bilingual auto-language summaries & replies, deterministic **VIP / Always-Category / Mute** sender guardrails, and `/` **Quick Reply Snippets**.
-- **Custom AI Provider**: Configure any OpenAI-compatible API endpoint (`baseUrl`, `apiKey`, `model`) directly in **Settings → Advanced · AI provider** with live connection testing and zero restart.
+- **Custom AI Provider**: Uses the Tiiny local-model gateway out of the box, with live model discovery from `/v1/models`. Any other OpenAI-compatible endpoint (`baseUrl`, `apiKey`, `model`) can still be configured in **Settings → Advanced · AI provider** with live connection testing and zero restart.
 
 ## Automated White-Collar E2E Suite
 

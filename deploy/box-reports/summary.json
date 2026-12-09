@@ -1,0 +1,72 @@
+{
+  "run_id": "dailymail-agentstore-20261209e",
+  "scope": {
+    "app_id": "dailymail",
+    "version": "1.0.0-0.5",
+    "manager": "http://10.77.54.241:80"
+  },
+  "stages": {
+    "manager-install": {
+      "stage": "manager-install",
+      "status": "passed",
+      "report_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/manager-install-20261209T064322077733Z-dd0314.json",
+      "duration_seconds": 9.317
+    },
+    "manager-start": {
+      "stage": "manager-start",
+      "status": "passed",
+      "report_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/manager-start-20261209T064331482088Z-e8d092.json",
+      "duration_seconds": 6.265
+    },
+    "runtime": {
+      "stage": "runtime",
+      "status": "passed",
+      "report_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/runtime-20261209T064337830101Z-88a772.json",
+      "duration_seconds": 0.111
+    },
+    "model-capabilities": {
+      "stage": "model-capabilities",
+      "status": "passed",
+      "report_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/model-capabilities-20261209T064338037694Z-2f8d27.json",
+      "duration_seconds": 61.993
+    },
+    "manager-delete": {
+      "stage": "manager-delete",
+      "status": "passed",
+      "report_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/manager-delete-20261209T064520746983Z-5e36e6.json",
+      "duration_seconds": 2.29
+    }
+  },
+  "history": [
+    {
+      "stage": "manager-install",
+      "status": "passed",
+      "report_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/manager-install-20261209T064322077733Z-dd0314.json",
+      "duration_seconds": 9.317
+    },
+    {
+      "stage": "manager-start",
+      "status": "passed",
+      "report_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/manager-start-20261209T064331482088Z-e8d092.json",
+      "duration_seconds": 6.265
+    },
+    {
+      "stage": "runtime",
+      "status": "passed",
+      "report_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/runtime-20261209T064337830101Z-88a772.json",
+      "duration_seconds": 0.111
+    },
+    {
+      "stage": "model-capabilities",
+      "status": "passed",
+      "report_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/model-capabilities-20261209T064338037694Z-2f8d27.json",
+      "duration_seconds": 61.993
+    },
+    {
+      "stage": "manager-delete",
+      "status": "passed",
+      "report_path": "/home/tiiny/dailymail-runtime/deploy/reports/dailymail-agentstore-20261209e/manager-delete-20261209T064520746983Z-5e36e6.json",
+      "duration_seconds": 2.29
+    }
+  ]
+}

@@ -23,6 +23,7 @@ import {
 import { api } from '../api';
 import { CalendarQuickConnect } from './CalendarQuickConnect';
 import type {
+  AiModelInfo,
   AiProviderConfig,
   CalendarSource,
   FreeSlot,
@@ -57,10 +58,14 @@ export const SettingsView: React.FC<Props> = ({
   const [aiBaseUrl, setAiBaseUrl] = useState('');
   const [aiApiKey, setAiApiKey] = useState('');
   const [aiModel, setAiModel] = useState('');
-  const [aiModelsList, setAiModelsList] = useState<string[]>([]);
+  const [aiModelsList, setAiModelsList] = useState<AiModelInfo[]>([]);
+  const [aiModelsLoading, setAiModelsLoading] = useState(false);
   const [aiTesting, setAiTesting] = useState(false);
   const [aiSaving, setAiSaving] = useState(false);
   const [aiTestMsg, setAiTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [aiChatInput, setAiChatInput] = useState('');
+  const [aiChatting, setAiChatting] = useState(false);
+  const [aiChatReply, setAiChatReply] = useState<{ ok: boolean; text: string; model?: string } | null>(null);
   const [senderPrefs, setSenderPrefs] = useState<SenderPreference[]>([]);
   const [snippets, setSnippets] = useState<ReplySnippet[]>([]);
   const [newSnipKey, setNewSnipKey] = useState('');
@@ -87,6 +92,21 @@ export const SettingsView: React.FC<Props> = ({
     void api.getCalendarAvailability(5, 30).then((r) => setFreeSlots(r.freeSlots)).catch(() => {});
   };
 
+  const refreshAiModels = async (baseUrl?: string) => {
+    setAiModelsLoading(true);
+    try {
+      const res = await api.getAiModels();
+      setAiModelsList(res.models);
+      const preferred = res.model || res.models.find((m) => m.supports_chat !== false)?.id || '';
+      setAiModel((current) => current || (baseUrl ? '' : preferred));
+      if (res.error) setAiTestMsg({ ok: false, text: res.error });
+    } catch (err) {
+      setAiTestMsg({ ok: false, text: err instanceof Error ? err.message : 'Model discovery failed' });
+    } finally {
+      setAiModelsLoading(false);
+    }
+  };
+
   useEffect(() => {
     void api.getOAuthConfig().then(setOauth).catch(() => {});
     loadAuxLists();
@@ -96,6 +116,7 @@ export const SettingsView: React.FC<Props> = ({
         setAiCfg(res.config);
         setAiBaseUrl(res.config.baseUrl);
         setAiModel(res.config.model);
+        void refreshAiModels(res.config.baseUrl);
       })
       .catch(() => {});
   }, []);
@@ -914,7 +935,7 @@ export const SettingsView: React.FC<Props> = ({
                   </label>
                   <input
                     className="input input-compact"
-                    placeholder="http://10.77.25.25/v1"
+                    placeholder="http://host.docker.internal:8800/v1"
                     value={aiBaseUrl}
                     onChange={(e) => setAiBaseUrl(e.target.value)}
                   />
@@ -943,16 +964,19 @@ export const SettingsView: React.FC<Props> = ({
                         value={aiModel}
                         onChange={(e) => setAiModel(e.target.value)}
                       >
-                        {aiModelsList.map((m) => (
-                          <option key={m} value={m}>
-                            {m}
-                          </option>
-                        ))}
+                        {aiModelsList
+                          .filter((m) => m.supports_chat !== false)
+                          .map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.id}
+                              {m.supports_vision ? ' · vision' : ''}
+                            </option>
+                          ))}
                       </select>
                     ) : (
                       <input
                         className="input input-compact"
-                        placeholder="Qwen/Qwen3.6-35B-A3B-Turbo"
+                        placeholder={aiModelsLoading ? 'Detecting models…' : 'Load a chat model in Tiiny, then refresh'}
                         value={aiModel}
                         onChange={(e) => setAiModel(e.target.value)}
                       />
@@ -978,6 +1002,55 @@ export const SettingsView: React.FC<Props> = ({
                   </div>
                 )}
 
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    className="input input-compact"
+                    style={{ flex: 1 }}
+                    placeholder="Send a test message to the local model…"
+                    value={aiChatInput}
+                    onChange={(e) => setAiChatInput(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-xs"
+                    style={{ height: 28 }}
+                    disabled={aiChatting || !aiChatInput.trim()}
+                    onClick={async () => {
+                      setAiChatting(true);
+                      setAiChatReply(null);
+                      try {
+                        const res = await api.testAiChat({ message: aiChatInput.trim() });
+                        setAiChatReply({ ok: true, text: res.reply, model: res.model });
+                      } catch (err) {
+                        setAiChatReply({ ok: false, text: err instanceof Error ? err.message : 'Test failed' });
+                      } finally {
+                        setAiChatting(false);
+                      }
+                    }}
+                  >
+                    {aiChatting ? 'Sending…' : 'Send test'}
+                  </button>
+                </div>
+
+                {aiChatReply && (
+                  <div
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 'var(--radius-8)',
+                      background: aiChatReply.ok ? 'var(--blue-10)' : 'var(--red-10)',
+                      font: 'var(--Body2)',
+                      whiteSpace: 'pre-wrap',
+                    }}
+                  >
+                    {aiChatReply.text}
+                    {aiChatReply.model && (
+                      <div style={{ marginTop: 4, font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                        Answered by {aiChatReply.model}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', gap: 6 }}>
                     <button
@@ -995,10 +1068,10 @@ export const SettingsView: React.FC<Props> = ({
                             model: aiModel.trim() || undefined,
                           });
                           setAiTestMsg({ ok: res.ok, text: res.message });
-                          if (res.models.length > 0) {
-                            setAiModelsList(res.models);
-                            if (!res.models.includes(aiModel)) {
-                              setAiModel(res.models[0]);
+                          if (res.modelDetails.length > 0) {
+                            setAiModelsList(res.modelDetails);
+                            if (!res.modelDetails.some((m) => m.id === aiModel)) {
+                              setAiModel(res.activeModel || res.modelDetails[0].id);
                             }
                           }
                         } catch (err) {
@@ -1023,6 +1096,7 @@ export const SettingsView: React.FC<Props> = ({
                           setAiApiKey('');
                           setAiModelsList([]);
                           setAiTestMsg(null);
+                          await refreshAiModels(res.config.baseUrl);
                           onToast('Reset to default AI endpoint');
                         }}
                       >

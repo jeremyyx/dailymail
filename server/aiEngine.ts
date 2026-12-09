@@ -24,48 +24,241 @@ interface StoredAiConfigRow {
   updated_at: string;
 }
 
-export function getRuntimeAiConfig(): {
+export interface AiModelInfo {
+  id: string;
+  aliases: string[];
+  type?: string;
+  supports_chat?: boolean;
+  supports_vision?: boolean;
+  context_window?: number;
+  reasoning_levels?: unknown;
+}
+
+interface ConfiguredAiEndpoint {
   baseUrl: string;
   apiKey: string;
-  model: string;
+  storedModel: string;
   source: 'database' | 'env';
-} {
-  const row = db.prepare('SELECT * FROM ai_config WHERE id = ?').get('default') as unknown as
+}
+
+function getStoredAiRow(): StoredAiConfigRow | undefined {
+  return db.prepare('SELECT * FROM ai_config WHERE id = ?').get('default') as unknown as
     | StoredAiConfigRow
     | undefined;
+}
+
+function getConfiguredAiEndpoint(): ConfiguredAiEndpoint {
+  const row = getStoredAiRow();
   if (row && row.base_url) {
     const keyObj = decryptSecret<{ apiKey?: string }>(row.encrypted_api_key);
     return {
       baseUrl: row.base_url.replace(/\/+$/, ''),
       apiKey: keyObj?.apiKey ?? '',
-      model: row.model || config.ai.model,
+      storedModel: (row.model || '').trim(),
       source: 'database',
     };
   }
   return {
     baseUrl: config.ai.baseUrl.replace(/\/+$/, ''),
     apiKey: config.ai.apiKey,
-    model: config.ai.model,
+    storedModel: config.ai.model,
     source: 'env',
   };
 }
 
-export function getPublicAiConfig() {
-  const curr = getRuntimeAiConfig();
+function aiAuthHeaders(apiKey: string): Record<string, string> {
+  return apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+}
+
+function readBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function capabilityPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const nested = payload.capabilities;
+  return nested && typeof nested === 'object' ? (nested as Record<string, unknown>) : payload;
+}
+
+async function fetchChatCapability(baseUrl: string, apiKey: string, id: string): Promise<Partial<AiModelInfo>> {
+  try {
+    const res = await fetch(`${baseUrl}/capabilities?model=${encodeURIComponent(id)}&service=chat`, {
+      headers: aiAuthHeaders(apiKey),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return {};
+    const data = (await res.json()) as Record<string, unknown>;
+    const cap = capabilityPayload(data);
+    const supportsChat =
+      readBoolean(cap.supports_chat) ??
+      readBoolean(data.supports_chat) ??
+      readBoolean(cap.supported) ??
+      readBoolean(data.supported);
+    const supportsVision =
+      readBoolean(cap.supports_vision) ??
+      readBoolean(cap.supports_images) ??
+      readBoolean(data.supports_vision) ??
+      readBoolean(data.supports_images);
+    const contextWindow =
+      typeof cap.context_window === 'number'
+        ? cap.context_window
+        : typeof data.context_window === 'number'
+          ? data.context_window
+          : undefined;
+    return {
+      supports_chat: supportsChat,
+      supports_vision: supportsVision,
+      context_window: contextWindow,
+    };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Read the live model catalogue from the box's Tiiny gateway, enriching chat
+ * capability metadata from /v1/capabilities when the catalogue omits it.
+ * No model identity is cached or allowlisted: every call reflects what is
+ * actually running now, so a model switch needs no rebuild or config edit.
+ */
+export async function listAiModels(
+  input: { baseUrl?: string; apiKey?: string } = {}
+): Promise<{ baseUrl: string; models: AiModelInfo[] }> {
+  const configured = getConfiguredAiEndpoint();
+  const baseUrl = (input.baseUrl?.trim() || configured.baseUrl).replace(/\/+$/, '');
+  const apiKey = input.apiKey !== undefined ? input.apiKey.trim() : configured.apiKey;
+
+  const res = await fetch(`${baseUrl}/models`, {
+    headers: aiAuthHeaders(apiKey),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => res.statusText);
+    throw new Error(`Local model discovery failed (HTTP ${res.status}): ${txt.slice(0, 160)}`);
+  }
+  const payload = (await res.json()) as { data?: unknown };
+  const entries = Array.isArray(payload.data) ? payload.data : [];
+  const models = await Promise.all(
+    entries.map(async (entry): Promise<AiModelInfo | null> => {
+      if (!entry || typeof entry !== 'object') return null;
+      const raw = entry as Record<string, unknown>;
+      const id = String(raw.id || '').trim();
+      if (!id) return null;
+      const aliases = Array.isArray(raw.aliases) ? raw.aliases.map((a) => String(a)) : [];
+      const info: AiModelInfo = {
+        id,
+        aliases,
+        type: typeof raw.type === 'string' ? raw.type : undefined,
+        supports_chat: readBoolean(raw.supports_chat),
+        supports_vision: readBoolean(raw.supports_vision) ?? readBoolean(raw.supports_images),
+        context_window: typeof raw.context_window === 'number' ? raw.context_window : undefined,
+        reasoning_levels: raw.reasoning_levels,
+      };
+      if (info.supports_chat === undefined) {
+        Object.assign(info, await fetchChatCapability(baseUrl, apiKey, id));
+      }
+      return info;
+    })
+  );
+  return { baseUrl, models: models.filter((m): m is AiModelInfo => Boolean(m)) };
+}
+
+async function discoverChatModel(baseUrl: string, apiKey: string): Promise<string> {
+  // Keep per-request discovery cheap: read /models only, and inspect /capabilities
+  // for at most the entries whose chat support is not advertised.
+  const res = await fetch(`${baseUrl}/models`, {
+    headers: aiAuthHeaders(apiKey),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => res.statusText);
+    throw new Error(`Local model discovery failed (HTTP ${res.status}): ${txt.slice(0, 160)}`);
+  }
+  const payload = (await res.json()) as { data?: unknown };
+  const entries = (Array.isArray(payload.data) ? payload.data : [])
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object')
+    .map((entry) => ({
+      id: String(entry.id || '').trim(),
+      aliases: Array.isArray(entry.aliases) ? entry.aliases.map((a) => String(a)) : [],
+      supports_chat: readBoolean(entry.supports_chat),
+    }))
+    .filter((entry) => entry.id);
+
+  const defaultEntry = entries.find((m) => m.aliases.includes('default') && m.supports_chat !== false);
+  if (defaultEntry) return defaultEntry.id;
+
+  const explicit = entries.find((m) => m.supports_chat === true);
+  if (explicit) return explicit.id;
+
+  for (const entry of entries) {
+    if (entry.supports_chat === false) continue;
+    const capability = await fetchChatCapability(baseUrl, apiKey, entry.id);
+    if (capability.supports_chat === true) return entry.id;
+  }
+
+  const unknown = entries.find((m) => m.supports_chat === undefined);
+  if (unknown) return unknown.id;
+
+  throw new Error(
+    `No running chat model was discovered at ${baseUrl}. Load a chat model in Tiiny, then refresh the model list.`
+  );
+}
+
+/** Resolve the effective endpoint/model. An unset model means "use the live catalogue". */
+export async function getRuntimeAiConfig(): Promise<{
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  source: 'database' | 'env' | 'discovery';
+}> {
+  const configured = getConfiguredAiEndpoint();
+  if (configured.storedModel) {
+    return {
+      baseUrl: configured.baseUrl,
+      apiKey: configured.apiKey,
+      model: configured.storedModel,
+      source: configured.source,
+    };
+  }
+  const model = await discoverChatModel(configured.baseUrl, configured.apiKey);
   return {
-    baseUrl: curr.baseUrl,
-    model: curr.model,
-    hasApiKey: Boolean(curr.apiKey),
-    apiKeyPreview: curr.apiKey ? `${curr.apiKey.slice(0, 6)}••••${curr.apiKey.slice(-4)}` : '',
-    source: curr.source,
+    baseUrl: configured.baseUrl,
+    apiKey: configured.apiKey,
+    model,
+    source: 'discovery',
   };
 }
 
-export function saveRuntimeAiConfig(input: { baseUrl: string; apiKey?: string; model?: string }) {
-  const existing = getRuntimeAiConfig();
+export async function getPublicAiConfig() {
+  const configured = getConfiguredAiEndpoint();
+  let model = configured.storedModel;
+  let source: 'database' | 'env' | 'discovery' = configured.source;
+  if (!model) {
+    try {
+      model = await discoverChatModel(configured.baseUrl, configured.apiKey);
+      source = 'discovery';
+    } catch {
+      model = '';
+    }
+  }
+  return {
+    baseUrl: configured.baseUrl,
+    model,
+    provider: 'tiiny' as const,
+    hasApiKey: Boolean(configured.apiKey),
+    apiKeyPreview: configured.apiKey
+      ? `${configured.apiKey.slice(0, 6)}****${configured.apiKey.slice(-4)}`
+      : '',
+    source,
+  };
+}
+
+export async function saveRuntimeAiConfig(input: { baseUrl: string; apiKey?: string; model?: string }) {
+  const existing = await getRuntimeAiConfig();
   const normalizedUrl = input.baseUrl.trim().replace(/\/+$/, '');
   const nextApiKey = input.apiKey !== undefined ? input.apiKey.trim() : existing.apiKey;
-  const nextModel = (input.model?.trim() || existing.model || 'default').trim();
+  // An explicit empty model keeps discovery enabled instead of pinning the model
+  // that happened to be loaded while the setting was saved.
+  const nextModel = input.model !== undefined ? input.model.trim() : existing.model;
   const now = new Date().toISOString();
 
   db.prepare(`
@@ -81,7 +274,7 @@ export function saveRuntimeAiConfig(input: { baseUrl: string; apiKey?: string; m
   return getPublicAiConfig();
 }
 
-export function resetRuntimeAiConfig() {
+export async function resetRuntimeAiConfig() {
   db.prepare('DELETE FROM ai_config WHERE id = ?').run('default');
   return getPublicAiConfig();
 }
@@ -90,40 +283,38 @@ export async function testAiEndpoint(input: {
   baseUrl?: string;
   apiKey?: string;
   model?: string;
-}): Promise<{ ok: boolean; models: string[]; activeModel: string; message: string }> {
-  const current = getRuntimeAiConfig();
+}): Promise<{
+  ok: boolean;
+  models: string[];
+  modelDetails: AiModelInfo[];
+  activeModel: string;
+  message: string;
+}> {
+  const current = getConfiguredAiEndpoint();
   const baseUrl = (input.baseUrl?.trim() || current.baseUrl).replace(/\/+$/, '');
   const apiKey = input.apiKey !== undefined ? input.apiKey.trim() : current.apiKey;
 
   try {
-    const res = await fetch(`${baseUrl}/models`, {
-      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) {
-      const txt = await res.text().catch(() => res.statusText);
-      return {
-        ok: false,
-        models: [],
-        activeModel: input.model || current.model,
-        message: `Endpoint returned HTTP ${res.status}: ${txt.slice(0, 120)}`,
-      };
-    }
-    const data = (await res.json()) as { data?: Array<{ id?: string }> };
-    const models = (data.data || []).map((m) => String(m.id || '')).filter(Boolean);
-    const activeModel = input.model?.trim() || models[0] || current.model;
+    const { models } = await listAiModels({ baseUrl, apiKey });
+    const chatModels = models.filter((m) => m.supports_chat !== false);
+    const activeModel = input.model?.trim() || chatModels[0]?.id || models[0]?.id || '';
     return {
       ok: true,
-      models,
+      models: models.map((m) => m.id),
+      modelDetails: models,
       activeModel,
-      message: models.length > 0 ? `Connected (${models.length} model${models.length === 1 ? '' : 's'} available).` : 'Connected to OpenAI-compatible endpoint.',
+      message:
+        models.length > 0
+          ? `Connected (${models.length} model${models.length === 1 ? '' : 's'} available, ${chatModels.length} chat-capable).`
+          : 'Connected to the local model gateway, but no model is currently running.',
     };
   } catch (err) {
     return {
       ok: false,
       models: [],
-      activeModel: input.model || current.model,
-      message: err instanceof Error ? err.message : 'Could not reach AI endpoint',
+      modelDetails: [],
+      activeModel: input.model?.trim() || '',
+      message: err instanceof Error ? err.message : 'Could not reach the local model gateway',
     };
   }
 }
@@ -140,16 +331,23 @@ interface ChatMessage {
   content: ChatContent;
 }
 
-async function callAi(
+export interface AiChatResult {
+  content: string;
+  model: string;
+  baseUrl: string;
+  provider: 'tiiny';
+}
+
+export async function runAiChat(
   messages: ChatMessage[],
   options: {
     temperature?: number;
     maxTokens?: number;
     thinking?: boolean;
   } = {}
-): Promise<string> {
+): Promise<AiChatResult> {
   const { temperature = 0.25, maxTokens = 900, thinking = false } = options;
-  const aiCfg = getRuntimeAiConfig();
+  const aiCfg = await getRuntimeAiConfig();
 
   const body: Record<string, unknown> = {
     model: aiCfg.model,
@@ -176,12 +374,29 @@ async function callAi(
   }
 
   const data = (await res.json()) as {
+    model?: string;
     choices?: Array<{ message?: { content?: string } }>;
   };
   let content = data.choices?.[0]?.message?.content || '';
   // Strip any stray <think>...</think> blocks if present
   content = content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-  return content;
+  return {
+    content,
+    model: typeof data.model === 'string' && data.model ? data.model : aiCfg.model,
+    baseUrl: aiCfg.baseUrl,
+    provider: 'tiiny',
+  };
+}
+
+async function callAi(
+  messages: ChatMessage[],
+  options: {
+    temperature?: number;
+    maxTokens?: number;
+    thinking?: boolean;
+  } = {}
+): Promise<string> {
+  return (await runAiChat(messages, options)).content;
 }
 
 function parseJsonLoose<T>(raw: string, fallback: T): T {

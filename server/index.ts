@@ -52,9 +52,11 @@ import {
   getOrGenerateBriefing,
   getOrganizeJobState,
   getPublicAiConfig,
+  listAiModels,
   organizeAccountThreads,
   refreshRuleMatchCounts,
   resetRuntimeAiConfig,
+  runAiChat,
   saveRuntimeAiConfig,
   testAiEndpoint,
   triageThread,
@@ -106,15 +108,97 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '20mb' }));
 
+const asyncRoute =
+  (handler: (req: express.Request, res: express.Response) => Promise<void>) =>
+  (req: express.Request, res: express.Response) => {
+    handler(req, res).catch((err) => {
+      console.error('[API error]', err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Internal error' });
+      }
+    });
+  };
+
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, app: 'Daily Mail' });
 });
 
-// AI Provider configuration API (supports custom OpenAI-compatible URL / BYOK at runtime)
-app.get('/api/ai/config', (_req, res) => {
-  res.json({ config: getPublicAiConfig() });
-});
+// AI Provider configuration API (Tiiny local model gateway by default, custom OpenAI-compatible URL allowed)
+app.get(
+  '/api/ai/config',
+  asyncRoute(async (_req, res) => {
+    res.json({ config: await getPublicAiConfig() });
+  })
+);
+
+// Live model discovery from the local-model gateway. Never cached or allowlisted:
+// the running model and capability metadata are read again on every request.
+app.get(
+  '/api/ai/models',
+  asyncRoute(async (_req, res) => {
+    const config = await getPublicAiConfig();
+    try {
+      const { baseUrl, models } = await listAiModels();
+      res.json({
+        provider: 'tiiny',
+        base_url: baseUrl,
+        model: config.model || models[0]?.id || '',
+        models,
+        route: { provider: 'tiiny', base_url: baseUrl, model: config.model || models[0]?.id || '' },
+      });
+    } catch (err) {
+      res.json({
+        provider: 'tiiny',
+        base_url: config.baseUrl,
+        model: config.model,
+        models: [],
+        error: err instanceof Error ? err.message : 'Model discovery failed',
+        route: { provider: 'tiiny', base_url: config.baseUrl, model: config.model },
+      });
+    }
+  })
+);
+
+// Native AI test conversation used by Settings and by Agent Store acceptance.
+// It exercises the same callAi provider path as triage/drafting.
+app.post(
+  '/api/ai/chat',
+  asyncRoute(async (req, res) => {
+    const message = String(req.body?.message || '').trim();
+    if (!message) {
+      res.status(400).json({ error: 'A non-empty message is required.' });
+      return;
+    }
+    const history = Array.isArray(req.body?.history) ? req.body.history : [];
+    const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+      {
+        role: 'system',
+        content:
+          'You are the personal AI assistant inside Daily Mail. Answer the user clearly and concisely in the language they use.',
+      },
+      ...history
+        .filter(
+          (m: unknown): m is { role: 'user' | 'assistant'; content: string } =>
+            Boolean(m) &&
+            typeof m === 'object' &&
+            (m as { role?: unknown }).role !== undefined &&
+            typeof (m as { content?: unknown }).content === 'string'
+        )
+        .filter((m: { role: string; content: string }) => m.role === 'user' || m.role === 'assistant')
+        .map((m: { role: 'user' | 'assistant'; content: string }) => ({ role: m.role, content: m.content })),
+      { role: 'user', content: message },
+    ];
+    const result = await runAiChat(messages, { temperature: 0.2, maxTokens: 500, thinking: false });
+    res.json({
+      reply: result.content,
+      text: result.content,
+      model: result.model,
+      provider: result.provider,
+      base_url: result.baseUrl,
+    });
+  })
+);
 
 app.post('/api/ai/config/test', async (req, res) => {
   const { baseUrl, apiKey, model } = req.body || {};
@@ -122,13 +206,13 @@ app.post('/api/ai/config/test', async (req, res) => {
   res.json(result);
 });
 
-const handleSaveAiConfig = (req: express.Request, res: express.Response) => {
+const handleSaveAiConfig = async (req: express.Request, res: express.Response) => {
   const { baseUrl, apiKey, model } = req.body || {};
   if (!baseUrl || typeof baseUrl !== 'string' || !/^https?:\/\//i.test(baseUrl.trim())) {
     res.status(400).json({ error: 'A valid http:// or https:// baseUrl is required.' });
     return;
   }
-  const updated = saveRuntimeAiConfig({
+  const updated = await saveRuntimeAiConfig({
     baseUrl,
     apiKey: apiKey !== undefined ? String(apiKey) : undefined,
     model: model !== undefined ? String(model) : undefined,
@@ -136,12 +220,15 @@ const handleSaveAiConfig = (req: express.Request, res: express.Response) => {
   res.json({ ok: true, config: updated });
 };
 
-app.post('/api/ai/config', handleSaveAiConfig);
-app.patch('/api/ai/config', handleSaveAiConfig);
+app.post('/api/ai/config', asyncRoute(handleSaveAiConfig));
+app.patch('/api/ai/config', asyncRoute(handleSaveAiConfig));
 
-app.delete('/api/ai/config', (_req, res) => {
-  res.json({ ok: true, config: resetRuntimeAiConfig() });
-});
+app.delete(
+  '/api/ai/config',
+  asyncRoute(async (_req, res) => {
+    res.json({ ok: true, config: await resetRuntimeAiConfig() });
+  })
+);
 
 // Provider presets & auto-discovery
 app.get('/api/providers', (req, res) => {

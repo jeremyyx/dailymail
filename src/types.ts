@@ -395,7 +395,17 @@ export interface AskInboxResponse {
 export interface AiProviderConfig {
   baseUrl: string;
   model: string;
+  provider?: 'tiiny';
   hasApiKey: boolean;
   apiKeyPreview: string;
-  source: 'database' | 'env';
+  source: 'database' | 'env' | 'discovery';
+}
+
+export interface AiModelInfo {
+  id: string;
+  aliases: string[];
+  type?: string;
+  supports_chat?: boolean;
+  supports_vision?: boolean;
+  context_window?: number;
 }

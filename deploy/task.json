@@ -1,0 +1,254 @@
+{
+  "purpose": "development",
+  "run_id": "dailymail-agentstore-20261209e",
+  "execution": {
+    "location": "builder",
+    "test_daemon_id": "1f197e6d-c1c7-4dbf-b37b-6b3831821119"
+  },
+  "app_id": "dailymail",
+  "name": "dailymail",
+  "build": {
+    "server_ip": "10.77.36.42",
+    "environment_id": "372a216c-6bbe-4402-b669-92ba02d7b192"
+  },
+  "source": {
+    "path": "..",
+    "scope": "Agent Store adaptation of the existing GitLab agentstore/dailymail project: ARM64 Docker Compose packaging with a pinned image, persistent ./data bind mount, and a default route to the box-local Tiiny model gateway whose running chat model is discovered live from /v1/models instead of being pinned in source or deployment config."
+  },
+  "manager": {
+    "base_url": "http://10.77.54.241:80",
+    "token_env": "MANAGER_TOKEN"
+  },
+  "registry": {
+    "base_url": "http://10.77.61.68:5000",
+    "namespace": "",
+    "push_auth": {
+      "mode": "existing_login",
+      "method": "Selected builder's existing Docker CLI authentication against the explicit internal registry"
+    },
+    "pull_auth": {
+      "mode": "none",
+      "method": "Anonymous registry manifest/config reads against the internal registry"
+    }
+  },
+  "upload": {
+    "url": "http://10.77.61.68:9000/apps/upload",
+    "token_env": "APP_UPLOAD_TOKEN",
+    "success_assertions": [
+      {
+        "path": "/success",
+        "op": "eq",
+        "value": true
+      },
+      {
+        "path": "/app_id",
+        "op": "eq",
+        "value": "dailymail"
+      }
+    ]
+  },
+  "artifact": {
+    "version": "1.0.0-0.5",
+    "description": "Daily Mail (Tiiny Mail) with ARM64 Docker Compose packaging and the Tiiny local model gateway enabled by default with live model discovery",
+    "loading_time": 3
+  },
+  "runtime": {
+    "roles": {
+      "app": "service"
+    }
+  },
+  "agent": {
+    "host_ip": "10.77.54.241",
+    "port": 51019,
+    "service": "app",
+    "auth": {
+      "mode": "none"
+    },
+    "login": {
+      "required": false
+    },
+    "required_features": [
+      "discovery",
+      "chat",
+      "followup",
+      "route"
+    ],
+    "capabilities": {
+      "image_generation": {
+        "supported": false,
+        "evidence": [
+          {
+            "path": "server/aiEngine.ts",
+            "reason": "The AI engine only calls /chat/completions for triage, drafting, briefing, Q&A and attachment summaries; analyzeAttachment sends image_url content blocks for image INPUT summarization and defines no image generation request, model selector or generation route"
+          },
+          {
+            "path": "src/components/SettingsView.tsx",
+            "reason": "The Advanced AI provider settings expose only one OpenAI-compatible base URL, API key and chat model selector; there is no image-generation provider or model surface"
+          }
+        ]
+      },
+      "audio": {
+        "supported": false,
+        "evidence": [
+          {
+            "path": "package.json",
+            "reason": "No speech/transcription/audio dependency or script exists in the application package"
+          },
+          {
+            "path": "server/index.ts",
+            "reason": "The registered HTTP routes contain no audio upload, transcription or ASR endpoint"
+          }
+        ]
+      }
+    },
+    "model_resolution": {
+      "mode": "discovery"
+    },
+    "steps": [
+      {
+        "name": "live local-model catalogue discovered by the Agent",
+        "feature": "discovery",
+        "path": "/api/ai/models",
+        "assertions": [
+          {
+            "path": "/provider",
+            "op": "eq",
+            "value": "tiiny"
+          },
+          {
+            "path": "/models",
+            "op": "nonempty"
+          }
+        ],
+        "select_model": {
+          "capture": "model",
+          "list_path": "/models",
+          "id_path": "/id",
+          "filters": [
+            {
+              "path": "/supports_chat",
+              "op": "eq",
+              "value": true
+            }
+          ]
+        }
+      },
+      {
+        "name": "real local-model conversation through the application",
+        "feature": "chat",
+        "method": "POST",
+        "path": "/api/ai/chat",
+        "timeout": 600,
+        "json": {
+          "message": "The verification marker is {{marker}}. Reply with that exact marker only."
+        },
+        "assertions": [
+          {
+            "path": "/reply",
+            "op": "contains",
+            "value": "{{marker}}"
+          },
+          {
+            "path": "/provider",
+            "op": "eq",
+            "value": "tiiny"
+          },
+          {
+            "path": "/model",
+            "op": "nonempty"
+          }
+        ],
+        "resolved_model_pointer": "/model",
+        "extract": {
+          "previous_reply": "/reply"
+        }
+      },
+      {
+        "name": "retained-context follow-up through the application",
+        "feature": "followup",
+        "method": "POST",
+        "path": "/api/ai/chat",
+        "timeout": 600,
+        "json": {
+          "message": "What was the verification marker in my previous message? Reply with that exact marker only.",
+          "history": [
+            {
+              "role": "user",
+              "content": "The verification marker is {{marker}}. Reply with that exact marker only."
+            },
+            {
+              "role": "assistant",
+              "content": "{{captures.previous_reply}}"
+            }
+          ]
+        },
+        "assertions": [
+          {
+            "path": "/reply",
+            "op": "contains",
+            "value": "{{marker}}"
+          },
+          {
+            "path": "/model",
+            "op": "nonempty"
+          }
+        ],
+        "resolved_model_pointer": "/model"
+      },
+      {
+        "name": "effective Tiiny chat route",
+        "feature": "route",
+        "path": "/api/ai/models",
+        "assertions": [
+          {
+            "path": "/route/provider",
+            "op": "eq",
+            "value": "tiiny"
+          },
+          {
+            "path": "/route/base_url",
+            "op": "contains",
+            "value": "host.docker.internal:8800"
+          },
+          {
+            "path": "/route/model",
+            "op": "nonempty"
+          }
+        ]
+      }
+    ]
+  },
+  "local_model": {
+    "base_url": "http://127.0.0.1:8800/v1",
+    "token_env": "TIINY_API_KEY",
+    "features": [
+      "chat"
+    ],
+    "port": 8800
+  },
+  "model_management": {
+    "base_url": "http://127.0.0.1:8800",
+    "token_env": "MODEL_MANAGEMENT_TOKEN"
+  },
+  "model_preparation": {
+    "candidates": {
+      "chat": [
+        "Qwen/Qwen3.8-27B",
+        "Qwen/Qwen3.6-35B-A3B"
+      ]
+    },
+    "dependencies": {}
+  },
+  "model_switch": {
+    "candidate_ids": []
+  },
+  "timeouts": {
+    "request": 60,
+    "upload": 600,
+    "install": 900,
+    "start": 900,
+    "generation": 900,
+    "poll": 900,
+    "interval": 2
+  }
+}
