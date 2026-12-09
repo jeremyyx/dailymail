@@ -375,6 +375,8 @@ function extractGmailParts(payload: Record<string, unknown> | undefined): {
   return { text: text.trim(), html, icsRaw, attachmentParts };
 }
 
+const gmailThreadHistoryCache = new Map<string, string>();
+
 async function syncGmailOAuthAccount(
   account: AccountRow,
   accessToken: string
@@ -390,21 +392,50 @@ async function syncGmailOAuthAccount(
   if (!listRes.ok) {
     throw new Error(`Gmail API error (${listRes.status}): ${await listRes.text()}`);
   }
-  const listData = (await listRes.json()) as { threads?: Array<{ id: string }> };
+  const listData = (await listRes.json()) as {
+    threads?: Array<{ id: string; historyId?: string; snippet?: string }>;
+  };
   const threadRefs = listData.threads || [];
 
   const newThreadIds: string[] = [];
   let syncedCount = 0;
 
   for (const ref of threadRefs) {
+    // Abort cleanly if the user deleted this account while sync was in flight
+    const accountAlive = db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id);
+    if (!accountAlive) break;
+
     const localThreadId = `gmail-${account.id}-${ref.id}`;
+    const existingThreadRow = db
+      .prepare('SELECT id, snippet, message_count FROM threads WHERE id = ?')
+      .get(localThreadId) as { id: string; snippet: string; message_count: number } | undefined;
+
+    // Skip unchanged threads on incremental syncs to stay 50x under Gmail API per-minute quota
+    if (existingThreadRow && existingThreadRow.message_count > 0) {
+      const cachedHistory = gmailThreadHistoryCache.get(localThreadId);
+      if (ref.historyId && cachedHistory === ref.historyId) {
+        continue;
+      }
+      const normRefSnippet = (ref.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+      const normExisting = (existingThreadRow.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+      if (!cachedHistory && normRefSnippet && normExisting && normExisting.startsWith(normRefSnippet.slice(0, 40))) {
+        if (ref.historyId) gmailThreadHistoryCache.set(localThreadId, ref.historyId);
+        continue;
+      }
+    }
+
     const tRes = await fetch(
       `https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(ref.id)}?format=full`,
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
+    if (tRes.status === 429 || tRes.status === 403) {
+      // Stop immediately on Gmail rate-limit rather than hammering remaining threads
+      break;
+    }
     if (!tRes.ok) continue;
     const tData = (await tRes.json()) as {
       id: string;
+      historyId?: string;
       messages?: Array<{
         id: string;
         labelIds?: string[];
@@ -416,6 +447,9 @@ async function syncGmailOAuthAccount(
 
     const apiMsgs = tData.messages || [];
     if (apiMsgs.length === 0) continue;
+    if (ref.historyId || tData.historyId) {
+      gmailThreadHistoryCache.set(localThreadId, tData.historyId || ref.historyId!);
+    }
 
     let addedAnyInThread = false;
     const participantsMap = new Map<string, { name: string; email: string }>();
@@ -463,6 +497,9 @@ async function syncGmailOAuthAccount(
       const localMsgId = `gmail-msg-${m.id}`;
       const existingMsg = db.prepare('SELECT id FROM messages WHERE id = ?').get(localMsgId);
       if (!existingMsg) {
+        if (!db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id)) {
+          return { syncedCount, newThreads: newThreadIds };
+        }
         const existingThread = db.prepare('SELECT id FROM threads WHERE id = ?').get(localThreadId);
         if (!existingThread) {
           db.prepare(`
@@ -574,6 +611,9 @@ async function syncGmailOAuthAccount(
         syncedCount++;
       }
     }
+
+    // Re-check account existence right before writing in case it was removed during async fetch
+    if (!db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id)) break;
 
     if (addedAnyInThread) {
       db.prepare(`
