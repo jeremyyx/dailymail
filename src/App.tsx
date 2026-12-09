@@ -391,6 +391,7 @@ export function App() {
 
   // Keep latest state in a ref so background status pollers don't re-fire on every tab/thread click
   const latestQueryRef = useRef({
+    accountId: activeAccountId,
     currentViewParam,
     searchQuery,
     selectedThreadId,
@@ -400,6 +401,7 @@ export function App() {
     pushToast,
   });
   latestQueryRef.current = {
+    accountId: activeAccountId,
     currentViewParam,
     searchQuery,
     selectedThreadId,
@@ -536,36 +538,44 @@ export function App() {
   const handleRunOrganize = useCallback(
     async (forceAll = false) => {
       if (!activeAccountId) return;
+      const accountId = activeAccountId;
       try {
-        const res = await api.organizeAccount(activeAccountId, forceAll);
+        const res = await api.organizeAccount(accountId, forceAll);
         setOrganizeStatus(res.status);
         const pollLoop = async () => {
-          const { status } = await api.getOrganizeStatus(activeAccountId);
+          const q = latestQueryRef.current;
+          // Stop if the user switched mailbox while the job is running.
+          if (q.accountId !== accountId) return;
+          const { status } = await api.getOrganizeStatus(accountId);
+          if (latestQueryRef.current.accountId !== accountId) return;
           setOrganizeStatus(status);
-          void loadThreads(activeAccountId, currentViewParam, searchQuery);
+          // Reload whatever view is actually on screen now, without a skeleton.
+          // Capturing currentViewParam here made Inbox/Drafts flash and briefly
+          // show the previous view's threads while organizing.
+          void q.loadThreads(accountId, q.currentViewParam, q.searchQuery, { silent: true });
           if (status.running) {
             setTimeout(pollLoop, 1300);
           } else {
-            void loadBriefing(activeAccountId, true);
-            void loadRules();
-            if (selectedThreadId) {
-              const r = await api.getThread(selectedThreadId);
+            void q.loadBriefing(accountId, true);
+            void q.loadRules();
+            if (q.selectedThreadId) {
+              const r = await api.getThread(q.selectedThreadId);
               setSelectedThread(r.thread);
               setSelectedMessages(r.messages);
             }
             if (status.error) {
-              pushToast(status.error);
+              q.pushToast(status.error);
             } else {
-              pushToast('Inbox organized');
+              q.pushToast('Inbox organized');
             }
           }
         };
         setTimeout(pollLoop, 900);
       } catch (err) {
-        pushToast(err instanceof Error ? err.message : 'Could not organize inbox');
+        latestQueryRef.current.pushToast(err instanceof Error ? err.message : 'Could not organize inbox');
       }
     },
-    [activeAccountId, currentViewParam, searchQuery, selectedThreadId, loadThreads, loadBriefing, loadRules, pushToast]
+    [activeAccountId]
   );
 
   const openConnectFor = (provider: string | null = null, oauthSetup = false) => {
@@ -594,7 +604,8 @@ export function App() {
     setSyncing(true);
     try {
       const res = await api.syncAccount(activeAccountId);
-      await loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
+      const latest = latestQueryRef.current;
+      await latest.loadThreads(activeAccountId, latest.currentViewParam, latest.searchQuery, { silent: true });
       if (activeNav === 'today') {
         void loadBriefing(activeAccountId, true);
       }
