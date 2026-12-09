@@ -17,6 +17,7 @@ interface GuideStep {
   actionLabel?: string;
   actionUrl?: string;
   tip?: string;
+  tipLink?: { label: string; url: string };
   renderVisual: () => React.ReactNode;
 }
 
@@ -117,37 +118,15 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
   if (providerId === 'gmail' && gmailMode === 'app_password') {
     return [
       {
-        title: 'Confirm 2-Step Verification is on',
-        description: 'Google requires 2-Step Verification before you can create an App Password.',
-        actionLabel: 'Open Google Security',
-        actionUrl: 'https://myaccount.google.com/security',
-        tip: 'Already have 2-Step Verification turned on? Skip straight to Step 2.',
-        renderVisual: () => (
-          <MiniWindow urlBar="myaccount.google.com/security">
-            <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 8 }}>
-              How you sign in to Google
-            </div>
-            <HighlightBox>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <ShieldCheck size={14} style={{ color: 'var(--state-success)' }} />
-                <div>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>2-Step Verification</div>
-                  <div style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>Required to unlock App Passwords</div>
-                </div>
-              </div>
-              <span className="pill pill-green" style={{ fontSize: 10, height: 18 }}>
-                On
-              </span>
-            </HighlightBox>
-          </MiniWindow>
-        ),
-      },
-      {
         title: 'Create an App Password for Tiiny Mail',
-        description: 'Open Google App Passwords in a side window, enter "Tiiny Mail", and click Create.',
-        actionLabel: 'Open App Passwords',
+        description: 'Open Google App Passwords, enter "Tiiny Mail", and click Create.',
+        actionLabel: 'Open Google App Passwords',
         actionUrl: 'https://myaccount.google.com/apppasswords',
-        tip: 'Opens in a side-by-side window so you never lose this screen.',
+        tip: 'Page says “not available”? Google requires 2-Step Verification to be turned on first.',
+        tipLink: {
+          label: 'Turn on 2-Step Verification in Google Security',
+          url: 'https://myaccount.google.com/security',
+        },
         renderVisual: () => (
           <MiniWindow urlBar="myaccount.google.com/apppasswords">
             <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>App passwords</div>
@@ -675,31 +654,82 @@ export const ProviderVisualGuide: React.FC<Props> = ({ providerId, gmailMode, re
       {/* Interactive Miniature Visual Mockup */}
       <div>{current.renderVisual()}</div>
 
-      {/* Side-by-side Popout Button */}
+      {/* High-contrast Side-by-side Popout CTA Button */}
       {current.actionUrl && current.actionLabel && (
         <button
           type="button"
-          className="btn btn-outline btn-sm"
-          style={{ width: '100%', background: 'var(--fill-control-surface)' }}
+          className="btn btn-solid btn-md"
+          style={{
+            width: '100%',
+            height: 40,
+            borderRadius: 'var(--radius-12)',
+            justifyContent: 'space-between',
+            padding: '0 14px',
+            boxShadow: '0 2px 8px rgba(0, 0, 0, 0.12)',
+          }}
           onClick={() => openSideBySide(current.actionUrl!)}
         >
-          <span>{current.actionLabel} (side window)</span>
-          <ExternalLink size={13} />
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <ExternalLink size={14} />
+            <span>{current.actionLabel}</span>
+          </span>
+          <span
+            style={{
+              fontSize: 11,
+              fontWeight: 500,
+              opacity: 0.78,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 3,
+            }}
+          >
+            Side window
+            <ChevronRight size={12} />
+          </span>
         </button>
       )}
 
-      {current.tip && (
+      {(current.tip || current.tipLink) && (
         <div
           style={{
             font: 'var(--Label-regular)',
-            color: 'var(--text-tertiary)',
+            color: 'var(--text-secondary)',
             background: 'var(--fill-input)',
-            borderRadius: 'var(--radius-8)',
-            padding: '8px 10px',
+            borderRadius: 'var(--radius-10)',
+            padding: '9px 11px',
             border: '1px solid var(--border-subtle)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
           }}
         >
-          {current.tip}
+          {current.tip && (
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, lineHeight: '17px' }}>
+              <ShieldCheck size={13} style={{ color: 'var(--icon-secondary)', flexShrink: 0, marginTop: 2 }} />
+              <span>{current.tip}</span>
+            </div>
+          )}
+          {current.tipLink && (
+            <button
+              type="button"
+              onClick={() => openSideBySide(current.tipLink!.url)}
+              style={{
+                alignSelf: 'flex-start',
+                border: 'none',
+                background: 'transparent',
+                padding: '0 0 0 19px',
+                cursor: 'pointer',
+                color: 'var(--state-info)',
+                font: 'var(--Label-Emphasized)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+              }}
+            >
+              <span>{current.tipLink.label}</span>
+              <ExternalLink size={11} />
+            </button>
+          )}
         </div>
       )}
 
