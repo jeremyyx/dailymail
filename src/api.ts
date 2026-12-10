@@ -1,9 +1,12 @@
 import type {
+  AgentStepEvent,
   AiModelInfo,
   AiProviderConfig,
   AiRule,
   AskInboxResponse,
   AttachmentDiffReport,
+  BatchEmailActionType,
+  BatchUndoToken,
   BriefingData,
   CalendarEventItem,
   CalendarInvite,
@@ -319,6 +322,96 @@ export const api = {
     request<AskInboxResponse>('/api/ai/ask', {
       method: 'POST',
       body: JSON.stringify({ accountId, question }),
+    }),
+
+  runAgentStream: async (params: {
+    accountId: string;
+    question: string;
+    maxSteps?: number;
+    signal?: AbortSignal;
+    onStep?: (ev: AgentStepEvent) => void;
+  }): Promise<AskInboxResponse> => {
+    const res = await fetch('/api/agent/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: params.accountId,
+        question: params.question,
+        maxSteps: params.maxSteps,
+      }),
+      signal: params.signal,
+    });
+    if (!res.ok || !res.body) {
+      const text = await res.text().catch(() => '');
+      throw new Error(text || `Agent HTTP ${res.status}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalResult: AskInboxResponse | null = null;
+    let streamError: string | null = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let sepIdx: number;
+      while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+
+        let eventName = 'message';
+        const dataLines: string[] = [];
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        const dataStr = dataLines.join('\n');
+        if (!dataStr) continue;
+        try {
+          const payload = JSON.parse(dataStr);
+          if (eventName === 'step') {
+            params.onStep?.(payload as AgentStepEvent);
+          } else if (eventName === 'result') {
+            finalResult = payload as AskInboxResponse;
+          } else if (eventName === 'error') {
+            streamError = String(payload?.error || 'Agent execution failed');
+          }
+        } catch {
+          // ignore malformed chunk
+        }
+      }
+    }
+
+    if (streamError) throw new Error(streamError);
+    if (!finalResult) throw new Error('Agent stream ended without a response');
+    return finalResult;
+  },
+
+  executeAgentBatch: (payload: {
+    action: BatchEmailActionType;
+    threadIds: string[];
+    labelName?: string | null;
+    snoozeHours?: number | null;
+    muteSenders?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      count: number;
+      action: BatchEmailActionType;
+      mutedCount: number;
+      undo: BatchUndoToken;
+    }>('/api/agent/execute-batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  undoAgentBatch: (undo: BatchUndoToken) =>
+    request<{ ok: boolean; restored: number }>('/api/agent/undo-batch', {
+      method: 'POST',
+      body: JSON.stringify({ undo }),
     }),
 
   getContacts: (accountId: string, q = '') =>

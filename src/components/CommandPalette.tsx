@@ -6,6 +6,8 @@ import {
   BellRing,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   FileEdit,
   Inbox,
@@ -23,13 +25,15 @@ import {
   Send,
   Settings,
   SlidersHorizontal,
+  Square,
   Star,
   Sun,
   Trash2,
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { AskInboxResponse, InboxSplit, MailThread, NavSection } from '../types';
+import type { AgentStepEvent, AskInboxResponse, InboxSplit, MailThread, NavSection } from '../types';
+import { AgentProposalCard } from './AgentProposalCard';
 import { MarkdownText } from './MarkdownText';
 
 export interface CommandPaletteProps {
@@ -53,6 +57,7 @@ export interface CommandPaletteProps {
   onSnooze: (threadId: string, iso: string) => void;
   onToggleTheme: () => void;
   onOpenShortcuts: () => void;
+  onInboxMutated?: () => void;
 }
 
 interface PaletteCommand {
@@ -71,13 +76,14 @@ interface Exchange {
   result?: AskInboxResponse;
   error?: string;
   loading?: boolean;
+  liveSteps?: AgentStepEvent[];
 }
 
 const STARTER_QUESTIONS = [
-  'Which emails still need a reply from me?',
+  '帮我梳理所有广告邮件并一键删除',
   'When I receive a quote or urgent request from a client, notify me on Feishu',
+  'Which emails still need a reply from me?',
   'Send today’s priority summary to Slack',
-  'What bills, receipts, or deadlines are coming up?',
 ];
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -101,15 +107,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onSnooze,
   onToggleTheme,
   onOpenShortcuts,
+  onInboxMutated,
 }) => {
   const [mode, setMode] = useState<'commands' | 'ask'>(initialMode);
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
   const [exchanges, setExchanges] = useState<Exchange[]>([]);
   const [asking, setAsking] = useState(false);
+  const [openTraceIdx, setOpenTraceIdx] = useState<number | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -119,27 +128,67 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     setTimeout(() => inputRef.current?.focus(), 25);
   }, [open, initialMode]);
 
+  const stopAgent = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+  };
+
   const askQuestion = async (q: string) => {
     const clean = q.trim();
     if (!clean || !accountId || asking) return;
     setMode('ask');
     setQuery('');
     setAsking(true);
-    setExchanges((prev) => [...prev, { question: clean, loading: true }]);
+    const ac = new AbortController();
+    abortRef.current = ac;
+    setExchanges((prev) => [...prev, { question: clean, loading: true, liveSteps: [] }]);
     try {
-      const result = await api.askInbox(accountId, clean);
-      setExchanges((prev) =>
-        prev.map((ex, i) => (i === prev.length - 1 ? { question: clean, result } : ex))
-      );
-    } catch (err) {
+      const result = await api.runAgentStream({
+        accountId,
+        question: clean,
+        signal: ac.signal,
+        onStep: (ev) => {
+          setExchanges((prev) =>
+            prev.map((ex, i) =>
+              i === prev.length - 1 ? { ...ex, liveSteps: [...(ex.liveSteps || []), ev] } : ex
+            )
+          );
+        },
+      });
       setExchanges((prev) =>
         prev.map((ex, i) =>
-          i === prev.length - 1
-            ? { question: clean, error: err instanceof Error ? err.message : 'Failed to ask inbox' }
-            : ex
+          i === prev.length - 1 ? { question: clean, result, liveSteps: result.steps || ex.liveSteps } : ex
         )
       );
+    } catch (err) {
+      if (ac.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        setExchanges((prev) =>
+          prev.map((ex, i) =>
+            i === prev.length - 1
+              ? {
+                  ...ex,
+                  loading: false,
+                  result: {
+                    answer: 'Stopped by user.',
+                    citations: [],
+                    steps: ex.liveSteps || [],
+                    aborted: true,
+                  },
+                }
+              : ex
+          )
+        );
+      } else {
+        setExchanges((prev) =>
+          prev.map((ex, i) =>
+            i === prev.length - 1
+              ? { question: clean, error: err instanceof Error ? err.message : 'Agent request failed' }
+              : ex
+          )
+        );
+      }
     } finally {
+      abortRef.current = null;
       setAsking(false);
     }
   };
@@ -741,9 +790,47 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                   </div>
 
                   {ex.loading && (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-tertiary)', font: 'var(--Body2)' }}>
-                      <Loader2 size={14} className="spin" />
-                      <span>Searching your inbox…</span>
+                    <div
+                      style={{
+                        background: 'var(--fill-bg)',
+                        border: '1px solid var(--border-subtle)',
+                        borderRadius: 'var(--radius-10)',
+                        padding: '10px 12px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-secondary)', font: 'var(--Body2)' }}>
+                          <Loader2 size={14} className="spin" style={{ color: 'var(--blue)' }} />
+                          <span>
+                            {ex.liveSteps && ex.liveSteps.length > 0
+                              ? `Step ${ex.liveSteps[ex.liveSteps.length - 1].step}/${ex.liveSteps[ex.liveSteps.length - 1].maxSteps} · ${ex.liveSteps[ex.liveSteps.length - 1].label}`
+                              : 'Agent thinking…'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-outline btn-xs"
+                          style={{ height: 24, gap: 4, color: 'var(--state-error)' }}
+                          onClick={stopAgent}
+                        >
+                          <Square size={10} fill="currentColor" />
+                          <span>Stop</span>
+                        </button>
+                      </div>
+                      {ex.liveSteps && ex.liveSteps.length > 0 && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, paddingLeft: 22 }}>
+                          {ex.liveSteps.slice(-4).map((st, sIdx) => (
+                            <div key={`${st.step}-${sIdx}`} style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                              #{st.step} {st.tool ? `[${st.tool}] ` : ''}
+                              {st.summary || st.label}
+                              {st.ms ? ` (${(st.ms / 1000).toFixed(1)}s)` : ''}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -763,6 +850,59 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                         gap: 10,
                       }}
                     >
+                      {ex.result.steps && ex.result.steps.filter((s) => s.phase === 'tool').length > 0 && (
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => setOpenTraceIdx((cur) => (cur === i ? null : i))}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
+                              background: 'var(--fill-container)',
+                              border: '1px solid var(--border-subtle)',
+                              borderRadius: 99,
+                              padding: '2px 9px',
+                              fontSize: 11,
+                              color: 'var(--text-tertiary)',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <span>
+                              Agent · {ex.result.steps.filter((s) => s.phase === 'tool').length} tool step
+                              {ex.result.steps.filter((s) => s.phase === 'tool').length === 1 ? '' : 's'}
+                            </span>
+                            {openTraceIdx === i ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                          </button>
+                          {openTraceIdx === i && (
+                            <div
+                              style={{
+                                marginTop: 6,
+                                padding: '7px 10px',
+                                borderRadius: 8,
+                                background: 'var(--fill-container)',
+                                border: '1px solid var(--border-subtle)',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 4,
+                              }}
+                            >
+                              {ex.result.steps
+                                .filter((s) => s.phase === 'tool')
+                                .map((st, sIdx) => (
+                                  <div key={`${st.step}-${sIdx}`} style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                                    <code style={{ color: 'var(--blue)', fontSize: 10.5 }}>
+                                      #{st.step} {st.tool}
+                                    </code>{' '}
+                                    — {st.summary || st.label}
+                                    {st.ms ? ` (${(st.ms / 1000).toFixed(1)}s)` : ''}
+                                  </div>
+                                ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       <MarkdownText
                         content={ex.result.answer}
                         onCitationClick={(refIdx) => {
@@ -773,6 +913,17 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                           }
                         }}
                       />
+
+                      {ex.result.proposal && ex.result.proposal.items.length > 0 && (
+                        <AgentProposalCard
+                          proposal={ex.result.proposal}
+                          onOpenThread={(tid) => {
+                            onOpenThread(tid);
+                            onClose();
+                          }}
+                          onInboxMutated={onInboxMutated}
+                        />
+                      )}
 
                       {ex.result.action && (
                         <div

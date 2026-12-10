@@ -456,6 +456,62 @@ export interface AskInboxAction {
   error?: string;
 }
 
+export type BatchEmailActionType =
+  | 'trash'
+  | 'archive'
+  | 'mark_read'
+  | 'mark_unread'
+  | 'star'
+  | 'snooze'
+  | 'label';
+
+export interface AgentStepEvent {
+  step: number;
+  maxSteps: number;
+  phase: 'thinking' | 'tool' | 'done';
+  tool?: string;
+  label: string;
+  summary?: string;
+  ms?: number;
+}
+
+export interface AgentBatchProposalItem {
+  threadId: string;
+  subject: string;
+  fromName: string;
+  fromEmail: string;
+  date: string;
+  category: string;
+  isUnread: boolean;
+  hasUnsubscribe: boolean;
+  selected: boolean;
+  reason: string;
+}
+
+export interface AgentBatchProposal {
+  id: string;
+  action: BatchEmailActionType;
+  title: string;
+  labelName?: string | null;
+  snoozeHours?: number | null;
+  suggestMuteSenders?: boolean;
+  items: AgentBatchProposalItem[];
+}
+
+export interface BatchUndoToken {
+  action: BatchEmailActionType;
+  labelId?: string | null;
+  mutedEmails?: string[];
+  previousStates: Array<{
+    id: string;
+    isTrashed: number;
+    isArchived: number;
+    isUnread: number;
+    isStarred: number;
+    snoozedUntil: string | null;
+  }>;
+}
+
 export interface AskInboxResponse {
   answer: string;
   citations: Array<{
@@ -467,6 +523,9 @@ export interface AskInboxResponse {
     excerpt: string;
   }>;
   action?: AskInboxAction | null;
+  proposal?: AgentBatchProposal | null;
+  steps?: AgentStepEvent[];
+  aborted?: boolean;
 }
 
 export interface AiProviderConfig {

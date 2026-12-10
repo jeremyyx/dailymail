@@ -339,7 +339,7 @@ type ChatContent =
       | { type: 'image_url'; image_url: { url: string } }
     >;
 
-interface ChatMessage {
+export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: ChatContent;
 }
@@ -415,9 +415,10 @@ export async function runAiChat(
     maxTokens?: number;
     thinking?: boolean;
     priority?: AiRequestPriority;
+    signal?: AbortSignal;
   } = {}
 ): Promise<AiChatResult> {
-  const { temperature = 0.25, maxTokens = 900, thinking = false, priority = 0 } = options;
+  const { temperature = 0.25, maxTokens = 900, thinking = false, priority = 0, signal: externalSignal } = options;
   const isProactive = priority === 2;
 
   if (isProactive) {
@@ -448,6 +449,7 @@ export async function runAiChat(
         chat_template_kwargs: {
           enable_thinking: thinking,
         },
+        ...(!thinking ? { reasoning_effort: 'low' } : {}),
         ...(includeGatewayMeta
           ? {
               app_id: 'dailymail',
@@ -465,7 +467,13 @@ export async function runAiChat(
           ...(isProactive ? { 'X-Tiiny-Priority': '2' } : {}),
         },
         body: JSON.stringify(body),
-        signal: isProactive ? AbortSignal.timeout(45_000) : undefined,
+        signal: (() => {
+          const timeoutSig = isProactive ? AbortSignal.timeout(45_000) : AbortSignal.timeout(90_000);
+          if (externalSignal) {
+            return typeof AbortSignal.any === 'function' ? AbortSignal.any([timeoutSig, externalSignal]) : externalSignal;
+          }
+          return timeoutSig;
+        })(),
       });
     };
 
@@ -581,7 +589,7 @@ async function callAi(
   return (await runAiChat(messages, options)).content;
 }
 
-function parseJsonLoose<T>(raw: string, fallback: T): T {
+export function parseJsonLoose<T>(raw: string, fallback: T): T {
   const cleaned = raw
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')

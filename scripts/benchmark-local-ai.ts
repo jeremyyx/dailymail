@@ -24,6 +24,7 @@ import {
 import { createNotificationChannel } from '../server/notificationService.ts';
 import { scanAccountExpenses } from '../server/expenseService.ts';
 import { saveAttachmentBuffer } from '../server/mailService.ts';
+import { executeBatchEmailProposal, runEmailAgentLoop, undoBatchEmailExecution } from '../server/agentLoop.ts';
 
 interface CaseResult {
   suite: string;
@@ -828,6 +829,62 @@ async function main() {
   for (const r of results.slice(-4)) {
     console.log(`${r.passed ? 'PASS' : 'FAIL'} [${r.suite}/${r.id}] ${r.name} (${r.ms}ms) — ${r.detail}`);
   }
+
+  // =========================================================================
+  // SUITE 6: 40-Step Agent Loop Bulk Email Actions & Multi-Tool Chaining (3 cases)
+  // =========================================================================
+  const agAccId = 'acc-bench-agent';
+  db.prepare(
+    `INSERT INTO accounts (id, name, email, provider, auth_type, sync_status, is_active, created_at)
+     VALUES (?, 'Agent Bench', ?, 'demo', 'password', 'idle', 1, ?)`
+  ).run(agAccId, MY_EMAIL, now);
+
+  const seedAg = (id: string, fn: string, fe: string, subj: string, body: string, cat: string, unsub: string | null) => {
+    db.prepare(
+      `INSERT INTO threads (id, account_id, subject, participants_json, snippet, last_message_at, message_count, is_unread, ai_triaged, ai_category, ai_summary)
+       VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, ?, ?)`
+    ).run(id, agAccId, subj, JSON.stringify([{ name: fn, email: fe }]), body.slice(0, 160), now, cat, body.slice(0, 120));
+    db.prepare(
+      `INSERT INTO messages (id, thread_id, account_id, from_name, from_email, to_json, subject, body_text, list_unsubscribe, sent_at, is_from_me)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+    ).run(`msg-${id}`, id, agAccId, fn, fe, JSON.stringify([{ email: MY_EMAIL }]), subj, body, unsub, now);
+  };
+
+  seedAg('thr-ag-ad1', 'CTA SmartBrief', 'cta@smartbrief.com', 'CTA SmartBrief Daily: Tech Deals (Dec 9)', 'Sponsored newsletter & promo deals. Unsubscribe anytime.', 'digest', '<mailto:unsub@smartbrief.com>');
+  seedAg('thr-ag-ad2', 'CTA SmartBrief', 'cta@smartbrief.com', 'CTA SmartBrief Daily: CES Promo (Dec 8)', 'Marketing newsletter digest. Click to unsubscribe.', 'digest', '<mailto:unsub@smartbrief.com>');
+  seedAg('thr-ag-inv', '百望云电子发票', 'invoice@baiwang.com', '您收到一张电子增值税普通发票（¥1,280.00）', '发票号码 2612098812，请下载 PDF 报销。点击这里取消订阅通知。', 'fyi', '<mailto:unsub@baiwang.com>');
+  seedAg('thr-ag-biz', '戴明珠营销部', 'mingzhu@company.com', 'Q4 核心产品业务资料发布', '各位同事，附件是 Q4 最新客户业务资料，请查收。', 'priority', null);
+
+  await runCase('AgentLoop', 'G01', 'Cleanup Ads Proposal (selects ads, protects invoice & biz mail)', async () => {
+    const res = await runEmailAgentLoop({ accountId: agAccId, question: '帮我梳理所有广告邮件并一键删除' });
+    const sel = (res.proposal?.items || []).filter((i) => i.selected).map((i) => i.threadId);
+    const ok =
+      res.proposal?.action === 'trash' &&
+      sel.includes('thr-ag-ad1') &&
+      sel.includes('thr-ag-ad2') &&
+      !sel.includes('thr-ag-inv') &&
+      !sel.includes('thr-ag-biz');
+    return { ok, detail: `steps=${res.steps.length} selected=[${sel.join(',')}]` };
+  });
+
+  await runCase('AgentLoop', 'G02', 'Batch Execute Trash + Instant Undo Integrity', async () => {
+    const exec = await executeBatchEmailProposal({ action: 'trash', threadIds: ['thr-ag-ad1', 'thr-ag-ad2'], muteSenders: true });
+    const trashed = (db.prepare("SELECT COUNT(*) as c FROM threads WHERE id IN ('thr-ag-ad1','thr-ag-ad2') AND is_trashed = 1").get() as { c: number }).c;
+    const restored = undoBatchEmailExecution(exec.undo);
+    const afterUndo = (db.prepare("SELECT COUNT(*) as c FROM threads WHERE id IN ('thr-ag-ad1','thr-ag-ad2') AND is_trashed = 1").get() as { c: number }).c;
+    return {
+      ok: trashed === 2 && restored.restored === 2 && afterUndo === 0,
+      detail: `trashed=${trashed} restored=${restored.restored} afterUndo=${afterUndo} muted=${exec.mutedCount}`,
+    };
+  });
+
+  await runCase('AgentLoop', 'G03', 'Multi-tool compound: Archive ads + Send Feishu hello', async () => {
+    const before = webhooks.length;
+    const res = await runEmailAgentLoop({ accountId: agAccId, question: '把所有广告邮件归档，顺便通过飞书跟我说hello' });
+    const hitFeishu = webhooks.slice(before).some((h) => h.path === '/feishu');
+    const ok = res.proposal?.action === 'archive' && hitFeishu;
+    return { ok, detail: `steps=${res.steps.length} prop=${res.proposal?.action} feishu=${hitFeishu}` };
+  });
 
   server.close();
 

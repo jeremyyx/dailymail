@@ -1670,6 +1670,9 @@ export function App() {
           void api.updateProfile({ theme: nextTheme }).then((r) => setProfile(r.profile));
         }}
         onOpenShortcuts={() => setShortcutsOpen(true)}
+        onInboxMutated={() => {
+          if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
+        }}
       />
 
       <ConnectModal
