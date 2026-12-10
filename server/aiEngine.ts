@@ -18,7 +18,16 @@ import {
 import type { ParsedCalendarInvite } from './icsParser.ts';
 import { computeFreeSlots } from './calendarService.ts';
 import { tryAutoCollectThreadExpense } from './expenseService.ts';
-import { notifyRealtimeContractRedFlag, notifyRealtimeVipOrUrgentThread } from './notificationService.ts';
+import {
+  listNotificationChannels,
+  notifyCustomRuleMatch,
+  notifyRealtimeContractRedFlag,
+  notifyRealtimeVipOrUrgentThread,
+  resolveNotificationChannel,
+  sendBriefNowToChannel,
+  sendCustomImMessage,
+  type NotificationProvider,
+} from './notificationService.ts';
 
 interface StoredAiConfigRow {
   id: string;
@@ -891,6 +900,7 @@ Return JSON with these exact keys:
 
   const matchedRuleIds = Array.isArray(parsed.matchedRuleIds) ? parsed.matchedRuleIds : [];
   const matchedRules: Array<{ ruleId: string; ruleName: string; action: string }> = [];
+  const matchedNotifyRules: RuleRow[] = [];
   let shouldStar = Boolean(thread.is_starred);
   let shouldArchive = Boolean(thread.is_archived);
   let shouldSpam = Boolean(thread.is_spam);
@@ -905,6 +915,7 @@ Return JSON with these exact keys:
       category = rule.target_category as TriageResult['category'];
     }
     if (rule.action_type === 'highlight') urgency = 'high';
+    if (rule.action_type === 'notify') matchedNotifyRules.push(rule);
   }
 
   // Apply deterministic sender guardrails (VIP / Always-Category / Mute) — always override LLM variance
@@ -1084,6 +1095,14 @@ Return JSON with these exact keys:
   if (!shouldSpam) {
     if (!shouldArchive) {
       void notifyRealtimeVipOrUrgentThread(threadId);
+      for (const nRule of matchedNotifyRules) {
+        void notifyCustomRuleMatch({
+          ruleId: nRule.id,
+          ruleName: nRule.name,
+          notifyChannelId: nRule.notify_channel_id || null,
+          threadId,
+        });
+      }
     }
     scheduleBackgroundEnrichment({
       threadId,
@@ -1907,6 +1926,18 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
   return briefing;
 }
 
+export interface AskInboxAction {
+  type: 'send_message' | 'send_brief' | 'create_rule' | 'setup_channel';
+  ok: boolean;
+  provider?: NotificationProvider | null;
+  channelName?: string | null;
+  ruleId?: string;
+  ruleName?: string;
+  instruction?: string;
+  messagePreview?: string;
+  error?: string;
+}
+
 export interface AskInboxResult {
   answer: string;
   citations: Array<{
@@ -1917,6 +1948,268 @@ export interface AskInboxResult {
     sentAt: string;
     excerpt: string;
   }>;
+  action?: AskInboxAction | null;
+}
+
+const IM_ACTION_HINT_RE =
+  /(飞书|feishu|lark|slack|teams|telegram|\btg\b|电报|机器人|群里|通知我|提醒我|发给我|推送给我|发到|推到|跟我说|告诉我|whenever|when i receive|auto.?notify|notify me|ping me|send\b.{0,40}\b(feishu|slack|teams|telegram)|收到.{0,30}(发|通知|提醒|告诉))/i;
+
+function inferProviderFromText(text: string): NotificationProvider | null {
+  const s = text.toLowerCase();
+  if (/飞书|feishu|lark/.test(s)) return 'feishu';
+  if (/slack/.test(s)) return 'slack';
+  if (/teams/.test(s)) return 'teams';
+  if (/telegram|\btg\b|电报/.test(s)) return 'telegram';
+  return null;
+}
+
+async function maybeExecuteAskImAction(
+  question: string,
+  candidates: Array<{
+    refIndex: number;
+    threadId: string;
+    subject: string;
+    fromName: string;
+    sentAt: string;
+    body: string;
+  }>
+): Promise<AskInboxResult | null> {
+  if (!IM_ACTION_HINT_RE.test(question)) return null;
+
+  const isZh = /[\u4e00-\u9fff]/.test(question);
+  const channels = listNotificationChannels();
+  const enabledChannels = channels.filter((c) => c.enabled);
+  const channelSummary =
+    enabledChannels.length > 0
+      ? enabledChannels.map((c) => `- id=${c.id} | name="${c.name}" | provider=${c.provider}`).join('\n')
+      : '(none connected yet)';
+
+  const topEmails = candidates
+    .slice(0, 6)
+    .map((c) => `[${c.refIndex}] ${c.fromName} (${c.sentAt.slice(0, 10)}): ${c.subject} — ${c.body.replace(/\s+/g, ' ').slice(0, 220)}`)
+    .join('\n');
+
+  const raw = await callAi(
+    [
+      {
+        role: 'system',
+        content: `You are Daily Mail's local AI action router. Decide whether the user wants to:
+1) "send_message" — send a message RIGHT NOW to Slack / Teams / Telegram / Feishu (e.g. "通过飞书跟我说hello", "send the latest quote summary to Slack", "把王总的邮件总结发到飞书").
+2) "send_brief" — send today's Morning/Evening Brief RIGHT NOW to an IM channel (e.g. "把今天晨报发到飞书", "send my daily brief to Telegram").
+3) "create_notify_rule" — create an ongoing automatic rule so FUTURE incoming emails matching a condition trigger an IM notification (e.g. "收到来自Sarah的需求就发飞书告诉我", "whenever an invoice from AWS arrives, notify me on Slack", "以后收到老板或紧急合同邮件就飞书提醒我").
+4) "answer_only" — user is ONLY asking a question about past emails (e.g. "飞书给我发了什么邮件？", "did Slack send me a receipt?"), NOT asking to send a message or create an automation rule.
+
+Return ONLY valid JSON:
+{
+  "intent": "send_message" | "send_brief" | "create_notify_rule" | "answer_only",
+  "provider": "feishu" | "slack" | "teams" | "telegram" | null,
+  "channelId": "exact channel id from Connected Channels or null",
+  "title": "short card title for send_message",
+  "message": "exact message text to send for send_message (can be a brief greeting like 'hello' OR a concise summary grounded in Recent Emails)",
+  "briefKind": "morning" | "evening",
+  "ruleName": "short rule name for create_notify_rule (e.g. 'Sarah 需求 → 飞书提醒')",
+  "ruleInstruction": "clear matching condition for create_notify_rule describing who/what incoming emails should trigger this IM notification",
+  "citedRefs": [1]
+}`,
+      },
+      {
+        role: 'user',
+        content: `User request: ${question}\n\nConnected IM Channels:\n${channelSummary}\n\nRecent Emails (only use if user asked to summarize/forward email content):\n${topEmails || '(none)'}`,
+      },
+    ],
+    { temperature: 0.1, maxTokens: 1400, thinking: false, priority: 0 }
+  );
+
+  const plan = parseJsonLoose<{
+    intent?: string;
+    provider?: string | null;
+    channelId?: string | null;
+    title?: string;
+    message?: string;
+    briefKind?: 'morning' | 'evening';
+    ruleName?: string;
+    ruleInstruction?: string;
+    citedRefs?: number[];
+  }>(raw, { intent: 'answer_only' });
+
+  const intent = plan.intent || 'answer_only';
+  if (intent === 'answer_only') return null;
+
+  const validProviders: NotificationProvider[] = ['feishu', 'slack', 'teams', 'telegram'];
+  const requestedProvider: NotificationProvider | null =
+    (plan.provider && validProviders.includes(plan.provider as NotificationProvider)
+      ? (plan.provider as NotificationProvider)
+      : null) || inferProviderFromText(question);
+
+  const matchedChannel = resolveNotificationChannel({
+    channelId: plan.channelId || null,
+    provider: requestedProvider,
+  });
+
+  const citations = (Array.isArray(plan.citedRefs) ? plan.citedRefs : [])
+    .map((idx) => candidates.find((c) => c.refIndex === idx))
+    .filter((c): c is NonNullable<typeof c> => Boolean(c))
+    .map((c) => ({
+      refIndex: c.refIndex,
+      threadId: c.threadId,
+      subject: c.subject,
+      fromName: c.fromName,
+      sentAt: c.sentAt,
+      excerpt: c.body.replace(/\s+/g, ' ').slice(0, 140),
+    }));
+
+  const providerLabel = (p: NotificationProvider | null | undefined) => {
+    if (p === 'feishu') return isZh ? '飞书' : 'Feishu';
+    if (p === 'slack') return 'Slack';
+    if (p === 'teams') return 'Microsoft Teams';
+    if (p === 'telegram') return 'Telegram';
+    return isZh ? 'IM 通道' : 'IM channel';
+  };
+
+  // Action 1: Instant IM Message
+  if (intent === 'send_message') {
+    if (!matchedChannel) {
+      const pName = providerLabel(requestedProvider);
+      return {
+        answer: isZh
+          ? `还没有连接可用的 **${pName}** 推送通道。点击下方按钮前往 **Settings → Autopilot push**，20 秒配置好 Webhook 后就能直接在这里让我发消息了。`
+          : `No active **${pName}** channel is connected yet. Click below to connect it in **Settings → Autopilot push**, then I can send messages directly from Ask AI.`,
+        citations: [],
+        action: {
+          type: 'setup_channel',
+          ok: false,
+          provider: requestedProvider,
+          error: isZh ? `未配置 ${pName} 通道` : `${pName} channel not connected`,
+        },
+      };
+    }
+
+    const msgText = (plan.message || 'Hello from Daily Mail!').trim();
+    const lines = msgText
+      .split(/\n+/)
+      .map((l) => l.replace(/^[-•*]\s*/, '').trim())
+      .filter(Boolean);
+    const title = (plan.title || (isZh ? 'Daily Mail · 快捷消息' : 'Daily Mail · Quick Message')).trim();
+    const sent = await sendCustomImMessage({
+      channelId: matchedChannel.id,
+      title,
+      lines: lines.length > 0 ? lines : [msgText],
+    });
+
+    if (!sent.ok) {
+      return {
+        answer: isZh
+          ? `尝试通过 **${matchedChannel.name}** 发送消息失败：${sent.error || '请检查 Webhook 配置'}`
+          : `Could not deliver to **${matchedChannel.name}**: ${sent.error || 'Please check your webhook configuration.'}`,
+        citations,
+        action: {
+          type: 'send_message',
+          ok: false,
+          provider: matchedChannel.provider,
+          channelName: matchedChannel.name,
+          messagePreview: msgText,
+          error: sent.error,
+        },
+      };
+    }
+
+    return {
+      answer: isZh
+        ? `已通过 **${matchedChannel.name}** 发出：\n> ${msgText}`
+        : `Sent to **${matchedChannel.name}**:\n> ${msgText}`,
+      citations,
+      action: {
+        type: 'send_message',
+        ok: true,
+        provider: matchedChannel.provider,
+        channelName: matchedChannel.name,
+        messagePreview: msgText,
+      },
+    };
+  }
+
+  // Action 2: Send Daily Brief Now
+  if (intent === 'send_brief') {
+    if (!matchedChannel) {
+      const pName = providerLabel(requestedProvider);
+      return {
+        answer: isZh
+          ? `还没有连接可用的 **${pName}** 推送通道。先在 Settings 中添加通道即可一键发送简报。`
+          : `No active **${pName}** channel is connected yet. Add one in Settings to send briefs on demand.`,
+        citations: [],
+        action: {
+          type: 'setup_channel',
+          ok: false,
+          provider: requestedProvider,
+          error: isZh ? `未配置 ${pName} 通道` : `${pName} channel not connected`,
+        },
+      };
+    }
+
+    const kind = plan.briefKind === 'evening' ? 'evening' : 'morning';
+    const sent = await sendBriefNowToChannel(matchedChannel.id, kind);
+    return {
+      answer: sent.ok
+        ? isZh
+          ? `已将最新的 **${kind === 'evening' ? '晚间复盘' : '今日晨报'}** 发送至 **${matchedChannel.name}**。`
+          : `Delivered your live **${kind === 'evening' ? 'Evening Wrap-up' : 'Morning Brief'}** to **${matchedChannel.name}**.`
+        : isZh
+          ? `发送简报至 **${matchedChannel.name}** 失败：${sent.error}`
+          : `Failed to send brief to **${matchedChannel.name}**: ${sent.error}`,
+      citations: [],
+      action: {
+        type: 'send_brief',
+        ok: sent.ok,
+        provider: matchedChannel.provider,
+        channelName: matchedChannel.name,
+        error: sent.error,
+      },
+    };
+  }
+
+  // Action 3: Create Natural-Language IM Notification Rule
+  if (intent === 'create_notify_rule') {
+    const ruleName = (
+      plan.ruleName ||
+      (isZh ? `自定义提醒 → ${providerLabel(requestedProvider)}` : `Custom alert → ${providerLabel(requestedProvider)}`)
+    )
+      .trim()
+      .slice(0, 80);
+    const ruleInstruction = (plan.ruleInstruction || question).trim().slice(0, 400);
+    const id = `rule-${crypto.randomUUID().slice(0, 10)}`;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO rules (id, name, instruction, action_type, target_category, notify_channel_id, enabled, is_preset, matched_count, created_at)
+       VALUES (?, ?, ?, 'notify', NULL, ?, 1, 0, 0, ?)`
+    ).run(id, ruleName, ruleInstruction, matchedChannel ? matchedChannel.id : null, now);
+
+    const missingChannel = !matchedChannel;
+    const pName = matchedChannel ? matchedChannel.name : providerLabel(requestedProvider);
+
+    return {
+      answer: missingChannel
+        ? isZh
+          ? `已为你创建自动提醒规则 **「${ruleName}」**！\n\n不过当前尚未连接 **${pName}** 通道——点击下方按钮配置好 Webhook 后，以后只要收到符合条件的邮件，Daily Mail 就会自动推送到你的 ${pName}。`
+          : `Created automation rule **“${ruleName}”**!\n\nYou haven’t connected **${pName}** yet — connect it in Settings below so matching incoming emails automatically alert you there.`
+        : isZh
+          ? `已创建并启用自动提醒规则 **「${ruleName}」**！\n\n以后只要收到符合条件的新邮件，本地 AI 整理后会自动通过 **${matchedChannel.name}** 推送通知你。`
+          : `Created and activated automation rule **“${ruleName}”**!\n\nWhenever a matching email arrives, Daily Mail will automatically push an alert to **${matchedChannel.name}**.`,
+      citations: [],
+      action: {
+        type: 'create_rule',
+        ok: true,
+        provider: matchedChannel?.provider || requestedProvider,
+        channelName: matchedChannel?.name || null,
+        ruleId: id,
+        ruleName,
+        instruction: ruleInstruction,
+        error: missingChannel ? (isZh ? `待连接 ${pName} 通道` : `Connect ${pName} in Settings to start delivering`) : undefined,
+      },
+    };
+  }
+
+  return null;
 }
 
 export async function askInbox(accountId: string, question: string): Promise<AskInboxResult> {
@@ -2034,6 +2327,12 @@ export async function askInbox(accountId: string, question: string): Promise<Ask
           .map((m) => `${m.from_name} (${m.sent_at.slice(0, 10)}): ${m.body_text.slice(0, 750)}`)
           .join('\n') + attContext,
     });
+  }
+
+  // Check if the user is asking Ask AI to send an IM message, send a brief, or create a notification automation rule
+  const actionResult = await maybeExecuteAskImAction(question, candidates);
+  if (actionResult) {
+    return actionResult;
   }
 
   if (candidates.length === 0) {

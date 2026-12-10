@@ -1646,7 +1646,7 @@ app.get('/api/rules', (_req, res) => {
 });
 
 app.post('/api/rules', (req, res) => {
-  const { name, instruction, actionType, targetCategory } = req.body || {};
+  const { name, instruction, actionType, targetCategory, notifyChannelId } = req.body || {};
   if (!name?.trim() || !instruction?.trim()) {
     res.status(400).json({ error: 'Rule name and instruction are required.' });
     return;
@@ -1654,14 +1654,15 @@ app.post('/api/rules', (req, res) => {
   const id = `rule-${crypto.randomUUID().slice(0, 10)}`;
   const now = new Date().toISOString();
   db.prepare(`
-    INSERT INTO rules (id, name, instruction, action_type, target_category, enabled, is_preset, matched_count, created_at)
-    VALUES (?, ?, ?, ?, ?, 1, 0, 0, ?)
+    INSERT INTO rules (id, name, instruction, action_type, target_category, notify_channel_id, enabled, is_preset, matched_count, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, ?)
   `).run(
     id,
     name.trim(),
     instruction.trim(),
     actionType || 'categorize',
     targetCategory || null,
+    notifyChannelId || null,
     now
   );
   const row = db.prepare('SELECT * FROM rules WHERE id = ?').get(id) as unknown as RuleRow;
@@ -1675,13 +1676,14 @@ app.patch('/api/rules/:id', (req, res) => {
     res.status(404).json({ error: 'Rule not found' });
     return;
   }
-  const { name, instruction, actionType, targetCategory, enabled } = req.body || {};
+  const { name, instruction, actionType, targetCategory, notifyChannelId, enabled } = req.body || {};
   db.prepare(`
     UPDATE rules
     SET name = COALESCE(?, name),
         instruction = COALESCE(?, instruction),
         action_type = COALESCE(?, action_type),
         target_category = COALESCE(?, target_category),
+        notify_channel_id = CASE WHEN ? THEN ? ELSE notify_channel_id END,
         enabled = COALESCE(?, enabled)
     WHERE id = ?
   `).run(
@@ -1689,6 +1691,8 @@ app.patch('/api/rules/:id', (req, res) => {
     instruction !== undefined ? String(instruction).trim() : null,
     actionType !== undefined ? String(actionType) : null,
     targetCategory !== undefined ? targetCategory : null,
+    notifyChannelId !== undefined ? 1 : 0,
+    notifyChannelId || null,
     enabled !== undefined ? (enabled ? 1 : 0) : null,
     id
   );

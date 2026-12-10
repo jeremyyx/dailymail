@@ -298,8 +298,11 @@ export interface AiRule {
   id: string;
   name: string;
   instruction: string;
-  actionType: 'categorize' | 'archive' | 'star' | 'highlight' | 'extract';
+  actionType: 'categorize' | 'archive' | 'star' | 'highlight' | 'extract' | 'notify';
   targetCategory: string | null;
+  notifyChannelId?: string | null;
+  notifyChannelName?: string | null;
+  notifyProvider?: NotificationProvider | null;
   enabled: boolean;
   isPreset: boolean;
   matchedCount: number;
@@ -441,6 +444,18 @@ export interface BriefingData {
   };
 }
 
+export interface AskInboxAction {
+  type: 'send_message' | 'send_brief' | 'create_rule' | 'setup_channel';
+  ok: boolean;
+  provider?: NotificationProvider | null;
+  channelName?: string | null;
+  ruleId?: string;
+  ruleName?: string;
+  instruction?: string;
+  messagePreview?: string;
+  error?: string;
+}
+
 export interface AskInboxResponse {
   answer: string;
   citations: Array<{
@@ -451,6 +466,7 @@ export interface AskInboxResponse {
     sentAt: string;
     excerpt: string;
   }>;
+  action?: AskInboxAction | null;
 }
 
 export interface AiProviderConfig {

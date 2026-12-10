@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Archive,
   ArrowUpRight,
+  BellRing,
   Calendar,
+  CheckCircle2,
   Clock,
   FileEdit,
   Inbox,
@@ -72,9 +75,9 @@ interface Exchange {
 
 const STARTER_QUESTIONS = [
   'Which emails still need a reply from me?',
+  'When I receive a quote or urgent request from a client, notify me on Feishu',
+  'Send today’s priority summary to Slack',
   'What bills, receipts, or deadlines are coming up?',
-  'Summarize my most recent important threads.',
-  'Are there any open meeting requests?',
 ];
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -770,6 +773,133 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                           }
                         }}
                       />
+
+                      {ex.result.action && (
+                        <div
+                          style={{
+                            padding: '10px 12px',
+                            borderRadius: 'var(--radius-10)',
+                            border: `1px solid ${
+                              ex.result.action.type === 'setup_channel' || !ex.result.action.ok
+                                ? 'var(--orange-20)'
+                                : ex.result.action.type === 'create_rule'
+                                  ? 'var(--blue-20)'
+                                  : 'var(--green-20)'
+                            }`,
+                            background:
+                              ex.result.action.type === 'setup_channel' || !ex.result.action.ok
+                                ? 'var(--orange-05)'
+                                : ex.result.action.type === 'create_rule'
+                                  ? 'var(--blue-05)'
+                                  : 'var(--green-05)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600 }}>
+                              {ex.result.action.type === 'setup_channel' || !ex.result.action.ok ? (
+                                <AlertCircle size={13} style={{ color: 'var(--orange)' }} />
+                              ) : ex.result.action.type === 'create_rule' ? (
+                                <BellRing size={13} style={{ color: 'var(--blue)' }} />
+                              ) : (
+                                <CheckCircle2 size={13} style={{ color: 'var(--green)' }} />
+                              )}
+                              <span style={{ color: 'var(--text-primary)' }}>
+                                {ex.result.action.type === 'send_message' &&
+                                  (ex.result.action.ok
+                                    ? `Sent to ${ex.result.action.channelName || 'IM channel'}`
+                                    : `Delivery failed`)}
+                                {ex.result.action.type === 'send_brief' &&
+                                  (ex.result.action.ok
+                                    ? `Daily Brief delivered to ${ex.result.action.channelName || 'IM channel'}`
+                                    : `Brief delivery failed`)}
+                                {ex.result.action.type === 'create_rule' &&
+                                  `Automation rule active · ${ex.result.action.ruleName || 'Notify rule'}`}
+                                {ex.result.action.type === 'setup_channel' &&
+                                  (ex.result.action.error || 'Connect an IM channel to enable sending')}
+                              </span>
+                            </div>
+                            {ex.result.action.provider && (
+                              <span className="pill pill-neutral" style={{ fontSize: 10.5, textTransform: 'uppercase' }}>
+                                {ex.result.action.provider}
+                              </span>
+                            )}
+                          </div>
+
+                          {ex.result.action.instruction && (
+                            <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                              Trigger: {ex.result.action.instruction}
+                            </div>
+                          )}
+
+                          {ex.result.action.error && ex.result.action.type === 'create_rule' && (
+                            <div style={{ fontSize: 11.5, color: 'var(--orange)' }}>{ex.result.action.error}</div>
+                          )}
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            {(ex.result.action.type === 'setup_channel' ||
+                              (ex.result.action.type === 'create_rule' && ex.result.action.error)) && (
+                              <button
+                                type="button"
+                                className="btn btn-solid btn-xs"
+                                onClick={() => {
+                                  onSelectNav('settings');
+                                  onClose();
+                                }}
+                              >
+                                <Settings size={11} />
+                                <span>Open Autopilot Channels</span>
+                              </button>
+                            )}
+                            {ex.result.action.type === 'create_rule' && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-outline btn-xs"
+                                  onClick={() => {
+                                    onSelectNav('rules');
+                                    onClose();
+                                  }}
+                                >
+                                  <SlidersHorizontal size={11} />
+                                  <span>View in Rules</span>
+                                </button>
+                                {ex.result.action.ruleId && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-xs"
+                                    style={{ color: 'var(--state-error)' }}
+                                    onClick={async () => {
+                                      const rid = ex.result?.action?.ruleId;
+                                      if (!rid) return;
+                                      await api.deleteRule(rid).catch(() => {});
+                                      setExchanges((prev) =>
+                                        prev.map((item, idx) =>
+                                          idx === i && item.result
+                                            ? {
+                                                ...item,
+                                                result: {
+                                                  ...item.result,
+                                                  answer: 'Rule removed.',
+                                                  action: null,
+                                                },
+                                              }
+                                            : item
+                                        )
+                                      );
+                                    }}
+                                  >
+                                    <Trash2 size={11} />
+                                    <span>Undo</span>
+                                  </button>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      )}
                       {ex.result.citations.length > 0 && (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 6, borderTop: '1px solid var(--border-subtle)' }}>
                           <div style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Sources</div>

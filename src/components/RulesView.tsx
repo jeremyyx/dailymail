@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
-import { Play, Plus, Trash2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { BellRing, Play, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import type { AiRule } from '../types';
+import type { AiRule, NotificationChannel } from '../types';
 
 interface Props {
   rules: AiRule[];
@@ -22,7 +22,17 @@ export const RulesView: React.FC<Props> = ({
   const [instruction, setInstruction] = useState('');
   const [actionType, setActionType] = useState<AiRule['actionType']>('categorize');
   const [targetCategory, setTargetCategory] = useState<string>('digest');
+  const [notifyChannelId, setNotifyChannelId] = useState<string>('');
+  const [channels, setChannels] = useState<NotificationChannel[]>([]);
   const [creating, setCreating] = useState(false);
+
+  useEffect(() => {
+    onRefreshRules();
+    void api
+      .getNotificationChannels()
+      .then((res) => setChannels(res.channels))
+      .catch(() => {});
+  }, []);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -34,6 +44,7 @@ export const RulesView: React.FC<Props> = ({
         instruction: instruction.trim(),
         actionType,
         targetCategory: actionType === 'categorize' ? targetCategory : null,
+        notifyChannelId: actionType === 'notify' ? notifyChannelId || null : null,
       });
       setName('');
       setInstruction('');
@@ -110,12 +121,37 @@ export const RulesView: React.FC<Props> = ({
               onChange={(e) => setActionType(e.target.value as AiRule['actionType'])}
             >
               <option value="categorize">Move to split</option>
+              <option value="notify">Notify via IM</option>
               <option value="star">Star & surface</option>
               <option value="highlight">Mark urgent</option>
               <option value="extract">Extract details</option>
               <option value="archive">Auto-archive</option>
             </select>
           </div>
+
+          {actionType === 'notify' && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>Push channel:</span>
+              <select
+                className="input input-compact"
+                style={{ maxWidth: 260 }}
+                value={notifyChannelId}
+                onChange={(e) => setNotifyChannelId(e.target.value)}
+              >
+                <option value="">All active IM channels (Slack / Teams / Telegram / Feishu)</option>
+                {channels.map((ch) => (
+                  <option key={ch.id} value={ch.id}>
+                    {ch.name} ({ch.provider.toUpperCase()})
+                  </option>
+                ))}
+              </select>
+              {channels.length === 0 && (
+                <span style={{ fontSize: 11.5, color: 'var(--orange)' }}>
+                  Connect a channel in Settings → Autopilot push to deliver alerts
+                </span>
+              )}
+            </div>
+          )}
 
           {actionType === 'categorize' && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -164,7 +200,25 @@ export const RulesView: React.FC<Props> = ({
                 <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 4 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <span style={{ font: 'var(--Title2-Emphasized)', color: 'var(--text-primary)' }}>{rule.name}</span>
-                    <span className="pill pill-neutral">{rule.actionType}</span>
+                    {rule.actionType === 'notify' ? (
+                      <span
+                        className="pill"
+                        style={{
+                          background: 'var(--blue-10)',
+                          color: 'var(--blue)',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                        }}
+                      >
+                        <BellRing size={11} />
+                        <span>
+                          Notify · {rule.notifyChannelName || 'All active IM channels'}
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="pill pill-neutral">{rule.actionType}</span>
+                    )}
                     {rule.matchedCount > 0 && (
                       <span className="pill pill-blue">{rule.matchedCount} matched</span>
                     )}

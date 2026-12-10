@@ -385,6 +385,7 @@ ensureColumn('expenses', 'net_amount', 'REAL');
 ensureColumn('expenses', 'tax_amount', 'REAL NOT NULL DEFAULT 0');
 ensureColumn('expenses', 'tax_rate', 'TEXT');
 ensureColumn('attachments', 'red_flags_json', 'TEXT');
+ensureColumn('rules', 'notify_channel_id', 'TEXT');
 
 export interface AccountRow {
   id: string;
@@ -544,6 +545,7 @@ export interface RuleRow {
   instruction: string;
   action_type: string;
   target_category: string | null;
+  notify_channel_id?: string | null;
   enabled: number;
   is_preset: number;
   matched_count: number;
@@ -1008,12 +1010,26 @@ export function serializeSnippet(row: SnippetRow) {
 }
 
 export function serializeRule(row: RuleRow) {
+  let notifyChannelName: string | null = null;
+  let notifyProvider: string | null = null;
+  if (row.notify_channel_id) {
+    const ch = db
+      .prepare('SELECT name, provider FROM notification_channels WHERE id = ?')
+      .get(row.notify_channel_id) as { name: string; provider: string } | undefined;
+    if (ch) {
+      notifyChannelName = ch.name;
+      notifyProvider = ch.provider;
+    }
+  }
   return {
     id: row.id,
     name: row.name,
     instruction: row.instruction,
     actionType: row.action_type,
     targetCategory: row.target_category,
+    notifyChannelId: row.notify_channel_id || null,
+    notifyChannelName,
+    notifyProvider,
     enabled: Boolean(row.enabled),
     isPreset: Boolean(row.is_preset),
     matchedCount: row.matched_count,

@@ -356,7 +356,13 @@ export const api = {
 
   getRules: () => request<{ rules: AiRule[] }>('/api/rules'),
 
-  createRule: (payload: { name: string; instruction: string; actionType: string; targetCategory?: string | null }) =>
+  createRule: (payload: {
+    name: string;
+    instruction: string;
+    actionType: string;
+    targetCategory?: string | null;
+    notifyChannelId?: string | null;
+  }) =>
     request<{ rule: AiRule }>('/api/rules', {
       method: 'POST',
       body: JSON.stringify(payload),

@@ -40,6 +40,8 @@ export interface NotificationCard {
     | 'vip_alert'
     | 'otp_alert'
     | 'red_flag_alert'
+    | 'rule_alert'
+    | 'ask_message'
     | 'telegram_cmd';
   title: string;
   subtitle?: string;
@@ -1286,6 +1288,141 @@ export async function notifyRealtimeContractRedFlag(params: {
 
   for (const ch of channels) {
     await sendCardToChannel(ch, card, `redflag:${params.attachmentId}`);
+  }
+}
+
+export function resolveNotificationChannel(params: {
+  channelId?: string | null;
+  provider?: NotificationProvider | null;
+  includeDisabled?: boolean;
+}): NotificationChannelRow | null {
+  const rows = db
+    .prepare(
+      params.includeDisabled
+        ? 'SELECT * FROM notification_channels ORDER BY enabled DESC, created_at ASC'
+        : 'SELECT * FROM notification_channels WHERE enabled = 1 ORDER BY created_at ASC'
+    )
+    .all() as unknown as NotificationChannelRow[];
+  if (rows.length === 0) return null;
+
+  if (params.channelId) {
+    const byId = rows.find((r) => r.id === params.channelId);
+    if (byId) return byId;
+  }
+  if (params.provider) {
+    const byProvider = rows.find((r) => r.provider === params.provider);
+    if (byProvider) return byProvider;
+    return null;
+  }
+  return rows[0] || null;
+}
+
+export async function sendCustomImMessage(params: {
+  channelId?: string | null;
+  provider?: NotificationProvider | null;
+  title: string;
+  lines: string[];
+  subtitle?: string;
+}): Promise<{
+  ok: boolean;
+  channelId?: string;
+  channelName?: string;
+  provider?: NotificationProvider;
+  error?: string;
+}> {
+  const channel = resolveNotificationChannel({
+    channelId: params.channelId,
+    provider: params.provider,
+  });
+  if (!channel) {
+    return {
+      ok: false,
+      provider: params.provider || undefined,
+      error: params.provider
+        ? `No enabled ${params.provider} channel found`
+        : 'No enabled notification channel found',
+    };
+  }
+
+  const card: NotificationCard = {
+    eventType: 'ask_message',
+    title: params.title.slice(0, 120) || 'Daily Mail · Assistant Message',
+    subtitle: params.subtitle || 'Sent via Daily Mail Ask AI',
+    accent: 'blue',
+    sections: [
+      {
+        heading: 'Message',
+        lines: params.lines.filter(Boolean).slice(0, 12),
+      },
+    ],
+  };
+
+  const res = await sendCardToChannel(channel, card);
+  return {
+    ok: res.ok,
+    channelId: channel.id,
+    channelName: channel.name,
+    provider: channel.provider,
+    error: res.error,
+  };
+}
+
+export async function notifyCustomRuleMatch(params: {
+  ruleId: string;
+  ruleName: string;
+  notifyChannelId?: string | null;
+  threadId: string;
+}): Promise<void> {
+  const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(params.threadId) as unknown as
+    | ThreadRow
+    | undefined;
+  if (!thread || thread.is_trashed || thread.is_spam) return;
+
+  // Avoid blasting ancient historical mail during bulk initial sync (>72h old)
+  const msgTime = Date.parse(thread.last_message_at);
+  if (Number.isFinite(msgTime) && Date.now() - msgTime > 72 * 3600 * 1000) return;
+
+  let targets: NotificationChannelRow[] = [];
+  if (params.notifyChannelId) {
+    const ch = db
+      .prepare('SELECT * FROM notification_channels WHERE id = ? AND enabled = 1')
+      .get(params.notifyChannelId) as unknown as NotificationChannelRow | undefined;
+    if (ch) targets = [ch];
+  } else {
+    targets = db
+      .prepare('SELECT * FROM notification_channels WHERE enabled = 1 ORDER BY created_at ASC')
+      .all() as unknown as NotificationChannelRow[];
+  }
+  if (targets.length === 0) return;
+
+  const participants = safeJsonParse<Array<{ name: string; email: string }>>(thread.participants_json, []);
+  const sender = participants[0]?.name || participants[0]?.email || 'Sender';
+  const summary = (thread.ai_summary || thread.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+
+  const card: NotificationCard = {
+    eventType: 'rule_alert',
+    title: `🔔 ${params.ruleName}`,
+    subtitle: `From ${sender}${participants[0]?.email ? ` <${participants[0].email}>` : ''} · ${thread.subject}`,
+    accent: 'indigo',
+    sections: [
+      {
+        heading: 'Matched Email',
+        lines: [
+          `Subject: ${thread.subject}`,
+          ...(summary ? [`Summary: ${summary}`] : []),
+        ],
+      },
+    ],
+    telegramButtons: [
+      [
+        { text: 'Archive', callback_data: `arc:${thread.id}` },
+        { text: 'Snooze 1d', callback_data: `snz:${thread.id}` },
+      ],
+    ],
+  };
+
+  for (const ch of targets) {
+    await sendCardToChannel(ch, card, `rule:${params.ruleId}:${thread.id}`);
   }
 }
 
