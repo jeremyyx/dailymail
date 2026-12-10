@@ -180,10 +180,15 @@ function createImapClient(
     auth: auth.accessToken
       ? { user: auth.user, accessToken: auth.accessToken }
       : { user: auth.user, pass: auth.pass },
+    clientInfo: {
+      name: 'Daily Mail',
+      version: '1.0.0',
+      vendor: 'Daily Mail',
+    },
     logger: false,
-    connectionTimeout: 15000,
-    greetingTimeout: 10000,
-    socketTimeout: 30000,
+    connectionTimeout: 20000,
+    greetingTimeout: 15000,
+    socketTimeout: 45000,
   });
   // Always attach an error listener so TLS/socket timeouts (ETIMEOUT/ECONNRESET) never crash Node
   client.on('error', (err: Error) => {
@@ -901,246 +906,569 @@ export async function syncMailAccount(accountId: string): Promise<{ syncedCount:
   return job;
 }
 
+async function safeCloseImap(client: ImapFlow | null): Promise<void> {
+  if (!client) return;
+  await Promise.race([
+    client.logout().catch(() => {}),
+    new Promise<void>((resolve) =>
+      setTimeout(() => {
+        try {
+          client.close();
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, 2500)
+    ),
+  ]);
+}
+
+function findTextBodyPart(node: Record<string, unknown> | undefined): { textPart?: string; htmlPart?: string } {
+  const found: { textPart?: string; htmlPart?: string } = {};
+  const walk = (n: Record<string, unknown> | undefined) => {
+    if (!n) return;
+    const type = String(n.type || '').toLowerCase();
+    const part = typeof n.part === 'string' ? n.part : undefined;
+    if (part && type === 'text/plain' && !found.textPart) found.textPart = part;
+    if (part && type === 'text/html' && !found.htmlPart) found.htmlPart = part;
+    const children = n.childNodes as Array<Record<string, unknown>> | undefined;
+    if (Array.isArray(children)) {
+      for (const c of children) walk(c);
+    }
+  };
+  walk(node);
+  return found;
+}
+
+async function readStreamToBuffer(stream: AsyncIterable<Buffer | Uint8Array | string>, maxBytes = 2 * 1024 * 1024): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) break;
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
 async function syncImapMessages(
   account: AccountRow,
   auth: { user: string; pass?: string; accessToken?: string }
 ): Promise<{ syncedCount: number; newThreads: string[] }> {
-  const client = createImapClient(account.imap_host!, account.imap_port, Boolean(account.imap_secure), auth);
-
-  // Hard 45s safety ceiling so a stalled IMAP socket/TLS close can never leave sync stuck forever
-  let timedOut = false;
-  const hardTimeout = setTimeout(() => {
-    timedOut = true;
-    try {
-      client.close();
-    } catch {
-      // ignore
-    }
-  }, 45000);
+  const startedAt = Date.now();
+  const MAX_TOTAL_MS = 180_000;
+  const INACTIVITY_MS = 22_000;
+  const HUGE_MESSAGE_BYTES = 6 * 1024 * 1024;
+  const MEDIUM_MESSAGE_BYTES = 1.5 * 1024 * 1024;
+  const SMALL_BATCH_SIZE = 5;
 
   const newThreadIds = new Set<string>();
   let syncedCount = 0;
+  let client: ImapFlow | null = null;
+  let stalled = false;
+  let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearInactivity = () => {
+    if (inactivityTimer) {
+      clearTimeout(inactivityTimer);
+      inactivityTimer = null;
+    }
+  };
+
+  const resetInactivity = () => {
+    clearInactivity();
+    inactivityTimer = setTimeout(() => {
+      stalled = true;
+      try {
+        client?.close();
+      } catch {
+        // ignore
+      }
+    }, INACTIVITY_MS);
+  };
+
+  const persistParsedImapMessage = async (params: {
+    uid: number;
+    flags?: Set<string>;
+    source?: Buffer;
+    fallbackEnvelope?: {
+      subject?: string;
+      date?: Date;
+      messageId?: string;
+      inReplyTo?: string;
+      from?: Array<{ name?: string; address?: string }>;
+      to?: Array<{ name?: string; address?: string }>;
+      cc?: Array<{ name?: string; address?: string }>;
+    };
+    fallbackText?: string;
+    fallbackHtml?: string | null;
+    oversizedNote?: string;
+  }) => {
+    if (!db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id)) return;
+    const alreadyExists = db
+      .prepare('SELECT id FROM messages WHERE account_id = ? AND external_uid = ? LIMIT 1')
+      .get(account.id, params.uid);
+    if (alreadyExists) return;
+
+    let subject = '(No subject)';
+    let fromEmail = 'unknown@unknown';
+    let fromName = 'Unknown';
+    let toList: Array<{ name: string; email: string }> = [];
+    let ccList: Array<{ name: string; email: string }> = [];
+    let listUnsubscribe: string | null = null;
+    let bodyText = '';
+    let bodyHtml: string | null = null;
+    let sentAt = new Date().toISOString();
+    let messageIdHeader: string | null = null;
+    let inReplyTo: string | null = null;
+    let parsedAttachments: Array<{
+      filename?: string;
+      contentType?: string;
+      content?: Buffer | Uint8Array | string;
+      contentDisposition?: string;
+      cid?: string;
+    }> = [];
+
+    if (params.source) {
+      const parsed = await simpleParser(params.source);
+      subject = (parsed.subject || '(No subject)').trim();
+      const fromAddr = parsed.from?.value?.[0];
+      fromEmail = (fromAddr?.address || 'unknown@unknown').toLowerCase();
+      fromName = fromAddr?.name || fromEmail.split('@')[0];
+
+      toList = (parsed.to
+        ? Array.isArray(parsed.to)
+          ? parsed.to.flatMap((t) => t.value)
+          : parsed.to.value
+        : []
+      ).map((v) => ({ name: v.name || (v.address || '').split('@')[0], email: (v.address || '').toLowerCase() }));
+
+      ccList = (parsed.cc
+        ? Array.isArray(parsed.cc)
+          ? parsed.cc.flatMap((t) => t.value)
+          : parsed.cc.value
+        : []
+      ).map((v) => ({ name: v.name || (v.address || '').split('@')[0], email: (v.address || '').toLowerCase() }));
+
+      listUnsubscribe = parseListUnsubscribeHeader(parsed.headers?.get('list-unsubscribe'));
+
+      bodyText = (
+        parsed.text ||
+        (typeof parsed.html === 'string' ? stripHtml(parsed.html) : '') ||
+        ''
+      ).trim();
+      bodyHtml = typeof parsed.html === 'string' ? parsed.html : null;
+      sentAt = (parsed.date || new Date()).toISOString();
+      messageIdHeader = parsed.messageId || null;
+      inReplyTo = parsed.inReplyTo || null;
+      parsedAttachments = parsed.attachments || [];
+    } else if (params.fallbackEnvelope) {
+      const env = params.fallbackEnvelope;
+      subject = (env.subject || '(No subject)').trim();
+      const fromAddr = env.from?.[0];
+      fromEmail = (fromAddr?.address || 'unknown@unknown').toLowerCase();
+      fromName = fromAddr?.name || fromEmail.split('@')[0];
+      toList = (env.to || []).map((v) => ({
+        name: v.name || (v.address || '').split('@')[0],
+        email: (v.address || '').toLowerCase(),
+      }));
+      ccList = (env.cc || []).map((v) => ({
+        name: v.name || (v.address || '').split('@')[0],
+        email: (v.address || '').toLowerCase(),
+      }));
+      bodyHtml = params.fallbackHtml || null;
+      bodyText = (params.fallbackText || (bodyHtml ? stripHtml(bodyHtml) : '') || params.oversizedNote || '').trim();
+      if (params.oversizedNote && !bodyText.includes(params.oversizedNote)) {
+        bodyText = `${bodyText}\n\n[${params.oversizedNote}]`.trim();
+      }
+      sentAt = (env.date || new Date()).toISOString();
+      messageIdHeader = env.messageId || null;
+      inReplyTo = env.inReplyTo || null;
+    }
+
+    const isFromMe = fromEmail === account.email.toLowerCase();
+    const isUnread = !(params.flags && params.flags.has('\\Seen'));
+    const isStarred = Boolean(params.flags && params.flags.has('\\Flagged'));
+
+    let threadId: string | null = null;
+    if (inReplyTo) {
+      const parent = db
+        .prepare('SELECT thread_id FROM messages WHERE account_id = ? AND message_id_header = ? LIMIT 1')
+        .get(account.id, inReplyTo) as { thread_id: string } | undefined;
+      if (parent) threadId = parent.thread_id;
+    }
+    if (!threadId) {
+      const normSubj = normalizeSubjectForThread(subject);
+      const recentThreads = db
+        .prepare('SELECT id, subject FROM threads WHERE account_id = ? ORDER BY last_message_at DESC LIMIT 120')
+        .all(account.id) as unknown as Array<{ id: string; subject: string }>;
+      const matched = recentThreads.find((t) => normalizeSubjectForThread(t.subject) === normSubj);
+      if (matched) threadId = matched.id;
+    }
+
+    const snippet = bodyText.replace(/\s+/g, ' ').trim().slice(0, 140);
+    const msgId = `msg-${crypto.randomUUID()}`;
+
+    if (!threadId) {
+      threadId = `thr-${crypto.randomUUID()}`;
+      const participants = [{ name: fromName, email: fromEmail }, ...toList].filter(
+        (p, idx, arr) => arr.findIndex((x) => x.email === p.email) === idx
+      );
+      db.prepare(`
+        INSERT INTO threads (
+          id, account_id, subject, participants_json, snippet, last_message_at,
+          message_count, is_unread, is_starred, is_archived, is_sent_only,
+          ai_triaged, ai_category, ai_urgency, ai_needs_reply
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, 0, 'priority', 'normal', 0)
+      `).run(
+        threadId,
+        account.id,
+        subject,
+        JSON.stringify(participants),
+        snippet,
+        sentAt,
+        isUnread ? 1 : 0,
+        isStarred ? 1 : 0,
+        isFromMe ? 1 : 0
+      );
+    } else {
+      db.prepare(`
+        UPDATE threads
+        SET message_count = message_count + 1,
+            snippet = CASE WHEN ? > last_message_at THEN ? ELSE snippet END,
+            last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END,
+            is_unread = CASE WHEN ? = 1 THEN 1 ELSE is_unread END,
+            is_starred = CASE WHEN ? = 1 THEN 1 ELSE is_starred END,
+            ai_triaged = 0
+        WHERE id = ?
+      `).run(sentAt, snippet, sentAt, sentAt, isUnread ? 1 : 0, isStarred ? 1 : 0, threadId);
+    }
+
+    // Save real attachment payloads & rewrite cid: inline image URLs
+    const cidMap = new Map<string, string>();
+    let parsedInvite: ParsedCalendarInvite | null = null;
+    const attMeta: Array<{ filename: string; contentType: string; size: number }> = [];
+
+    for (const a of parsedAttachments.slice(0, 12)) {
+      const fname = a.filename || 'attachment';
+      const ctype = a.contentType || 'application/octet-stream';
+      const buf = Buffer.isBuffer(a.content) ? a.content : Buffer.from(a.content || '');
+      if (buf.length === 0 || buf.length > 10 * 1024 * 1024) continue;
+
+      if (!parsedInvite && (ctype.toLowerCase().includes('calendar') || fname.toLowerCase().endsWith('.ics'))) {
+        parsedInvite = parseIcsContent(buf.toString('utf8'));
+      }
+
+      const isInline = Boolean(a.contentDisposition === 'inline' || a.cid);
+      const saved = saveAttachmentBuffer({
+        accountId: account.id,
+        messageId: msgId,
+        threadId,
+        filename: fname,
+        contentType: ctype,
+        content: buf,
+        contentId: a.cid || null,
+        isInline: isInline && !fname.toLowerCase().endsWith('.ics'),
+      });
+      if (a.cid) {
+        const cleanCid = a.cid.replace(/^<|>$/g, '').trim();
+        cidMap.set(cleanCid, saved.id);
+        cidMap.set(cleanCid.toLowerCase(), saved.id);
+      }
+      if (!saved.is_inline) {
+        attMeta.push({ filename: fname, contentType: ctype, size: buf.length });
+      }
+    }
+
+    bodyHtml = rewriteInlineCidUrls(bodyHtml, cidMap);
+
+    db.prepare(`
+      INSERT INTO messages (
+        id, thread_id, account_id, external_uid, message_id_header, in_reply_to,
+        from_name, from_email, to_json, cc_json, subject, body_text, body_html,
+        list_unsubscribe, calendar_invite_json, sent_at, is_from_me, attachments_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      msgId,
+      threadId,
+      account.id,
+      params.uid,
+      messageIdHeader,
+      inReplyTo,
+      fromName,
+      fromEmail,
+      JSON.stringify(toList),
+      JSON.stringify(ccList),
+      subject,
+      bodyText.slice(0, 40000),
+      bodyHtml ? bodyHtml.slice(0, 400000) : null,
+      listUnsubscribe,
+      parsedInvite ? JSON.stringify(parsedInvite) : null,
+      sentAt,
+      isFromMe ? 1 : 0,
+      JSON.stringify(attMeta)
+    );
+
+    indexMessageFts({
+      id: msgId,
+      thread_id: threadId,
+      account_id: account.id,
+      subject,
+      from_name: fromName,
+      from_email: fromEmail,
+      body_text: bodyText.slice(0, 15000),
+    });
+
+    newThreadIds.add(threadId);
+    syncedCount++;
+  };
+
+  const openInboxClient = async (): Promise<{ imap: ImapFlow; lock: { release: () => void } }> => {
+    stalled = false;
+    resetInactivity();
+    const imap = createImapClient(account.imap_host!, account.imap_port, Boolean(account.imap_secure), auth);
+    client = imap;
+    await imap.connect();
+    resetInactivity();
+    const lock = await imap.getMailboxLock('INBOX');
+    resetInactivity();
+    return { imap, lock };
+  };
+
+  // Discover target UIDs + sizes in a fast metadata pass, then download newest-first in small batches
+  let queue: Array<{ uid: number; size: number; flags?: Set<string> }> = [];
+  let conn: { imap: ImapFlow; lock: { release: () => void } } | null = null;
 
   try {
-    await client.connect();
-    const lock = await client.getMailboxLock('INBOX');
+    conn = await openInboxClient();
+    const limit = Math.max(10, Math.min(account.sync_limit || 50, 200));
+    const sinceDate = new Date(Date.now() - (account.sync_days || 30) * 24 * 3600 * 1000);
+
+    let targetUids: number[] = [];
     try {
-      const sinceDate = new Date(Date.now() - (account.sync_days || 30) * 24 * 3600 * 1000);
-      const searchResult = await client.search({ since: sinceDate }, { uid: true });
+      const searchResult = await conn.imap.search({ since: sinceDate }, { uid: true });
       const allUids = Array.isArray(searchResult) ? searchResult : [];
-      const limit = Math.max(10, Math.min(account.sync_limit || 50, 200));
-      const targetUids = allUids.slice(-limit);
+      targetUids = allUids.slice(-limit);
+    } catch (searchErr) {
+      console.warn(`[IMAP sync] SEARCH SINCE fallback (${account.imap_host}):`, searchErr instanceof Error ? searchErr.message : searchErr);
+    }
+    resetInactivity();
 
-      const existingUids = new Set<number>(
-        (
-          db
-            .prepare('SELECT external_uid FROM messages WHERE account_id = ? AND external_uid IS NOT NULL')
-            .all(account.id) as unknown as Array<{ external_uid: number }>
-        ).map((r) => r.external_uid)
-      );
-
-      const missingUids = targetUids.filter((u) => !existingUids.has(u));
-
-      if (missingUids.length > 0) {
-        for await (const msg of client.fetch(
-          missingUids,
-          { uid: true, flags: true, source: true, envelope: true },
-          { uid: true }
-        )) {
-          if (!msg.source) continue;
-          const parsed = await simpleParser(msg.source);
-          const subject = (parsed.subject || '(No subject)').trim();
-          const fromAddr = parsed.from?.value?.[0];
-          const fromEmail = (fromAddr?.address || 'unknown@unknown').toLowerCase();
-          const fromName = fromAddr?.name || fromEmail.split('@')[0];
-
-          const toList = (parsed.to
-            ? Array.isArray(parsed.to)
-              ? parsed.to.flatMap((t) => t.value)
-              : parsed.to.value
-            : []
-          ).map((v) => ({ name: v.name || (v.address || '').split('@')[0], email: (v.address || '').toLowerCase() }));
-
-          const ccList = (parsed.cc
-            ? Array.isArray(parsed.cc)
-              ? parsed.cc.flatMap((t) => t.value)
-              : parsed.cc.value
-            : []
-          ).map((v) => ({ name: v.name || (v.address || '').split('@')[0], email: (v.address || '').toLowerCase() }));
-
-          const listUnsubscribe = parseListUnsubscribeHeader(parsed.headers?.get('list-unsubscribe'));
-
-          const bodyText = (
-            parsed.text ||
-            (typeof parsed.html === 'string' ? stripHtml(parsed.html) : '') ||
-            ''
-          ).trim();
-          let bodyHtml = typeof parsed.html === 'string' ? parsed.html : null;
-          const sentAt = (parsed.date || new Date()).toISOString();
-          const messageIdHeader = parsed.messageId || null;
-          const inReplyTo = parsed.inReplyTo || null;
-          const isFromMe = fromEmail === account.email.toLowerCase();
-          const isUnread = !(msg.flags && msg.flags.has('\\Seen'));
-          const isStarred = Boolean(msg.flags && msg.flags.has('\\Flagged'));
-
-          let threadId: string | null = null;
-          if (inReplyTo) {
-            const parent = db
-              .prepare('SELECT thread_id FROM messages WHERE account_id = ? AND message_id_header = ? LIMIT 1')
-              .get(account.id, inReplyTo) as { thread_id: string } | undefined;
-            if (parent) threadId = parent.thread_id;
-          }
-          if (!threadId) {
-            const normSubj = normalizeSubjectForThread(subject);
-            const recentThreads = db
-              .prepare('SELECT id, subject FROM threads WHERE account_id = ? ORDER BY last_message_at DESC LIMIT 120')
-              .all(account.id) as unknown as Array<{ id: string; subject: string }>;
-            const matched = recentThreads.find((t) => normalizeSubjectForThread(t.subject) === normSubj);
-            if (matched) threadId = matched.id;
-          }
-
-          const snippet = bodyText.replace(/\s+/g, ' ').trim().slice(0, 140);
-          const msgId = `msg-${crypto.randomUUID()}`;
-
-          if (!threadId) {
-            threadId = `thr-${crypto.randomUUID()}`;
-            const participants = [{ name: fromName, email: fromEmail }, ...toList].filter(
-              (p, idx, arr) => arr.findIndex((x) => x.email === p.email) === idx
-            );
-            db.prepare(`
-              INSERT INTO threads (
-                id, account_id, subject, participants_json, snippet, last_message_at,
-                message_count, is_unread, is_starred, is_archived, is_sent_only,
-                ai_triaged, ai_category, ai_urgency, ai_needs_reply
-              ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, 0, 'priority', 'normal', 0)
-            `).run(
-              threadId,
-              account.id,
-              subject,
-              JSON.stringify(participants),
-              snippet,
-              sentAt,
-              isUnread ? 1 : 0,
-              isStarred ? 1 : 0,
-              isFromMe ? 1 : 0
-            );
-          } else {
-            db.prepare(`
-              UPDATE threads
-              SET message_count = message_count + 1,
-                  snippet = CASE WHEN ? > last_message_at THEN ? ELSE snippet END,
-                  last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END,
-                  is_unread = CASE WHEN ? = 1 THEN 1 ELSE is_unread END,
-                  is_starred = CASE WHEN ? = 1 THEN 1 ELSE is_starred END,
-                  ai_triaged = 0
-              WHERE id = ?
-            `).run(sentAt, snippet, sentAt, sentAt, isUnread ? 1 : 0, isStarred ? 1 : 0, threadId);
-          }
-
-          // Save real attachment payloads & rewrite cid: inline image URLs
-          const cidMap = new Map<string, string>();
-          let parsedInvite: ParsedCalendarInvite | null = null;
-          const attMeta: Array<{ filename: string; contentType: string; size: number }> = [];
-
-          for (const a of (parsed.attachments || []).slice(0, 12)) {
-            const fname = a.filename || 'attachment';
-            const ctype = a.contentType || 'application/octet-stream';
-            const buf = Buffer.isBuffer(a.content) ? a.content : Buffer.from(a.content || '');
-            if (buf.length === 0 || buf.length > 10 * 1024 * 1024) continue;
-
-            if (!parsedInvite && (ctype.toLowerCase().includes('calendar') || fname.toLowerCase().endsWith('.ics'))) {
-              parsedInvite = parseIcsContent(buf.toString('utf8'));
-            }
-
-            const isInline = Boolean(a.contentDisposition === 'inline' || a.cid);
-            const saved = saveAttachmentBuffer({
-              accountId: account.id,
-              messageId: msgId,
-              threadId,
-              filename: fname,
-              contentType: ctype,
-              content: buf,
-              contentId: a.cid || null,
-              isInline: isInline && !fname.toLowerCase().endsWith('.ics'),
-            });
-            if (a.cid) {
-              const cleanCid = a.cid.replace(/^<|>$/g, '').trim();
-              cidMap.set(cleanCid, saved.id);
-              cidMap.set(cleanCid.toLowerCase(), saved.id);
-            }
-            if (!saved.is_inline) {
-              attMeta.push({ filename: fname, contentType: ctype, size: buf.length });
-            }
-          }
-
-          bodyHtml = rewriteInlineCidUrls(bodyHtml, cidMap);
-
-          db.prepare(`
-            INSERT INTO messages (
-              id, thread_id, account_id, external_uid, message_id_header, in_reply_to,
-              from_name, from_email, to_json, cc_json, subject, body_text, body_html,
-              list_unsubscribe, calendar_invite_json, sent_at, is_from_me, attachments_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(
-            msgId,
-            threadId,
-            account.id,
-            msg.uid,
-            messageIdHeader,
-            inReplyTo,
-            fromName,
-            fromEmail,
-            JSON.stringify(toList),
-            JSON.stringify(ccList),
-            subject,
-            bodyText.slice(0, 40000),
-            bodyHtml ? bodyHtml.slice(0, 400000) : null,
-            listUnsubscribe,
-            parsedInvite ? JSON.stringify(parsedInvite) : null,
-            sentAt,
-            isFromMe ? 1 : 0,
-            JSON.stringify(attMeta)
-          );
-
-          indexMessageFts({
-            id: msgId,
-            thread_id: threadId,
-            account_id: account.id,
-            subject,
-            from_name: fromName,
-            from_email: fromEmail,
-            body_text: bodyText.slice(0, 15000),
-          });
-
-          newThreadIds.add(threadId);
-          syncedCount++;
-        }
+    // Fallback to newest sequence numbers if SEARCH SINCE failed or returned nothing on non-empty INBOX
+    const mailboxExists =
+      conn.imap.mailbox && typeof conn.imap.mailbox === 'object' ? Number(conn.imap.mailbox.exists || 0) : 0;
+    if (targetUids.length === 0 && mailboxExists > 0) {
+      const startSeq = Math.max(1, mailboxExists - limit + 1);
+      for await (const meta of conn.imap.fetch(`${startSeq}:*`, { uid: true })) {
+        if (meta.uid) targetUids.push(meta.uid);
       }
-    } finally {
-      lock.release();
+      resetInactivity();
     }
-  } catch (err) {
-    if (timedOut) {
-      throw new Error('IMAP sync timed out after 45s. Please try again.');
+
+    const existingUids = new Set<number>(
+      (
+        db
+          .prepare('SELECT external_uid FROM messages WHERE account_id = ? AND external_uid IS NOT NULL')
+          .all(account.id) as unknown as Array<{ external_uid: number }>
+      ).map((r) => r.external_uid)
+    );
+
+    // Sort newest-first so the user immediately receives their latest emails
+    const missingUids = targetUids
+      .filter((u) => !existingUids.has(u))
+      .sort((a, b) => b - a);
+
+    if (missingUids.length > 0) {
+      const sizeMap = new Map<number, { size: number; flags?: Set<string> }>();
+      for await (const meta of conn.imap.fetch(missingUids, { uid: true, flags: true, size: true }, { uid: true })) {
+        sizeMap.set(meta.uid, { size: Number(meta.size || 0), flags: meta.flags });
+      }
+      resetInactivity();
+      queue = missingUids.map((uid) => ({
+        uid,
+        size: sizeMap.get(uid)?.size || 0,
+        flags: sizeMap.get(uid)?.flags,
+      }));
     }
-    throw err;
-  } finally {
-    clearTimeout(hardTimeout);
-    await Promise.race([
-      client.logout().catch(() => {}),
-      new Promise<void>((resolve) =>
-        setTimeout(() => {
+
+    console.log(
+      `[IMAP sync] ${account.imap_host} discovered ${targetUids.length} recent (${queue.length} new) in ${Date.now() - startedAt}ms`
+    );
+
+    const fetchEnvelopeAndBodyOnly = async (
+      imap: ImapFlow,
+      item: { uid: number; size: number; flags?: Set<string> },
+      reasonNote?: string
+    ) => {
+      const fetched = await imap.fetchOne(
+        String(item.uid),
+        { uid: true, flags: true, envelope: true, bodyStructure: true },
+        { uid: true }
+      );
+      resetInactivity();
+      if (fetched && typeof fetched === 'object') {
+        const parts = findTextBodyPart(fetched.bodyStructure as unknown as Record<string, unknown> | undefined);
+        let textContent = '';
+        let htmlContent: string | null = null;
+        if (parts.textPart) {
           try {
-            client.close();
+            const dl = await imap.download(String(item.uid), parts.textPart, { uid: true });
+            textContent = (await readStreamToBuffer(dl.content)).toString('utf8');
+            resetInactivity();
           } catch {
             // ignore
           }
-          resolve();
-        }, 3000)
-      ),
-    ]);
+        }
+        if (parts.htmlPart) {
+          try {
+            const dl = await imap.download(String(item.uid), parts.htmlPart, { uid: true });
+            htmlContent = (await readStreamToBuffer(dl.content)).toString('utf8');
+            resetInactivity();
+          } catch {
+            // ignore
+          }
+        }
+        const mb = (item.size / (1024 * 1024)).toFixed(1);
+        await persistParsedImapMessage({
+          uid: item.uid,
+          flags: fetched.flags || item.flags,
+          fallbackEnvelope: fetched.envelope,
+          fallbackText: textContent,
+          fallbackHtml: htmlContent,
+          oversizedNote:
+            reasonNote || `Large email (${mb} MB) synced without raw attachments to keep inbox fast`,
+        });
+      }
+    };
+
+    // Build size-aware batches: small messages in groups of 5, medium/huge 1-by-1 so nothing stalls the socket
+    const batches: Array<Array<{ uid: number; size: number; flags?: Set<string>; forceBodyOnly?: boolean }>> = [];
+    let currentSmall: Array<{ uid: number; size: number; flags?: Set<string>; forceBodyOnly?: boolean }> = [];
+    for (const item of queue) {
+      if (item.size > MEDIUM_MESSAGE_BYTES) {
+        if (currentSmall.length > 0) {
+          batches.push(currentSmall);
+          currentSmall = [];
+        }
+        batches.push([item]);
+      } else {
+        currentSmall.push(item);
+        if (currentSmall.length >= SMALL_BATCH_SIZE) {
+          batches.push(currentSmall);
+          currentSmall = [];
+        }
+      }
+    }
+    if (currentSmall.length > 0) batches.push(currentSmall);
+
+    let reconnectsUsed = 0;
+    const MAX_RECONNECTS = 6;
+
+    for (let bi = 0; bi < batches.length; bi++) {
+      if (Date.now() - startedAt > MAX_TOTAL_MS) {
+        console.warn(`[IMAP sync] ${account.imap_host} reached ${MAX_TOTAL_MS}ms budget after ${syncedCount} msgs; returning partial progress`);
+        break;
+      }
+      if (!db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id)) break;
+
+      const batch = batches[bi];
+      const isSingleBodyOnly =
+        batch.length === 1 && (Boolean(batch[0].forceBodyOnly) || batch[0].size > HUGE_MESSAGE_BYTES);
+
+      try {
+        if (!conn || !conn.imap.usable) {
+          conn = await openInboxClient();
+        }
+        resetInactivity();
+
+        if (isSingleBodyOnly) {
+          // Guard: >6MB email or fallback — fetch envelope + text/html body only so large attachments never stall sync
+          await fetchEnvelopeAndBodyOnly(conn.imap, batch[0]);
+          continue;
+        }
+
+        // Drain the small batch from the IMAP socket first (prevents TCP backpressure ECONNRESET on Feishu/QQ/163!)
+        const buffered: Array<{ uid: number; flags?: Set<string>; source: Buffer }> = [];
+        for await (const msg of conn.imap.fetch(
+          batch.map((b) => b.uid),
+          { uid: true, flags: true, source: true },
+          { uid: true }
+        )) {
+          resetInactivity();
+          if (msg.source) {
+            buffered.push({ uid: msg.uid, flags: msg.flags, source: Buffer.from(msg.source) });
+          }
+        }
+
+        // Parse & persist offline after socket batch completes
+        for (const item of buffered) {
+          await persistParsedImapMessage({
+            uid: item.uid,
+            flags: item.flags,
+            source: item.source,
+          });
+          resetInactivity();
+        }
+      } catch (batchErr) {
+        console.warn(
+          `[IMAP sync] batch ${bi + 1}/${batches.length} failed (${account.imap_host}):`,
+          batchErr instanceof Error ? batchErr.message : batchErr
+        );
+        try {
+          conn?.lock.release();
+        } catch {
+          // ignore
+        }
+        await safeCloseImap(conn?.imap || null);
+        conn = null;
+        client = null;
+
+        if (reconnectsUsed < MAX_RECONNECTS && Date.now() - startedAt < MAX_TOTAL_MS - 15_000) {
+          reconnectsUsed++;
+          if (batch.length > 1) {
+            // Split failed multi-UID batch into 1-by-1 items so one bad message never blocks its neighbors
+            batches.splice(bi + 1, 0, ...batch.map((x) => [x]));
+          } else if (!batch[0].forceBodyOnly) {
+            // Single message failed full-source download: immediately downgrade it to fast body-only fallback
+            batches.splice(bi + 1, 0, [{ ...batch[0], forceBodyOnly: true }]);
+          }
+          continue;
+        }
+
+        // If we already saved emails, return partial progress cleanly instead of erroring the whole account
+        if (syncedCount > 0) {
+          break;
+        }
+        if (stalled) {
+          throw new Error('IMAP server stopped responding. Please try again.');
+        }
+        throw batchErr;
+      }
+    }
+  } catch (err) {
+    if (syncedCount > 0) {
+      console.warn(
+        `[IMAP sync] ${account.imap_host} returning ${syncedCount} saved messages despite late error:`,
+        err instanceof Error ? err.message : err
+      );
+      return { syncedCount, newThreads: Array.from(newThreadIds) };
+    }
+    if (stalled) {
+      throw new Error('IMAP server stopped responding for 45s. Please try again.');
+    }
+    throw err;
+  } finally {
+    clearInactivity();
+    try {
+      conn?.lock.release();
+    } catch {
+      // ignore
+    }
+    await safeCloseImap(conn?.imap || client);
   }
 
+  console.log(`[IMAP sync] ${account.imap_host} synced ${syncedCount} messages in ${Date.now() - startedAt}ms`);
   return { syncedCount, newThreads: Array.from(newThreadIds) };
 }
 

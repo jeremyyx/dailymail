@@ -113,7 +113,7 @@ export const api = {
 
   syncAccount: (id: string) => {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 50000);
+    const timeout = setTimeout(() => controller.abort(), 185000);
     return request<{ ok: boolean; syncedCount?: number }>(`/api/accounts/${id}/sync`, {
       method: 'POST',
       signal: controller.signal,
