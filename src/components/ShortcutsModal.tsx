@@ -12,8 +12,9 @@ const GROUPS: Array<{ title: string; items: Array<{ keys: string[]; label: strin
     items: [
       { keys: ['⌘', 'K'], label: 'Command Palette & Ask AI (Tab to switch)' },
       { keys: ['J', 'K'], label: 'Move cursor / step next & previous conversation' },
-      { keys: ['↵'], label: 'Open focused conversation (or O)' },
-      { keys: ['Esc'], label: 'Return to inbox stream, or close modal/popover' },
+      { keys: ['↵'], label: 'Open side-peek preview (double-click for full width)' },
+      { keys: ['\\'], label: 'Toggle side-peek split ↔ full-width reader' },
+      { keys: ['Esc'], label: 'Close side-peek / return to full-width stream' },
       { keys: ['G', 'I'], label: 'Go to Inbox stream' },
       { keys: ['G', 'T'], label: 'Go to Today briefing' },
       { keys: ['G', 'X'], label: 'Go to Expenses & Invoices' },

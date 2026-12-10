@@ -217,6 +217,7 @@ export const InboxView: React.FC<Props> = ({
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
   const [foldersOpen, setFoldersOpen] = useState(false);
+  const [readerExpanded, setReaderExpanded] = useState(false);
   const foldersMenuRef = useRef<HTMLDivElement>(null);
   const listContainerRef = useRef<HTMLDivElement>(null);
 
@@ -226,6 +227,12 @@ export const InboxView: React.FC<Props> = ({
     setCheckedIds(new Set());
     setFoldersOpen(false);
   }, [mode, split]);
+
+  useEffect(() => {
+    if (!selectedThreadId) {
+      setReaderExpanded(false);
+    }
+  }, [selectedThreadId]);
 
   useEffect(() => {
     if (!foldersOpen) return;
@@ -245,14 +252,16 @@ export const InboxView: React.FC<Props> = ({
     };
   }, [foldersOpen]);
 
-  // Keep keyboard-focused row scrolled smoothly within viewport in List stage
+  // Keep active / keyboard-focused row scrolled smoothly within viewport in both Full-Width and Side Peek stages
   useEffect(() => {
-    if (selectedThreadId || !focusedThreadId || !listContainerRef.current) return;
+    if (readerExpanded || !listContainerRef.current) return;
+    const targetRowId = selectedThreadId || focusedThreadId;
+    if (!targetRowId) return;
     const rowEl = listContainerRef.current.querySelector<HTMLElement>(
-      `[data-thread-id="${CSS.escape(focusedThreadId)}"]`
+      `[data-thread-id="${CSS.escape(targetRowId)}"]`
     );
     rowEl?.scrollIntoView({ block: 'nearest' });
-  }, [focusedThreadId, selectedThreadId]);
+  }, [focusedThreadId, selectedThreadId, readerExpanded]);
 
   const handleCopyOtp = (threadId: string, code: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -308,56 +317,68 @@ export const InboxView: React.FC<Props> = ({
 
   const groupedThreads = useMemo(() => groupThreadsByTime(threads), [threads]);
 
-  // Stage 2 — Full-Width Focused Reader
-  if (selectedThreadId) {
-    const currentIdx = threads.findIndex((t) => t.id === selectedThreadId);
-    const backLabel =
-      mode === 'drafts'
-        ? 'Drafts'
-        : mode === 'snoozed'
-          ? 'Snoozed'
-          : activeLabelObj
-            ? activeLabelObj.name
-            : SPLIT_TITLE[split] || 'Inbox';
+  const currentIdx = selectedThreadId ? threads.findIndex((t) => t.id === selectedThreadId) : -1;
+  const backLabel =
+    mode === 'drafts'
+      ? 'Drafts'
+      : mode === 'snoozed'
+        ? 'Snoozed'
+        : activeLabelObj
+          ? activeLabelObj.name
+          : SPLIT_TITLE[split] || 'Inbox';
 
+  const isPeekOpen = Boolean(selectedThreadId && !readerExpanded);
+  const isFullscreenReader = Boolean(selectedThreadId && readerExpanded);
+
+  const renderReader = (fullscreen: boolean) => (
+    <ThreadDetail
+      thread={selectedThread}
+      messages={selectedMessages}
+      accountEmail={accountEmail}
+      internalDomains={internalDomains}
+      undoSendSeconds={undoSendSeconds}
+      labels={labels}
+      onToggleThreadLabel={onToggleThreadLabel}
+      onCreateLabel={onCreateLabel}
+      loading={loadingDetail}
+      backLabel={backLabel}
+      onBack={onCloseThread}
+      isFullscreen={fullscreen}
+      onToggleFullscreen={() => setReaderExpanded((v) => !v)}
+      positionIndex={currentIdx >= 0 ? currentIdx + 1 : null}
+      totalCount={threads.length}
+      onPrevThread={currentIdx > 0 ? () => onSelectThread(threads[currentIdx - 1].id) : undefined}
+      onNextThread={
+        currentIdx >= 0 && currentIdx < threads.length - 1
+          ? () => onSelectThread(threads[currentIdx + 1].id)
+          : undefined
+      }
+      onUpdateThread={onUpdateThread}
+      onMessagesUpdated={onMessagesUpdated}
+      onQueuedSend={onQueuedSend}
+      onArchive={onArchive}
+      onTrash={onTrash}
+      onSpam={onSpam}
+      onSnooze={onSnooze}
+      onToast={onToast}
+    />
+  );
+
+  // Stage 3 — Opt-in Full-Width Expanded Reader (⤢ or double-click)
+  if (isFullscreenReader) {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-        <ThreadDetail
-          thread={selectedThread}
-          messages={selectedMessages}
-          accountEmail={accountEmail}
-          internalDomains={internalDomains}
-          undoSendSeconds={undoSendSeconds}
-          labels={labels}
-          onToggleThreadLabel={onToggleThreadLabel}
-          onCreateLabel={onCreateLabel}
-          loading={loadingDetail}
-          backLabel={backLabel}
-          onBack={onCloseThread}
-          positionIndex={currentIdx >= 0 ? currentIdx + 1 : null}
-          totalCount={threads.length}
-          onPrevThread={currentIdx > 0 ? () => onSelectThread(threads[currentIdx - 1].id) : undefined}
-          onNextThread={
-            currentIdx >= 0 && currentIdx < threads.length - 1
-              ? () => onSelectThread(threads[currentIdx + 1].id)
-              : undefined
-          }
-          onUpdateThread={onUpdateThread}
-          onMessagesUpdated={onMessagesUpdated}
-          onQueuedSend={onQueuedSend}
-          onArchive={onArchive}
-          onTrash={onTrash}
-          onSpam={onSpam}
-          onSnooze={onSnooze}
-          onToast={onToast}
-        />
+        {renderReader(true)}
       </div>
     );
   }
 
-  // Stage 1 — Full-Width Superhuman / Linear Stream
+  // Stage 1 (100% Full-Width Stream) & Stage 2 (Adaptive Side Peek Split — zero back-and-forth)
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+    <div
+      className={`inbox-root ${selectedThreadId ? 'thread-open' : ''}`}
+      style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}
+    >
       {/* Slim Editorial Top Chrome */}
       <div className="chrome-bar inbox-chrome">
         {mode === 'drafts' ? (
@@ -673,7 +694,8 @@ export const InboxView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Full-Width High-Density Stream */}
+      {/* Adaptive Body: 100% Full-Width Stream at rest -> Left Compact Stream + Right Side Peek when selected */}
+      <div className={`inbox-body-split ${isPeekOpen ? 'peek-open' : ''}`}>
       <div
         ref={listContainerRef}
         className={`inbox-list-scroll ${checkedIds.size > 0 ? 'inbox-list-selecting' : ''}`}
@@ -773,7 +795,8 @@ export const InboxView: React.FC<Props> = ({
               </div>
 
               {group.items.map((t) => {
-                const isFocused = t.id === focusedThreadId;
+                const isSelected = t.id === selectedThreadId;
+                const isFocused = !selectedThreadId && t.id === focusedThreadId;
                 const isChecked = checkedIds.has(t.id);
                 const primarySender =
                   t.participants.find((p) => p.email.toLowerCase() !== accountEmail.toLowerCase()) ||
@@ -785,11 +808,15 @@ export const InboxView: React.FC<Props> = ({
                   <div
                     key={t.id}
                     data-thread-id={t.id}
-                    className={`inbox-flow-row ${isFocused ? 'focused' : ''} ${isChecked ? 'checked' : ''}`}
+                    className={`inbox-flow-row ${isSelected ? 'selected' : ''} ${isFocused ? 'focused' : ''} ${isChecked ? 'checked' : ''}`}
                     onMouseEnter={() => {
-                      if (focusedThreadId !== t.id) onFocusThread(t.id);
+                      if (!selectedThreadId && focusedThreadId !== t.id) onFocusThread(t.id);
                     }}
                     onClick={() => onSelectThread(t.id)}
+                    onDoubleClick={() => {
+                      onSelectThread(t.id);
+                      setReaderExpanded(true);
+                    }}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
@@ -961,6 +988,7 @@ export const InboxView: React.FC<Props> = ({
                         </span>
                         {preview && (
                           <span
+                            className="inbox-row-inline-preview"
                             style={{
                               color: 'var(--text-tertiary)',
                               fontWeight: 400,
@@ -1101,7 +1129,7 @@ export const InboxView: React.FC<Props> = ({
 
                         <button
                           type="button"
-                          className="icon-btn"
+                          className="icon-btn row-hover-secondary"
                           style={{ width: 26, height: 26 }}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1115,7 +1143,7 @@ export const InboxView: React.FC<Props> = ({
 
                         <button
                           type="button"
-                          className="icon-btn"
+                          className="icon-btn row-hover-secondary"
                           style={{ width: 26, height: 26 }}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1148,6 +1176,9 @@ export const InboxView: React.FC<Props> = ({
             </section>
           ))
         )}
+      </div>
+
+      {isPeekOpen && <div className="inbox-peek-drawer">{renderReader(false)}</div>}
       </div>
     </div>
   );

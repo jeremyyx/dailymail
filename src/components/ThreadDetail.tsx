@@ -19,6 +19,8 @@ import {
   Mail,
   MailOpen,
   MailWarning,
+  Maximize2,
+  Minimize2,
   MoreHorizontal,
   Paperclip,
   RefreshCw,
@@ -59,6 +61,8 @@ interface Props {
   loading: boolean;
   backLabel?: string;
   onBack?: () => void;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
   positionIndex?: number | null;
   totalCount?: number;
   onPrevThread?: () => void;
@@ -129,6 +133,8 @@ export const ThreadDetail: React.FC<Props> = ({
   loading,
   backLabel,
   onBack,
+  isFullscreen,
+  onToggleFullscreen,
   positionIndex,
   totalCount,
   onPrevThread,
@@ -228,6 +234,9 @@ export const ThreadDetail: React.FC<Props> = ({
         setLabelsOpen((v) => !v);
         setSnoozeOpen(false);
         setMoreMenuOpen(false);
+      } else if (e.key === '\\' && !e.metaKey && !e.ctrlKey && !e.altKey && thread && onToggleFullscreen) {
+        e.preventDefault();
+        onToggleFullscreen();
       }
     };
     const onPointerDown = (e: MouseEvent) => {
@@ -245,7 +254,7 @@ export const ThreadDetail: React.FC<Props> = ({
       window.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('mousedown', onPointerDown);
     };
-  }, [thread, snoozeOpen, moreMenuOpen, labelsOpen]);
+  }, [thread, snoozeOpen, moreMenuOpen, labelsOpen, onToggleFullscreen]);
 
   if (loading) {
     return (
@@ -485,18 +494,58 @@ export const ThreadDetail: React.FC<Props> = ({
           gap: 10,
         }}
       >
-        {/* Left: Back to Stream (Esc) + Prev/Next Stepper (K / J) */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-          {onBack && (
+        {/* Left: Close / Back (Esc) + Expand/Side-Peek (\\) + Prev/Next Stepper (K / J) */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+          {onBack &&
+            (isFullscreen ? (
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                style={{ height: 28, padding: '0 9px', gap: 6, color: 'var(--text-primary)', fontWeight: 560 }}
+                onClick={onBack}
+                title="Close & return to full-width stream (Esc)"
+              >
+                <ArrowLeft size={14} />
+                <span>{backLabel || 'Inbox'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 28, height: 28 }}
+                onClick={onBack}
+                title="Close preview & return to full-width stream (Esc)"
+                aria-label="Close preview"
+              >
+                <X size={15} />
+              </button>
+            ))}
+
+          {onToggleFullscreen && (
             <button
               type="button"
-              className="btn btn-ghost btn-xs"
-              style={{ height: 28, padding: '0 9px', gap: 6, color: 'var(--text-primary)', fontWeight: 560 }}
-              onClick={onBack}
-              title="Back to list (Esc)"
+              className={
+                isFullscreen
+                  ? 'btn btn-ghost btn-xs peek-only-desktop'
+                  : 'icon-btn peek-only-desktop'
+              }
+              style={
+                isFullscreen
+                  ? { height: 28, padding: '0 8px', gap: 5, color: 'var(--text-secondary)' }
+                  : { width: 28, height: 28 }
+              }
+              onClick={onToggleFullscreen}
+              title={isFullscreen ? 'Dock to side-by-side peek (\\)' : 'Expand full width (\\)'}
+              aria-label={isFullscreen ? 'Side-by-side peek' : 'Expand full width'}
             >
-              <ArrowLeft size={14} />
-              <span>{backLabel || 'Inbox'}</span>
+              {isFullscreen ? (
+                <>
+                  <Minimize2 size={13} />
+                  <span>Side peek</span>
+                </>
+              ) : (
+                <Maximize2 size={13.5} />
+              )}
             </button>
           )}
 
