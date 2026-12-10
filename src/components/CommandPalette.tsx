@@ -10,6 +10,7 @@ import {
   ChevronUp,
   Clock,
   FileEdit,
+  History,
   Inbox,
   Keyboard,
   Layers,
@@ -19,6 +20,7 @@ import {
   MessageSquareText,
   Moon,
   PenSquare,
+  Plus,
   Receipt,
   RefreshCw,
   Search,
@@ -79,6 +81,48 @@ interface Exchange {
   liveSteps?: AgentStepEvent[];
 }
 
+interface AgentSession {
+  id: string;
+  title: string;
+  updatedAt: string;
+  exchanges: Exchange[];
+}
+
+const SESSIONS_STORAGE_KEY = 'dailymail.agent.sessions.v1';
+
+function createEmptySession(): AgentSession {
+  return {
+    id: `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    title: 'New chat',
+    updatedAt: new Date().toISOString(),
+    exchanges: [],
+  };
+}
+
+function loadStoredSessions(): AgentSession[] {
+  if (typeof window === 'undefined') return [createEmptySession()];
+  try {
+    const raw = window.localStorage.getItem(SESSIONS_STORAGE_KEY);
+    if (!raw) return [createEmptySession()];
+    const parsed = JSON.parse(raw) as AgentSession[];
+    if (!Array.isArray(parsed) || parsed.length === 0) return [createEmptySession()];
+    return parsed.slice(0, 25).map((s) => ({
+      ...s,
+      exchanges: (s.exchanges || []).map((ex) => ({ ...ex, loading: false })),
+    }));
+  } catch {
+    return [createEmptySession()];
+  }
+}
+
+function formatSessionTime(iso: string): string {
+  const diff = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+  if (diff < 60) return 'Just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
 const STARTER_QUESTIONS = [
   '帮我梳理所有广告邮件并一键删除',
   'When I receive a quote or urgent request from a client, notify me on Feishu',
@@ -112,78 +156,221 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [mode, setMode] = useState<'commands' | 'ask'>(initialMode);
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
-  const [exchanges, setExchanges] = useState<Exchange[]>([]);
+  const [sessions, setSessions] = useState<AgentSession[]>(() => loadStoredSessions());
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => '');
+  const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const [asking, setAsking] = useState(false);
   const [openTraceIdx, setOpenTraceIdx] = useState<number | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const askFeedRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) || sessions[0],
+    [sessions, activeSessionId]
+  );
+  const exchanges = activeSession?.exchanges || [];
+
+  // Persist non-loading sessions in localStorage
+  useEffect(() => {
+    try {
+      const currentId = activeSession?.id;
+      const toStore = sessions
+        .filter((s) => s.exchanges.length > 0 || s.id === currentId)
+        .slice(0, 25)
+        .map((s) => ({
+          ...s,
+          exchanges: s.exchanges.map((ex) => ({ ...ex, loading: false })),
+        }));
+      window.localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(toStore));
+    } catch {
+      // ignore storage quota issues
+    }
+  }, [sessions, activeSession?.id]);
+
+  const updateActiveSession = (updater: (prev: AgentSession) => AgentSession) => {
+    setSessions((prev) =>
+      prev.map((s) => (s.id === activeSession.id ? updater(s) : s))
+    );
+  };
 
   useEffect(() => {
     if (!open) return;
     setMode(initialMode);
     setQuery('');
     setActiveIdx(0);
+    setSessionMenuOpen(false);
     setTimeout(() => inputRef.current?.focus(), 25);
   }, [open, initialMode]);
+
+  useEffect(() => {
+    if (mode !== 'ask') return;
+    const el = askFeedRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [mode, exchanges.length, asking]);
 
   const stopAgent = () => {
     abortRef.current?.abort();
     abortRef.current = null;
   };
 
+  const handleNewChat = () => {
+    if (asking) stopAgent();
+    setSessionMenuOpen(false);
+    setOpenTraceIdx(null);
+    // Reuse current session if already empty
+    if (activeSession && activeSession.exchanges.length === 0) {
+      inputRef.current?.focus();
+      return;
+    }
+    const fresh = createEmptySession();
+    setSessions((prev) => [fresh, ...prev.filter((s) => s.exchanges.length > 0)].slice(0, 25));
+    setActiveSessionId(fresh.id);
+    setTimeout(() => inputRef.current?.focus(), 20);
+  };
+
+  const handleSelectSession = (sid: string) => {
+    if (asking) stopAgent();
+    setActiveSessionId(sid);
+    setSessionMenuOpen(false);
+    setOpenTraceIdx(null);
+    setTimeout(() => inputRef.current?.focus(), 20);
+  };
+
+  const handleDeleteSession = (sid: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setSessions((prev) => {
+      const remaining = prev.filter((s) => s.id !== sid);
+      if (remaining.length === 0) {
+        const fresh = createEmptySession();
+        setActiveSessionId(fresh.id);
+        return [fresh];
+      }
+      if (sid === activeSessionId) {
+        setActiveSessionId(remaining[0].id);
+      }
+      return remaining;
+    });
+  };
+
   const askQuestion = async (q: string) => {
     const clean = q.trim();
     if (!clean || !accountId || asking) return;
     setMode('ask');
+    setSessionMenuOpen(false);
     setQuery('');
     setAsking(true);
+
+    const targetSessionId = activeSession.id;
+    // Build multi-turn memory ONLY from this active session's previous completed turns
+    const historyTurns: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    for (const ex of activeSession.exchanges) {
+      if (!ex.result?.answer) continue;
+      historyTurns.push({ role: 'user', content: ex.question });
+      let assistantSummary = ex.result.answer;
+      if (ex.result.proposal?.items?.length) {
+        const itemNotes = ex.result.proposal.items
+          .slice(0, 12)
+          .map((it) => `${it.subject} [${it.selected ? 'selected' : 'kept'}] (id=${it.threadId})`)
+          .join('; ');
+        assistantSummary += `\n[Staged ${ex.result.proposal.action} proposal items: ${itemNotes}]`;
+      }
+      historyTurns.push({ role: 'assistant', content: assistantSummary });
+    }
+
     const ac = new AbortController();
     abortRef.current = ac;
-    setExchanges((prev) => [...prev, { question: clean, loading: true, liveSteps: [] }]);
+    const nowIso = new Date().toISOString();
+
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === targetSessionId
+          ? {
+              ...s,
+              title: s.exchanges.length === 0 ? clean.slice(0, 42) : s.title,
+              updatedAt: nowIso,
+              exchanges: [...s.exchanges, { question: clean, loading: true, liveSteps: [] }],
+            }
+          : s
+      )
+    );
+
     try {
       const result = await api.runAgentStream({
         accountId,
         question: clean,
+        history: historyTurns,
         signal: ac.signal,
         onStep: (ev) => {
-          setExchanges((prev) =>
-            prev.map((ex, i) =>
-              i === prev.length - 1 ? { ...ex, liveSteps: [...(ex.liveSteps || []), ev] } : ex
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === targetSessionId
+                ? {
+                    ...s,
+                    exchanges: s.exchanges.map((ex, i) =>
+                      i === s.exchanges.length - 1 ? { ...ex, liveSteps: [...(ex.liveSteps || []), ev] } : ex
+                    ),
+                  }
+                : s
             )
           );
         },
       });
-      setExchanges((prev) =>
-        prev.map((ex, i) =>
-          i === prev.length - 1 ? { question: clean, result, liveSteps: result.steps || ex.liveSteps } : ex
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === targetSessionId
+            ? {
+                ...s,
+                updatedAt: new Date().toISOString(),
+                exchanges: s.exchanges.map((ex, i) =>
+                  i === s.exchanges.length - 1
+                    ? { question: clean, result, liveSteps: result.steps || ex.liveSteps }
+                    : ex
+                ),
+              }
+            : s
         )
       );
     } catch (err) {
       if (ac.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
-        setExchanges((prev) =>
-          prev.map((ex, i) =>
-            i === prev.length - 1
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetSessionId
               ? {
-                  ...ex,
-                  loading: false,
-                  result: {
-                    answer: 'Stopped by user.',
-                    citations: [],
-                    steps: ex.liveSteps || [],
-                    aborted: true,
-                  },
+                  ...s,
+                  exchanges: s.exchanges.map((ex, i) =>
+                    i === s.exchanges.length - 1
+                      ? {
+                          ...ex,
+                          loading: false,
+                          result: {
+                            answer: 'Stopped by user.',
+                            citations: [],
+                            steps: ex.liveSteps || [],
+                            aborted: true,
+                          },
+                        }
+                      : ex
+                  ),
                 }
-              : ex
+              : s
           )
         );
       } else {
-        setExchanges((prev) =>
-          prev.map((ex, i) =>
-            i === prev.length - 1
-              ? { question: clean, error: err instanceof Error ? err.message : 'Agent request failed' }
-              : ex
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetSessionId
+              ? {
+                  ...s,
+                  exchanges: s.exchanges.map((ex, i) =>
+                    i === s.exchanges.length - 1
+                      ? { question: clean, error: err instanceof Error ? err.message : 'Agent request failed' }
+                      : ex
+                  ),
+                }
+              : s
           )
         );
       }
@@ -744,7 +931,149 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             ))}
           </div>
         ) : (
-          <div style={{ flex: 1, overflowY: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 360 }}>
+            {/* Session Switcher & New Chat Bar */}
+            <div
+              style={{
+                position: 'relative',
+                padding: '6px 14px',
+                borderBottom: '1px solid var(--border-subtle)',
+                background: 'var(--fill-bg)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexShrink: 0,
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setSessionMenuOpen((v) => !v)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  maxWidth: '70%',
+                  height: 26,
+                  padding: '0 9px',
+                  borderRadius: 'var(--radius-8)',
+                  border: '1px solid var(--border-subtle)',
+                  background: 'var(--fill-container)',
+                  color: 'var(--text-primary)',
+                  fontSize: 12,
+                  fontWeight: 540,
+                  cursor: 'pointer',
+                }}
+              >
+                <History size={12} style={{ color: 'var(--text-tertiary)', flexShrink: 0 }} />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {activeSession?.title || 'New chat'}
+                </span>
+                {sessions.filter((s) => s.exchanges.length > 0).length > 0 && (
+                  <span style={{ fontSize: 11, color: 'var(--text-tertiary)', flexShrink: 0 }}>
+                    ({sessions.filter((s) => s.exchanges.length > 0).length})
+                  </span>
+                )}
+                <ChevronDown size={12} style={{ color: 'var(--text-tertiary)', flexShrink: 0 }} />
+              </button>
+
+              <button
+                type="button"
+                className="btn btn-outline btn-xs"
+                style={{ height: 26, gap: 4 }}
+                onClick={handleNewChat}
+              >
+                <Plus size={12} />
+                <span>New chat</span>
+              </button>
+
+              {sessionMenuOpen && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: 36,
+                    left: 14,
+                    width: 340,
+                    maxWidth: 'calc(100% - 28px)',
+                    maxHeight: 260,
+                    overflowY: 'auto',
+                    background: 'var(--fill-popover)',
+                    border: '1px solid var(--border-default)',
+                    borderRadius: 'var(--radius-10)',
+                    boxShadow: 'var(--shadow-dropdown)',
+                    padding: 6,
+                    zIndex: 20,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 2,
+                  }}
+                >
+                  <div
+                    style={{
+                      padding: '4px 8px',
+                      fontSize: 10.5,
+                      fontWeight: 620,
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.04em',
+                      color: 'var(--text-tertiary)',
+                    }}
+                  >
+                    Agent sessions
+                  </div>
+                  {sessions.map((s) => {
+                    const isCurrent = s.id === activeSession.id;
+                    return (
+                      <div
+                        key={s.id}
+                        onClick={() => handleSelectSession(s.id)}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          padding: '7px 8px',
+                          borderRadius: 'var(--radius-8)',
+                          background: isCurrent ? 'var(--blue-10)' : 'transparent',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div
+                            style={{
+                              fontSize: 12.5,
+                              fontWeight: isCurrent ? 600 : 500,
+                              color: isCurrent ? 'var(--blue)' : 'var(--text-primary)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {s.title}
+                          </div>
+                          <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                            {s.exchanges.length} turn{s.exchanges.length === 1 ? '' : 's'} · {formatSessionTime(s.updatedAt)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: 22, height: 22 }}
+                          title="Delete session"
+                          onClick={(e) => handleDeleteSession(s.id, e)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div
+              ref={askFeedRef}
+              style={{ flex: 1, overflowY: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}
+            >
             {exchanges.length === 0 ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <div style={{ font: 'var(--Body2)', color: 'var(--text-secondary)' }}>
@@ -1026,8 +1355,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                                       const rid = ex.result?.action?.ruleId;
                                       if (!rid) return;
                                       await api.deleteRule(rid).catch(() => {});
-                                      setExchanges((prev) =>
-                                        prev.map((item, idx) =>
+                                      updateActiveSession((sess) => ({
+                                        ...sess,
+                                        exchanges: sess.exchanges.map((item, idx) =>
                                           idx === i && item.result
                                             ? {
                                                 ...item,
@@ -1038,8 +1368,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                                                 },
                                               }
                                             : item
-                                        )
-                                      );
+                                        ),
+                                      }));
                                     }}
                                   >
                                     <Trash2 size={11} />
@@ -1093,6 +1423,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 </div>
               ))
             )}
+            </div>
           </div>
         )}
 

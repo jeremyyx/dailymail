@@ -1479,7 +1479,7 @@ app.get('/api/briefing', async (req, res) => {
 // Ask Inbox (powered by the 40-step local Email Agent)
 app.post('/api/ai/ask', async (req, res) => {
   try {
-    const { accountId, question, maxSteps } = req.body || {};
+    const { accountId, question, history, maxSteps } = req.body || {};
     if (!question?.trim()) {
       res.status(400).json({ error: 'Question is required.' });
       return;
@@ -1487,6 +1487,7 @@ app.post('/api/ai/ask', async (req, res) => {
     const result = await runEmailAgentLoop({
       accountId: accountId || 'all',
       question: question.trim(),
+      history: Array.isArray(history) ? history : undefined,
       maxSteps: typeof maxSteps === 'number' ? maxSteps : undefined,
     });
     res.json(result);
@@ -1497,7 +1498,7 @@ app.post('/api/ai/ask', async (req, res) => {
 
 // Streaming 40-step Local Email Agent (SSE live progress + Stop/Abort support)
 app.post('/api/agent/run', async (req, res) => {
-  const { accountId, question, maxSteps } = req.body || {};
+  const { accountId, question, history, maxSteps } = req.body || {};
   if (!question?.trim()) {
     res.status(400).json({ error: 'Question is required.' });
     return;
@@ -1525,6 +1526,7 @@ app.post('/api/agent/run', async (req, res) => {
     const result = await runEmailAgentLoop({
       accountId: accountId || 'all',
       question: question.trim(),
+      history: Array.isArray(history) ? history : undefined,
       maxSteps: typeof maxSteps === 'number' ? maxSteps : undefined,
       signal: abortController.signal,
       onStep: (ev) => sendEvent('step', ev),

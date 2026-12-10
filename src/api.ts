@@ -327,6 +327,7 @@ export const api = {
   runAgentStream: async (params: {
     accountId: string;
     question: string;
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
     maxSteps?: number;
     signal?: AbortSignal;
     onStep?: (ev: AgentStepEvent) => void;
@@ -337,6 +338,7 @@ export const api = {
       body: JSON.stringify({
         accountId: params.accountId,
         question: params.question,
+        history: params.history,
         maxSteps: params.maxSteps,
       }),
       signal: params.signal,

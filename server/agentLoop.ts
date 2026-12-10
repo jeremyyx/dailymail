@@ -83,9 +83,15 @@ export interface AgentRunResult {
   aborted?: boolean;
 }
 
+export interface AgentHistoryTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
 export interface AgentRunOptions {
   accountId: string;
   question: string;
+  history?: AgentHistoryTurn[];
   maxSteps?: number;
   signal?: AbortSignal;
   onStep?: (ev: AgentStepEvent) => void;
@@ -774,8 +780,19 @@ Step 1 output: {"tool": "search_emails", "args": {"limit": 80}, "status": "正�
 Step 2 output (after reviewing results): {"tool": "propose_batch_email_action", "args": {"action": "trash", "title": "清理广告与营销邮件", "suggestMuteSenders": true, "items": [{"threadId": "thr-1", "selected": true, "reason": "营销订阅邮件"}, {"threadId": "thr-2", "selected": false, "reason": "含发票信息，默认保留"}]}, "status": "正在生成可勾选清理清单…"}
 Step 3 output: {"final": true, "answer": "已为你梳理收件箱，勾选了 1 封广告邮件待移入回收站，并保留了 1 封发票邮件。", "citedThreadIds": ["thr-1", "thr-2"]}`;
 
+  const priorTurns: ChatMessage[] = Array.isArray(options.history)
+    ? options.history
+        .filter((h) => h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string' && h.content.trim())
+        .slice(-10)
+        .map((h) => ({
+          role: h.role,
+          content: h.content.trim().slice(0, 1200),
+        }))
+    : [];
+
   const history: ChatMessage[] = [
     { role: 'system', content: systemPrompt },
+    ...priorTurns,
     { role: 'user', content: options.question },
   ];
 
