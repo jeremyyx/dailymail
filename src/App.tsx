@@ -66,6 +66,7 @@ export function App() {
   const [loadingThreads, setLoadingThreads] = useState(false);
   const [archivingBulk, setArchivingBulk] = useState(false);
   const [counts, setCounts] = useState<ThreadCounts>(EMPTY_COUNTS);
+  const [focusedThreadId, setFocusedThreadId] = useState<string | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [selectedThread, setSelectedThread] = useState<MailThread | null>(null);
   const [selectedMessages, setSelectedMessages] = useState<MailMessage[]>([]);
@@ -325,9 +326,20 @@ export function App() {
     }
   }, []);
 
+  const closeThreadDetail = useCallback(() => {
+    setSelectedThreadId((curr) => {
+      if (curr) setFocusedThreadId(curr);
+      return null;
+    });
+    setSelectedThread(null);
+    setSelectedMessages([]);
+    setLoadingDetail(false);
+  }, []);
+
   const openThreadDetail = useCallback(
     async (threadId: string) => {
       const reqSeq = ++detailReqSeqRef.current;
+      setFocusedThreadId(threadId);
       setSelectedThreadId(threadId);
 
       if (detailSkeletonTimerRef.current) {
@@ -381,14 +393,29 @@ export function App() {
     [pushToast]
   );
 
-  // Silently prefetch adjacent threads into detail cache so J/K and Archive Auto-Advance render in 0ms
+  // Keep keyboard cursor valid whenever thread list changes
   useEffect(() => {
-    if (!selectedThreadId || threads.length === 0) return;
-    const idx = threads.findIndex((t) => t.id === selectedThreadId);
+    if (threads.length === 0) {
+      setFocusedThreadId(null);
+      return;
+    }
+    if (!focusedThreadId || !threads.some((t) => t.id === focusedThreadId)) {
+      setFocusedThreadId(threads[0].id);
+    }
+  }, [threads, focusedThreadId]);
+
+  // Silently prefetch focused & adjacent threads into detail cache so Enter, J/K, and Archive Auto-Advance render in 0ms
+  useEffect(() => {
+    if (threads.length === 0) return;
+    const anchorId = selectedThreadId || focusedThreadId;
+    if (!anchorId) return;
+    const idx = threads.findIndex((t) => t.id === anchorId);
     if (idx < 0) return;
-    const neighbors = [threads[idx + 1]?.id, threads[idx - 1]?.id].filter(Boolean) as string[];
+    const candidates = selectedThreadId
+      ? ([threads[idx + 1]?.id, threads[idx - 1]?.id].filter(Boolean) as string[])
+      : ([threads[idx]?.id, threads[idx + 1]?.id].filter(Boolean) as string[]);
     const timer = setTimeout(() => {
-      for (const nid of neighbors) {
+      for (const nid of candidates) {
         if (threadDetailCacheRef.current.has(nid) || prefetchingIdsRef.current.has(nid)) continue;
         prefetchingIdsRef.current.add(nid);
         void api
@@ -401,9 +428,9 @@ export function App() {
             prefetchingIdsRef.current.delete(nid);
           });
       }
-    }, 60);
+    }, 65);
     return () => clearTimeout(timer);
-  }, [selectedThreadId, threads]);
+  }, [selectedThreadId, focusedThreadId, threads]);
 
   // Keep latest state in a ref so background status pollers don't re-fire on every tab/thread click
   const latestQueryRef = useRef({
@@ -740,8 +767,9 @@ export function App() {
       }
 
       // Auto-Advance to next thread immediately (0ms via neighbor prefetch cache!)
+      const prevFocusedId = focusedThreadId;
+      const nextTarget = nextList[idx] || nextList[idx - 1] || null;
       if (selectedThreadId === threadId) {
-        const nextTarget = nextList[idx] || nextList[idx - 1] || null;
         if (nextTarget) {
           void openThreadDetail(nextTarget.id);
         } else {
@@ -749,17 +777,20 @@ export function App() {
           setSelectedThread(null);
           setSelectedMessages([]);
         }
+      } else if (focusedThreadId === threadId) {
+        setFocusedThreadId(nextTarget ? nextTarget.id : null);
       }
 
       return () => {
         setThreads(prevThreads);
         setCounts(prevCounts);
+        setFocusedThreadId(prevFocusedId);
         setSelectedThreadId(prevSelectedId);
         setSelectedThread(prevSelectedThread);
         setSelectedMessages(prevSelectedMessages);
       };
     },
-    [threads, counts, selectedThreadId, selectedThread, selectedMessages, openThreadDetail]
+    [threads, counts, focusedThreadId, selectedThreadId, selectedThread, selectedMessages, openThreadDetail]
   );
 
   const handleToggleStar = useCallback(
@@ -1053,6 +1084,7 @@ export function App() {
       // Update nav, split, and detail together in one batch so the list never flashes the wrong tab
       setActiveNav('inbox');
       setInboxSplit(targetSplit);
+      setFocusedThreadId(threadId);
       setSelectedThreadId(threadId);
       setSelectedThread(displayThread);
       setSelectedMessages(res.messages);
@@ -1087,17 +1119,33 @@ export function App() {
         setAskOpen((v) => !v);
         return;
       }
-      if (e.key === 'Escape') {
-        clearGChord();
-        setAskOpen(false);
-        setConnectOpen(false);
-        setComposeOpen(false);
-        setShortcutsOpen(false);
-        return;
-      }
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+      const isEditingField =
+        tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target?.isContentEditable);
+
+      if (e.key === 'Escape') {
+        clearGChord();
+        if (askOpen || connectOpen || composeOpen || shortcutsOpen) {
+          setAskOpen(false);
+          setConnectOpen(false);
+          setComposeOpen(false);
+          setShortcutsOpen(false);
+          return;
+        }
+        if (isEditingField) {
+          target?.blur();
+          return;
+        }
+        if ((activeNav === 'inbox' || activeNav === 'drafts' || activeNav === 'snoozed') && selectedThreadId) {
+          e.preventDefault();
+          closeThreadDetail();
+          return;
+        }
+        return;
+      }
+
+      if (isEditingField) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       const lower = e.key.toLowerCase();
@@ -1108,6 +1156,7 @@ export function App() {
         if (lower === 'i') {
           e.preventDefault();
           setActiveNav('inbox');
+          closeThreadDetail();
           return;
         }
         if (lower === 't') {
@@ -1123,11 +1172,13 @@ export function App() {
         if (lower === 'd') {
           e.preventDefault();
           setActiveNav('drafts');
+          closeThreadDetail();
           return;
         }
         if (lower === 's') {
           e.preventDefault();
           setActiveNav('snoozed');
+          closeThreadDetail();
           return;
         }
         if (lower === 'r') {
@@ -1164,27 +1215,66 @@ export function App() {
       }
 
       if ((activeNav === 'inbox' || activeNav === 'drafts' || activeNav === 'snoozed') && threads.length > 0) {
-        const idx = threads.findIndex((t) => t.id === selectedThreadId);
-        if (lower === 'j') {
-          e.preventDefault();
-          const next = threads[Math.min(threads.length - 1, idx + 1)] || threads[0];
-          if (next) void openThreadDetail(next.id);
-        } else if (lower === 'k') {
-          e.preventDefault();
-          const prev = threads[Math.max(0, idx - 1)] || threads[0];
-          if (prev) void openThreadDetail(prev.id);
-        } else if (lower === 'e' && selectedThreadId) {
-          e.preventDefault();
-          void handleArchive(selectedThreadId);
-        } else if (lower === 's' && selectedThreadId) {
-          e.preventDefault();
-          void handleToggleStar(selectedThreadId);
-        } else if (lower === 'u' && selectedThreadId) {
-          e.preventDefault();
-          void handleToggleUnread(selectedThreadId);
-        } else if (e.key === '#' && selectedThreadId) {
-          e.preventDefault();
-          void handleTrash(selectedThreadId);
+        if (selectedThreadId) {
+          // Stage 2: Focused Reader navigation & instant triage
+          const idx = threads.findIndex((t) => t.id === selectedThreadId);
+          if (lower === 'j') {
+            e.preventDefault();
+            const next = threads[Math.min(threads.length - 1, idx + 1)] || threads[0];
+            if (next) void openThreadDetail(next.id);
+          } else if (lower === 'k') {
+            e.preventDefault();
+            const prev = threads[Math.max(0, idx - 1)] || threads[0];
+            if (prev) void openThreadDetail(prev.id);
+          } else if (lower === 'e') {
+            e.preventDefault();
+            void handleArchive(selectedThreadId);
+          } else if (lower === 's') {
+            e.preventDefault();
+            void handleToggleStar(selectedThreadId);
+          } else if (lower === 'u') {
+            e.preventDefault();
+            void handleToggleUnread(selectedThreadId);
+          } else if (e.key === '#') {
+            e.preventDefault();
+            void handleTrash(selectedThreadId);
+          }
+        } else {
+          // Stage 1: Full-Width Stream cursor navigation & instant list triage
+          const idx = threads.findIndex((t) => t.id === focusedThreadId);
+          const activeTargetId = (idx >= 0 ? threads[idx]?.id : threads[0]?.id) || null;
+          if (lower === 'j' || e.key === 'ArrowDown') {
+            e.preventDefault();
+            const nextIdx = idx < 0 ? 0 : Math.min(threads.length - 1, idx + 1);
+            if (threads[nextIdx]) setFocusedThreadId(threads[nextIdx].id);
+          } else if (lower === 'k' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            const prevIdx = idx <= 0 ? 0 : idx - 1;
+            if (threads[prevIdx]) setFocusedThreadId(threads[prevIdx].id);
+          } else if ((e.key === 'Enter' || lower === 'o') && activeTargetId) {
+            if (!target?.closest('.inbox-flow-row') || lower === 'o') {
+              e.preventDefault();
+              void openThreadDetail(activeTargetId);
+            }
+          } else if (lower === 'e' && activeTargetId) {
+            e.preventDefault();
+            void handleArchive(activeTargetId);
+          } else if (lower === 's' && activeTargetId) {
+            e.preventDefault();
+            void handleToggleStar(activeTargetId);
+          } else if (lower === 'u' && activeTargetId) {
+            e.preventDefault();
+            void handleToggleUnread(activeTargetId);
+          } else if (lower === 'h' && activeTargetId) {
+            e.preventDefault();
+            const d = new Date();
+            d.setDate(d.getDate() + 1);
+            d.setHours(9, 0, 0, 0);
+            void handleSnooze(activeTargetId, d.toISOString());
+          } else if (e.key === '#' && activeTargetId) {
+            e.preventDefault();
+            void handleTrash(activeTargetId);
+          }
         }
       }
     };
@@ -1196,10 +1286,17 @@ export function App() {
   }, [
     activeAccountId,
     activeNav,
+    askOpen,
+    connectOpen,
+    composeOpen,
+    shortcutsOpen,
     threads,
+    focusedThreadId,
     selectedThreadId,
     openThreadDetail,
+    closeThreadDetail,
     handleArchive,
+    handleSnooze,
     handleToggleStar,
     handleToggleUnread,
     handleTrash,
@@ -1421,9 +1518,8 @@ export function App() {
         activeNav={activeNav}
         onSelectNav={(nav) => {
           setActiveNav(nav);
-          if (nav === 'drafts' || nav === 'snoozed') {
-            setSelectedThreadId(null);
-            setSelectedThread(null);
+          if (nav === 'inbox' || nav === 'drafts' || nav === 'snoozed') {
+            closeThreadDetail();
           }
         }}
         counts={counts}
@@ -1500,9 +1596,11 @@ export function App() {
             onOpenInbox={() => {
               setActiveNav('inbox');
               setInboxSplit('all');
+              closeThreadDetail();
             }}
             onJumpSplit={(target) => {
               setActiveLabelId(null);
+              closeThreadDetail();
               if (target === 'drafts') {
                 setActiveNav('drafts');
               } else {
@@ -1537,6 +1635,8 @@ export function App() {
             loadingThreads={loadingThreads}
             archivingBulk={archivingBulk}
             counts={counts}
+            focusedThreadId={focusedThreadId}
+            onFocusThread={setFocusedThreadId}
             selectedThreadId={selectedThreadId}
             selectedThread={selectedThread}
             selectedMessages={selectedMessages}
@@ -1569,6 +1669,7 @@ export function App() {
             organizeStatus={organizeStatus}
             onSync={handleSync}
             onSelectThread={openThreadDetail}
+            onCloseThread={closeThreadDetail}
             onUpdateThread={(updated) => {
               setSelectedThread(updated);
               setThreads((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
@@ -1582,6 +1683,8 @@ export function App() {
             onTrash={handleTrash}
             onSpam={handleSpam}
             onSnooze={handleSnooze}
+            onToggleStar={handleToggleStar}
+            onToggleUnread={handleToggleUnread}
             onBulkArchive={handleBulkArchive}
             onBulkAction={handleBulkAction}
             onRunOrganize={handleRunOrganize}
@@ -1652,10 +1755,14 @@ export function App() {
         onSelectNav={(nav) => {
           setActiveLabelId(null);
           setActiveNav(nav);
+          if (nav === 'inbox' || nav === 'drafts' || nav === 'snoozed') {
+            closeThreadDetail();
+          }
         }}
         onSelectSplit={(s) => {
           setActiveLabelId(null);
           setInboxSplit(s);
+          closeThreadDetail();
         }}
         onCompose={() => setComposeOpen(true)}
         onSync={() => void handleSync()}

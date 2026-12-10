@@ -216,12 +216,16 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
     try {
       const doc = iframe.contentDocument;
       if (!doc) return;
+      const prevHeight = iframe.style.height;
+      iframe.style.height = '0px';
       const h = Math.max(
         doc.body?.scrollHeight || 0,
         doc.documentElement?.scrollHeight || 0,
-        80
+        44
       );
-      setIframeHeight(Math.min(h + 16, 6000));
+      const nextHeight = Math.min(h + 12, 6000);
+      iframe.style.height = prevHeight;
+      setIframeHeight(nextHeight);
     } catch {
       // ignore cross-origin guard
     }

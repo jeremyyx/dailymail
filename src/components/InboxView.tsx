@@ -1,20 +1,20 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Calendar,
   Check,
+  ChevronDown,
   Clock,
   Copy,
-  FileEdit,
   Layers,
   Mail,
   MailOpen,
   Paperclip,
   RefreshCw,
   Search,
+  Send,
   ShieldAlert,
   Star,
-  Tag,
   Trash2,
   X,
 } from 'lucide-react';
@@ -37,6 +37,8 @@ interface Props {
   loadingThreads: boolean;
   archivingBulk: boolean;
   counts: ThreadCounts;
+  focusedThreadId: string | null;
+  onFocusThread: (id: string) => void;
   selectedThreadId: string | null;
   selectedThread: MailThread | null;
   selectedMessages: MailMessage[];
@@ -53,6 +55,7 @@ interface Props {
   organizeStatus: OrganizeStatus | null;
   onSync: () => void;
   onSelectThread: (id: string) => void;
+  onCloseThread: () => void;
   onUpdateThread: (t: MailThread) => void;
   onMessagesUpdated: (msgs: MailMessage[]) => void;
   onQueuedSend: (scheduledId: string, recipientLabel: string, isScheduledLater: boolean) => void;
@@ -60,6 +63,8 @@ interface Props {
   onTrash: (id: string) => void;
   onSpam: (id: string) => void;
   onSnooze: (id: string, snoozedUntil: string | null) => void;
+  onToggleStar: (id: string) => void;
+  onToggleUnread: (id: string) => void;
   onBulkArchive: (ids: string[]) => void;
   onBulkAction: (
     ids: string[],
@@ -74,15 +79,92 @@ function formatShortTime(iso: string): string {
   try {
     const d = new Date(iso);
     const now = new Date();
-    const diffMs = now.getTime() - d.getTime();
-    if (diffMs < 24 * 3600 * 1000 && d.getDate() === now.getDate()) {
+    const sameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    if (sameDay) {
       return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+    }
+    if (d.getFullYear() !== now.getFullYear()) {
+      return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: '2-digit' });
     }
     return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   } catch {
     return '';
   }
 }
+
+function cleanInlinePreview(thread: MailThread): string {
+  const raw = stripMarkdown(thread.aiSummary || thread.snippet || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return '';
+  let cleaned = raw
+    .replace(
+      /^(?:this|the)\s+(?:email|message|thread|newsletter)\s+(?:is\s+a\s+|confirms\s+that\s+|confirms\s+|notifies\s+you\s+that\s+|notifies\s+|informs\s+you\s+that\s+|informs\s+|reminds\s+you\s+|provides\s+|contains\s+)/i,
+      ''
+    )
+    .trim();
+  if (cleaned.length > 1) {
+    cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  }
+  if (cleaned.toLowerCase() === (thread.subject || '').trim().toLowerCase()) {
+    const fallback = stripMarkdown(thread.snippet || '').replace(/\s+/g, ' ').trim();
+    return fallback.toLowerCase() === cleaned.toLowerCase() ? '' : fallback;
+  }
+  return cleaned;
+}
+
+function tomorrowMorningIso(): string {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  d.setHours(9, 0, 0, 0);
+  return d.toISOString();
+}
+
+type TimeBucket = 'Today' | 'Yesterday' | 'Earlier this week' | 'Earlier';
+
+function groupThreadsByTime(threads: MailThread[]): Array<{ label: TimeBucket; items: MailThread[] }> {
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfYesterday = startOfToday - 24 * 3600 * 1000;
+  const startOfWeekWindow = startOfToday - 6 * 24 * 3600 * 1000;
+
+  const buckets: Record<TimeBucket, MailThread[]> = {
+    Today: [],
+    Yesterday: [],
+    'Earlier this week': [],
+    Earlier: [],
+  };
+
+  for (const t of threads) {
+    const ts = new Date(t.lastMessageAt).getTime();
+    if (!Number.isNaN(ts) && ts >= startOfToday) {
+      buckets.Today.push(t);
+    } else if (!Number.isNaN(ts) && ts >= startOfYesterday) {
+      buckets.Yesterday.push(t);
+    } else if (!Number.isNaN(ts) && ts >= startOfWeekWindow) {
+      buckets['Earlier this week'].push(t);
+    } else {
+      buckets.Earlier.push(t);
+    }
+  }
+
+  const order: TimeBucket[] = ['Today', 'Yesterday', 'Earlier this week', 'Earlier'];
+  return order.filter((k) => buckets[k].length > 0).map((k) => ({ label: k, items: buckets[k] }));
+}
+
+const SPLIT_TITLE: Record<InboxSplit, string> = {
+  all: 'All mail',
+  priority: 'Priority',
+  waiting: 'Waiting',
+  fyi: 'FYI',
+  digest: 'Digests',
+  starred: 'Starred',
+  sent: 'Sent',
+  archived: 'Archived',
+  trash: 'Trash',
+  spam: 'Spam',
+};
 
 export const InboxView: React.FC<Props> = ({
   mode,
@@ -99,6 +181,8 @@ export const InboxView: React.FC<Props> = ({
   loadingThreads,
   archivingBulk,
   counts,
+  focusedThreadId,
+  onFocusThread,
   selectedThreadId,
   selectedThread,
   selectedMessages,
@@ -115,6 +199,7 @@ export const InboxView: React.FC<Props> = ({
   organizeStatus,
   onSync,
   onSelectThread,
+  onCloseThread,
   onUpdateThread,
   onMessagesUpdated,
   onQueuedSend,
@@ -122,6 +207,8 @@ export const InboxView: React.FC<Props> = ({
   onTrash,
   onSpam,
   onSnooze,
+  onToggleStar,
+  onToggleUnread,
   onBulkArchive,
   onBulkAction,
   onRunOrganize,
@@ -129,8 +216,43 @@ export const InboxView: React.FC<Props> = ({
 }) => {
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
+  const [foldersOpen, setFoldersOpen] = useState(false);
+  const foldersMenuRef = useRef<HTMLDivElement>(null);
+  const listContainerRef = useRef<HTMLDivElement>(null);
 
   const activeLabelObj = activeLabelId ? labels.find((l) => l.id === activeLabelId) || null : null;
+
+  useEffect(() => {
+    setCheckedIds(new Set());
+    setFoldersOpen(false);
+  }, [mode, split]);
+
+  useEffect(() => {
+    if (!foldersOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (foldersMenuRef.current && !foldersMenuRef.current.contains(e.target as Node)) {
+        setFoldersOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFoldersOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [foldersOpen]);
+
+  // Keep keyboard-focused row scrolled smoothly within viewport in List stage
+  useEffect(() => {
+    if (selectedThreadId || !focusedThreadId || !listContainerRef.current) return;
+    const rowEl = listContainerRef.current.querySelector<HTMLElement>(
+      `[data-thread-id="${CSS.escape(focusedThreadId)}"]`
+    );
+    rowEl?.scrollIntoView({ block: 'nearest' });
+  }, [focusedThreadId, selectedThreadId]);
 
   const handleCopyOtp = (threadId: string, code: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -139,10 +261,6 @@ export const InboxView: React.FC<Props> = ({
     onToast(`Copied verification code ${code}`);
     setTimeout(() => setCopiedOtpId((curr) => (curr === threadId ? null : curr)), 2200);
   };
-
-  useEffect(() => {
-    setCheckedIds(new Set());
-  }, [mode, split]);
 
   const toggleChecked = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -172,102 +290,233 @@ export const InboxView: React.FC<Props> = ({
     { id: 'digest', label: 'Digests', count: counts.digest },
   ];
 
-  const secondarySplits: Array<{ id: InboxSplit; label: string }> = [
-    { id: 'starred', label: 'Starred' },
-    { id: 'sent', label: 'Sent' },
-    { id: 'archived', label: 'Archived' },
-    { id: 'trash', label: 'Trash' },
-    { id: 'spam', label: 'Spam' },
+  const secondaryFolders: Array<{
+    id: InboxSplit;
+    label: string;
+    icon: React.ReactNode;
+    count?: number;
+  }> = [
+    { id: 'starred', label: 'Starred', icon: <Star size={13} />, count: counts.starred },
+    { id: 'sent', label: 'Sent', icon: <Send size={13} /> },
+    { id: 'archived', label: 'Archived', icon: <Archive size={13} /> },
+    { id: 'trash', label: 'Trash', icon: <Trash2 size={13} />, count: counts.trash },
+    { id: 'spam', label: 'Spam', icon: <ShieldAlert size={13} />, count: counts.spam },
   ];
 
-  const categoryBadgeMap: Record<string, { label: string; cls: string }> = {
-    priority: { label: 'Priority', cls: 'pill-blue' },
-    waiting: { label: 'Waiting', cls: 'pill-orange' },
-    fyi: { label: 'FYI', cls: 'pill-teal' },
-    digest: { label: 'Digest', cls: 'pill-neutral' },
-  };
-
+  const activeSecondaryFolder = secondaryFolders.find((f) => f.id === split) || null;
   const isOrganizing = Boolean(organizeStatus?.running);
 
+  const groupedThreads = useMemo(() => groupThreadsByTime(threads), [threads]);
+
+  // Stage 2 — Full-Width Focused Reader
+  if (selectedThreadId) {
+    const currentIdx = threads.findIndex((t) => t.id === selectedThreadId);
+    const backLabel =
+      mode === 'drafts'
+        ? 'Drafts'
+        : mode === 'snoozed'
+          ? 'Snoozed'
+          : activeLabelObj
+            ? activeLabelObj.name
+            : SPLIT_TITLE[split] || 'Inbox';
+
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+        <ThreadDetail
+          thread={selectedThread}
+          messages={selectedMessages}
+          accountEmail={accountEmail}
+          internalDomains={internalDomains}
+          undoSendSeconds={undoSendSeconds}
+          labels={labels}
+          onToggleThreadLabel={onToggleThreadLabel}
+          onCreateLabel={onCreateLabel}
+          loading={loadingDetail}
+          backLabel={backLabel}
+          onBack={onCloseThread}
+          positionIndex={currentIdx >= 0 ? currentIdx + 1 : null}
+          totalCount={threads.length}
+          onPrevThread={currentIdx > 0 ? () => onSelectThread(threads[currentIdx - 1].id) : undefined}
+          onNextThread={
+            currentIdx >= 0 && currentIdx < threads.length - 1
+              ? () => onSelectThread(threads[currentIdx + 1].id)
+              : undefined
+          }
+          onUpdateThread={onUpdateThread}
+          onMessagesUpdated={onMessagesUpdated}
+          onQueuedSend={onQueuedSend}
+          onArchive={onArchive}
+          onTrash={onTrash}
+          onSpam={onSpam}
+          onSnooze={onSnooze}
+          onToast={onToast}
+        />
+      </div>
+    );
+  }
+
+  // Stage 1 — Full-Width Superhuman / Linear Stream
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-      {/* Top Toolbar */}
-      <div
-        className="chrome-bar"
-        style={{
-          minHeight: 48,
-          padding: '8px 14px',
-          borderBottom: '1px solid var(--border-subtle)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 10,
-          flexWrap: 'wrap',
-        }}
-      >
+      {/* Slim Editorial Top Chrome */}
+      <div className="chrome-bar inbox-chrome">
         {mode === 'drafts' ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <h1 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>Drafts</h1>
-            <span className="pill pill-neutral">{threads.length} saved</span>
+            <span className="tabular-nums" style={{ fontSize: 12.5, color: 'var(--text-tertiary)' }}>
+              {threads.length}
+            </span>
           </div>
         ) : mode === 'snoozed' ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <h1 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>Snoozed</h1>
-            <span className="pill pill-purple">{threads.length} scheduled to return</span>
+            <span className="tabular-nums" style={{ fontSize: 12.5, color: 'var(--text-tertiary)' }}>
+              {threads.length}
+            </span>
           </div>
         ) : activeLabelObj ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Tag size={15} style={{ color: activeLabelObj.color }} />
+            <span style={{ width: 8, height: 8, borderRadius: 99, background: activeLabelObj.color, flexShrink: 0 }} />
             <h1 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>{activeLabelObj.name}</h1>
-            <span className="pill pill-neutral">{threads.length}</span>
-            <button type="button" className="btn btn-ghost btn-xs" onClick={onClearLabel}>
-              Back to Inbox
+            <span className="tabular-nums" style={{ fontSize: 12.5, color: 'var(--text-tertiary)' }}>
+              {threads.length}
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              style={{ height: 24, padding: '0 7px', color: 'var(--text-secondary)' }}
+              onClick={onClearLabel}
+              title="Clear label filter"
+            >
+              <X size={12} />
+              <span>Clear</span>
             </button>
           </div>
         ) : (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <div className="segment-control">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+            <nav className="inbox-tabs" aria-label="Inbox splits">
               {primarySplits.map((s) => (
                 <button
                   key={s.id}
-                  className={`segment-item ${split === s.id ? 'selected' : ''}`}
+                  type="button"
+                  className={`inbox-tab ${split === s.id ? 'active' : ''}`}
                   onClick={() => onSelectSplit(s.id)}
                 >
                   <span>{s.label}</span>
-                  {s.count !== undefined && s.count > 0 && (
-                    <span style={{ color: 'var(--text-tertiary)', fontWeight: 500 }}>{s.count}</span>
-                  )}
+                  {s.count !== undefined && s.count > 0 && <span className="inbox-tab-count">{s.count}</span>}
                 </button>
               ))}
-            </div>
+            </nav>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
-              {secondarySplits.map((s) => (
+            <span style={{ width: 1, height: 14, background: 'var(--border-default)', flexShrink: 0 }} />
+
+            {/* Secondary Folders Dropdown (Starred, Sent, Archived, Trash, Spam) */}
+            <div ref={foldersMenuRef} style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                style={{
+                  height: 26,
+                  padding: '0 8px',
+                  gap: 5,
+                  color: activeSecondaryFolder ? 'var(--text-primary)' : 'var(--text-tertiary)',
+                  background: activeSecondaryFolder ? 'var(--fill-hover)' : 'transparent',
+                  fontWeight: activeSecondaryFolder ? 600 : 500,
+                }}
+                onClick={() => setFoldersOpen((v) => !v)}
+              >
+                {activeSecondaryFolder ? (
+                  <>
+                    {activeSecondaryFolder.icon}
+                    <span>{activeSecondaryFolder.label}</span>
+                  </>
+                ) : (
+                  <span>Folders</span>
+                )}
+                <ChevronDown size={12} />
+              </button>
+
+              {activeSecondaryFolder && (
                 <button
-                  key={s.id}
-                  className="btn btn-ghost btn-xs"
-                  onClick={() => onSelectSplit(s.id)}
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 22, height: 22 }}
+                  onClick={() => onSelectSplit('all')}
+                  title="Return to All mail"
+                  aria-label="Return to All mail"
+                >
+                  <X size={12} />
+                </button>
+              )}
+
+              {foldersOpen && (
+                <div
+                  className="popover-menu"
                   style={{
-                    color: split === s.id ? 'var(--text-primary)' : 'var(--text-tertiary)',
-                    background: split === s.id ? 'var(--fill-hover)' : 'transparent',
-                    fontWeight: split === s.id ? 600 : 500,
+                    position: 'absolute',
+                    left: 0,
+                    top: 'calc(100% + 6px)',
+                    width: 176,
+                    zIndex: 80,
+                    transformOrigin: 'top left',
+                    padding: 5,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 2,
                   }}
                 >
-                  {s.label}
-                </button>
-              ))}
+                  {secondaryFolders.map((folder) => {
+                    const isSelected = split === folder.id;
+                    return (
+                      <button
+                        key={folder.id}
+                        type="button"
+                        onClick={() => {
+                          setFoldersOpen(false);
+                          onSelectSplit(folder.id);
+                        }}
+                        style={{
+                          width: '100%',
+                          height: 30,
+                          padding: '0 9px',
+                          borderRadius: 'var(--radius-8)',
+                          border: 'none',
+                          background: isSelected ? 'var(--fill-hover)' : 'transparent',
+                          color: isSelected ? 'var(--text-primary)' : 'var(--text-secondary)',
+                          fontWeight: isSelected ? 600 : 500,
+                          fontSize: 12.5,
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                        }}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                          {folder.icon}
+                          <span>{folder.label}</span>
+                        </span>
+                        {folder.count !== undefined && folder.count > 0 && (
+                          <span className="tabular-nums" style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                            {folder.count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         )}
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          {/* Search Input (supports from:, has:attachment, is:unread) */}
-          <div style={{ position: 'relative', width: 210 }}>
+        {/* Right Controls — Quiet Filter, Toggles, Contextual Bulk Archive & Sync */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0, flexWrap: 'wrap' }}>
+          <div className={`inbox-filter-wrap ${searchQuery ? 'has-value' : ''}`}>
             <Search
-              size={14}
+              size={13}
               style={{
                 position: 'absolute',
-                left: 10,
+                left: 9,
                 top: '50%',
                 transform: 'translateY(-50%)',
                 color: 'var(--icon-secondary)',
@@ -276,18 +525,20 @@ export const InboxView: React.FC<Props> = ({
             />
             <input
               className="input input-search"
-              placeholder="Search mail or from:…"
-              title="Tip: supports from:, has:attachment, is:unread, is:starred"
+              style={{ height: 28, paddingLeft: 28, paddingRight: searchQuery ? 24 : 8, fontSize: 12.5 }}
+              placeholder="Filter…"
+              title="Filter by keyword, from:, has:attachment, is:unread"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
             />
             {searchQuery && (
               <button
+                type="button"
                 onClick={() => onSearchChange('')}
-                aria-label="Clear search"
+                aria-label="Clear filter"
                 style={{
                   position: 'absolute',
-                  right: 6,
+                  right: 5,
                   top: '50%',
                   transform: 'translateY(-50%)',
                   background: 'transparent',
@@ -298,55 +549,70 @@ export const InboxView: React.FC<Props> = ({
                   padding: 2,
                 }}
               >
-                <X size={13} />
+                <X size={12} />
               </button>
             )}
           </div>
 
           <button
             type="button"
-            className={`chip-btn ${filterHasAttachment ? 'emphasis' : ''}`}
-            onClick={onToggleHasAttachment}
-            title="Filter emails with attachments"
-          >
-            <Paperclip size={11} />
-          </button>
-
-          <button
-            type="button"
-            className={`chip-btn ${filterUnreadOnly ? 'emphasis' : ''}`}
+            className={filterUnreadOnly ? 'chip-btn emphasis' : 'btn btn-ghost btn-xs'}
+            style={{ height: 28, padding: '0 8px', fontSize: 12 }}
             onClick={onToggleUnreadOnly}
-            title="Filter unread emails only"
+            title="Show unread emails only"
           >
             Unread
           </button>
 
+          <button
+            type="button"
+            className={`icon-btn ${filterHasAttachment ? 'active' : ''}`}
+            style={{ width: 28, height: 28 }}
+            onClick={onToggleHasAttachment}
+            title="Filter emails with attachments"
+            aria-label="Filter emails with attachments"
+          >
+            <Paperclip size={13.5} />
+          </button>
+
           {mode === 'inbox' && (split === 'digest' || split === 'fyi') && threads.length > 0 && (
             <button
-              className="btn btn-secondary btn-sm"
+              type="button"
+              className="btn btn-secondary btn-xs"
+              style={{ height: 28, padding: '0 10px' }}
               onClick={() => onBulkArchive(threads.map((t) => t.id))}
               disabled={archivingBulk}
             >
-              {archivingBulk ? <RefreshCw size={13} className="spin" /> : <Archive size={13} />}
+              {archivingBulk ? <RefreshCw size={12} className="spin" /> : <Archive size={12} />}
               <span>{archivingBulk ? 'Archiving…' : `Archive all (${threads.length})`}</span>
             </button>
           )}
 
-          <button className="btn btn-outline btn-sm" onClick={onSync} disabled={syncing} title="Fetch new emails">
-            <RefreshCw size={13} className={syncing ? 'spin' : ''} />
-            <span>{syncing ? 'Syncing…' : 'Sync'}</span>
-          </button>
-
-          {counts.untriaged > 0 && (
+          {(counts.untriaged > 0 || isOrganizing) && (
             <button
-              className="btn btn-outline btn-sm"
+              type="button"
+              className="btn btn-secondary btn-xs"
+              style={{ height: 28, padding: '0 10px' }}
               onClick={() => onRunOrganize(false)}
               disabled={isOrganizing}
+              title="Categorize untriaged emails locally"
             >
-              <Layers size={13} style={{ color: 'var(--icon-primary)' }} />
+              <Layers size={12.5} />
               <span>{isOrganizing ? 'Organizing…' : `Organize (${counts.untriaged})`}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            className="btn btn-ghost btn-xs"
+            style={{ height: 28, padding: '0 8px', color: 'var(--text-secondary)' }}
+            onClick={onSync}
+            disabled={syncing}
+            title="Sync mailbox"
+          >
+            <RefreshCw size={13} className={syncing ? 'spin' : ''} />
+            <span>{syncing ? 'Syncing…' : 'Sync'}</span>
+          </button>
         </div>
       </div>
 
@@ -354,7 +620,7 @@ export const InboxView: React.FC<Props> = ({
       {checkedIds.size > 0 && (
         <div
           style={{
-            padding: '8px 16px',
+            padding: '7px 18px',
             background: 'var(--fill-bg)',
             borderBottom: '1px solid var(--border-subtle)',
             display: 'flex',
@@ -362,6 +628,7 @@ export const InboxView: React.FC<Props> = ({
             justifyContent: 'space-between',
             gap: 10,
             flexWrap: 'wrap',
+            flexShrink: 0,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -406,120 +673,122 @@ export const InboxView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Master-Detail Split */}
-      <div className="split-pane">
-        {/* Thread list column */}
-        <div className={`thread-list-col ${checkedIds.size > 0 ? 'thread-list-selecting' : ''}`}>
-          <div style={{ flex: 1, overflowY: 'auto', padding: '6px 0' }}>
-            {loadingThreads && (!threadsReady || threads.length === 0) ? (
-              <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 14 }}>
-                {[0, 1, 2, 3, 4].map((i) => (
-                  <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingBottom: 12, borderBottom: '1px solid var(--border-subtle)' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                      <div className="tiiny-skeleton" style={{ height: 13, width: '42%' }} />
-                      <div className="tiiny-skeleton" style={{ height: 11, width: '18%' }} />
-                    </div>
-                    <div className="tiiny-skeleton" style={{ height: 13, width: '78%' }} />
-                    <div className="tiiny-skeleton" style={{ height: 11, width: '92%' }} />
-                  </div>
-                ))}
-              </div>
-            ) : !threadsReady ? null : threads.length === 0 ? (
+      {/* Full-Width High-Density Stream */}
+      <div
+        ref={listContainerRef}
+        className={`inbox-list-scroll ${checkedIds.size > 0 ? 'inbox-list-selecting' : ''}`}
+      >
+        {loadingThreads && (!threadsReady || threads.length === 0) ? (
+          <div style={{ padding: '12px 20px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
               <div
+                key={i}
                 style={{
-                  padding: '52px 24px',
-                  textAlign: 'center',
-                  color: 'var(--text-tertiary)',
-                  display: 'flex',
-                  flexDirection: 'column',
+                  display: 'grid',
+                  gridTemplateColumns: '160px 1fr 64px',
                   alignItems: 'center',
-                  gap: 10,
+                  gap: 16,
+                  height: 36,
+                  borderBottom: '1px solid var(--border-subtle)',
                 }}
               >
-                {!searchQuery && !filterHasAttachment && !filterUnreadOnly && mode === 'inbox' && (
-                  <div
-                    style={{
-                      width: 38,
-                      height: 38,
-                      borderRadius: 99,
-                      background: 'var(--green-10)',
-                      color: 'var(--state-success)',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
-                  >
-                    <Check size={18} strokeWidth={2.5} />
-                  </div>
-                )}
-                <div style={{ font: 'var(--Title2-Emphasized)', color: 'var(--text-primary)' }}>
-                  {searchQuery || filterHasAttachment || filterUnreadOnly
-                    ? 'No matching emails'
-                    : mode === 'drafts'
-                      ? 'No drafts waiting'
-                      : mode === 'snoozed'
-                        ? 'No snoozed emails'
-                        : split === 'all'
-                          ? 'Inbox Zero'
-                          : `All clear in ${split === 'fyi' ? 'FYI' : split.charAt(0).toUpperCase() + split.slice(1)}`}
-                </div>
-                <div style={{ font: 'var(--Label-regular)', maxWidth: 260, lineHeight: '18px' }}>
-                  {searchQuery
-                    ? 'Try a different keyword or press ⌘K to search & ask AI.'
-                    : 'Nothing left to triage here. Enjoy the quiet.'}
-                </div>
-                {!searchQuery && !filterHasAttachment && !filterUnreadOnly && mode === 'inbox' && (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 6, marginTop: 4 }}>
-                    {(
-                      [
-                        { id: 'priority' as InboxSplit, label: 'Priority', count: counts.priority },
-                        { id: 'waiting' as InboxSplit, label: 'Waiting', count: counts.waiting },
-                        { id: 'fyi' as InboxSplit, label: 'FYI', count: counts.fyi },
-                        { id: 'digest' as InboxSplit, label: 'Digests', count: counts.digest },
-                        { id: 'all' as InboxSplit, label: 'All', count: counts.all },
-                      ] as const
-                    )
-                      .filter((s) => s.id !== split && s.count > 0)
-                      .slice(0, 3)
-                      .map((s) => (
-                        <button
-                          key={s.id}
-                          type="button"
-                          className="chip-btn"
-                          style={{ height: 26, fontSize: 11.5 }}
-                          onClick={() => onSelectSplit(s.id)}
-                        >
-                          <span>
-                            Jump to {s.label} ({s.count})
-                          </span>
-                        </button>
-                      ))}
-                  </div>
-                )}
+                <div className="tiiny-skeleton" style={{ height: 12, width: '72%' }} />
+                <div className="tiiny-skeleton" style={{ height: 12, width: `${86 - (i % 3) * 11}%` }} />
+                <div className="tiiny-skeleton" style={{ height: 11, width: 48, justifySelf: 'end' }} />
               </div>
-            ) : (
-              threads.map((t) => {
-                const isSelected = t.id === selectedThreadId;
+            ))}
+          </div>
+        ) : !threadsReady ? null : threads.length === 0 ? (
+          <div
+            style={{
+              padding: '72px 24px',
+              textAlign: 'center',
+              color: 'var(--text-tertiary)',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 10,
+            }}
+          >
+            {!searchQuery && !filterHasAttachment && !filterUnreadOnly && mode === 'inbox' && (
+              <div
+                style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 99,
+                  background: 'var(--fill-bg)',
+                  border: '1px solid var(--border-default)',
+                  color: 'var(--text-secondary)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Check size={16} strokeWidth={2.2} />
+              </div>
+            )}
+            <div style={{ font: 'var(--Title1-Emphasized)', color: 'var(--text-primary)' }}>
+              {searchQuery || filterHasAttachment || filterUnreadOnly
+                ? 'No matching conversations'
+                : mode === 'drafts'
+                  ? 'No drafts saved'
+                  : mode === 'snoozed'
+                    ? 'Nothing snoozed'
+                    : split === 'all'
+                      ? 'Inbox Zero'
+                      : `All clear in ${SPLIT_TITLE[split]}`}
+            </div>
+            <div style={{ font: 'var(--Body2)', color: 'var(--text-tertiary)', maxWidth: 320 }}>
+              {searchQuery
+                ? 'Try another keyword or press ⌘K to search across everything.'
+                : 'Nothing left waiting for you here.'}
+            </div>
+            {!searchQuery && !filterHasAttachment && !filterUnreadOnly && mode === 'inbox' && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 6, marginTop: 6 }}>
+                {primarySplits
+                  .filter((s) => s.id !== split && (s.count || 0) > 0)
+                  .slice(0, 3)
+                  .map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      className="chip-btn"
+                      style={{ height: 26, fontSize: 12 }}
+                      onClick={() => onSelectSplit(s.id)}
+                    >
+                      <span>
+                        {s.label} ({s.count})
+                      </span>
+                    </button>
+                  ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          groupedThreads.map((group) => (
+            <section key={group.label}>
+              <div className="inbox-group-header">
+                <span>{group.label}</span>
+                <span className="tabular-nums">{group.items.length}</span>
+              </div>
+
+              {group.items.map((t) => {
+                const isFocused = t.id === focusedThreadId;
                 const isChecked = checkedIds.has(t.id);
                 const primarySender =
                   t.participants.find((p) => p.email.toLowerCase() !== accountEmail.toLowerCase()) ||
                   t.participants[0];
                 const senderLabel = primarySender?.name || primarySender?.email || 'Unknown';
-                const hasPills = Boolean(
-                  (mode === 'inbox' && split === 'all') ||
-                    !t.aiTriaged ||
-                    t.otpCode ||
-                    t.labels.length > 0 ||
-                    t.aiDraft ||
-                    (t.aiSuggestedEvent && !t.aiSuggestedEvent.createdEventId) ||
-                    t.aiUrgency === 'high' ||
-                    t.aiDates.length > 0 ||
-                    t.snoozedUntil
-                );
+                const preview = cleanInlinePreview(t);
+
                 return (
                   <div
                     key={t.id}
-                    className={`thread-row ${isSelected ? 'selected' : ''} ${isChecked ? 'checked' : ''}`}
+                    data-thread-id={t.id}
+                    className={`inbox-flow-row ${isFocused ? 'focused' : ''} ${isChecked ? 'checked' : ''}`}
+                    onMouseEnter={() => {
+                      if (focusedThreadId !== t.id) onFocusThread(t.id);
+                    }}
                     onClick={() => onSelectThread(t.id)}
                     role="button"
                     tabIndex={0}
@@ -530,266 +799,355 @@ export const InboxView: React.FC<Props> = ({
                       }
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                        {/* Clean left gutter: unread dot at rest, checkbox revealed on hover or multi-select */}
-                        <div
+                    {/* Left Gutter: Unread dot / Checkbox + Star */}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div
+                        style={{
+                          position: 'relative',
+                          width: 16,
+                          height: 16,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          flexShrink: 0,
+                        }}
+                      >
+                        {t.isUnread && !isChecked && (
+                          <span
+                            className="row-unread-dot"
+                            style={{
+                              width: 6.5,
+                              height: 6.5,
+                              borderRadius: 99,
+                              background: 'var(--blue)',
+                              transition: 'opacity 100ms ease',
+                            }}
+                          />
+                        )}
+                        <button
+                          type="button"
+                          className="row-checkbox"
+                          onClick={(e) => toggleChecked(t.id, e)}
+                          aria-label="Select conversation"
                           style={{
-                            position: 'relative',
-                            width: 15,
-                            height: 15,
-                            flexShrink: 0,
+                            position: 'absolute',
+                            inset: 0,
+                            width: 16,
+                            height: 16,
+                            borderRadius: 'var(--radius-4)',
+                            border: isChecked ? 'none' : '1px solid var(--border-default)',
+                            background: isChecked ? 'var(--fill-control-selected)' : 'var(--fill-control-surface)',
+                            color: 'var(--icon-primary-inverse)',
                             display: 'inline-flex',
                             alignItems: 'center',
                             justifyContent: 'center',
+                            cursor: 'pointer',
+                            padding: 0,
                           }}
                         >
-                          {t.isUnread && !isChecked && (
-                            <span
-                              style={{
-                                width: 6.5,
-                                height: 6.5,
-                                borderRadius: 99,
-                                background: 'var(--state-info)',
-                              }}
-                            />
-                          )}
-                          <button
-                            type="button"
-                            className="thread-checkbox"
-                            onClick={(e) => toggleChecked(t.id, e)}
-                            aria-label="Select conversation"
+                          {isChecked && <Check size={10.5} strokeWidth={2.6} />}
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        className={`row-star-btn ${t.isStarred ? 'starred' : ''}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleStar(t.id);
+                        }}
+                        title={t.isStarred ? 'Unstar (S)' : 'Star (S)'}
+                        aria-label={t.isStarred ? 'Unstar' : 'Star'}
+                        style={{
+                          width: 20,
+                          height: 20,
+                          border: 'none',
+                          background: 'transparent',
+                          padding: 0,
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          color: t.isStarred ? 'var(--state-warning)' : 'var(--icon-arrow)',
+                        }}
+                      >
+                        <Star
+                          size={13.5}
+                          fill={t.isStarred ? 'var(--state-warning)' : 'none'}
+                          color={t.isStarred ? 'var(--state-warning)' : 'currentColor'}
+                        />
+                      </button>
+                    </div>
+
+                    {/* Sender Column */}
+                    <div
+                      className="inbox-row-sender-cell"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        minWidth: 0,
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontSize: 13.5,
+                          lineHeight: '19px',
+                          letterSpacing: '-0.01em',
+                          fontWeight: t.isUnread ? 610 : 450,
+                          color: t.isUnread ? 'var(--text-primary)' : 'var(--text-secondary)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {senderLabel}
+                      </span>
+                      {t.messageCount > 1 && (
+                        <span
+                          className="tabular-nums"
+                          style={{
+                            fontSize: 11.5,
+                            color: 'var(--text-tertiary)',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {t.messageCount}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Subject + Inline Human Preview + Minimal Actionable Micro-badges */}
+                    <div
+                      className="inbox-row-body-cell"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                    >
+                      <div
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          fontSize: 13.5,
+                          lineHeight: '19px',
+                        }}
+                      >
+                        {(t.aiDraft || mode === 'drafts') && (
+                          <span
                             style={{
-                              position: 'absolute',
-                              inset: 0,
-                              width: 15,
-                              height: 15,
-                              borderRadius: 'var(--radius-4)',
-                              border: isChecked ? 'none' : '1px solid var(--border-default)',
-                              background: isChecked ? 'var(--fill-control-selected)' : 'var(--fill-control-surface)',
-                              color: 'var(--icon-primary-inverse)',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              cursor: 'pointer',
-                              padding: 0,
+                              color: 'var(--state-warning)',
+                              fontWeight: 560,
+                              marginRight: 7,
+                              fontSize: 12.5,
                             }}
                           >
-                            {isChecked && <Check size={10} strokeWidth={2.6} />}
-                          </button>
-                        </div>
+                            Draft
+                          </span>
+                        )}
                         <span
                           style={{
-                            fontSize: 13,
-                            lineHeight: '18px',
-                            letterSpacing: '-0.01em',
-                            fontWeight: t.isUnread ? 620 : 500,
-                            color: 'var(--text-primary)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
+                            fontWeight: t.isUnread ? 600 : 450,
+                            color: t.isUnread ? 'var(--text-primary)' : 'var(--text-secondary)',
+                            letterSpacing: '-0.008em',
+                          }}
+                        >
+                          {t.subject || '(No subject)'}
+                        </span>
+                        {preview && (
+                          <span
+                            style={{
+                              color: 'var(--text-tertiary)',
+                              fontWeight: 400,
+                            }}
+                          >
+                            {' — '}
+                            {preview}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Only high-utility inline chips: 2FA copy button & user custom labels */}
+                      {(t.otpCode || t.labels.length > 0 || t.snoozedUntil) && (
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                          {t.otpCode && (
+                            <button
+                              type="button"
+                              onClick={(e) => handleCopyOtp(t.id, t.otpCode!, e)}
+                              className="chip-btn emphasis"
+                              style={{
+                                height: 21,
+                                fontSize: 11,
+                                padding: '0 7px',
+                                gap: 4,
+                                fontFamily: 'var(--font-family-code)',
+                              }}
+                              title="One-click copy verification code"
+                            >
+                              {copiedOtpId === t.id ? <Check size={10} /> : <Copy size={10} />}
+                              <span>{copiedOtpId === t.id ? 'Copied' : t.otpCode}</span>
+                            </button>
+                          )}
+
+                          {t.labels.slice(0, 2).map((lbl) => (
+                            <span
+                              key={lbl.id}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                height: 19,
+                                padding: '0 6px',
+                                borderRadius: 'var(--radius-6)',
+                                border: '1px solid var(--border-subtle)',
+                                background: 'var(--fill-bg)',
+                                fontSize: 11,
+                                fontWeight: 500,
+                                color: 'var(--text-secondary)',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              <span style={{ width: 6, height: 6, borderRadius: 99, background: lbl.color }} />
+                              <span>{lbl.name}</span>
+                            </span>
+                          ))}
+
+                          {t.snoozedUntil && (
+                            <span
+                              className="tabular-nums"
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 3,
+                                fontSize: 11.5,
+                                color: 'var(--state-warning)',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              <Clock size={11} />
+                              <span>{formatShortTime(t.snoozedUntil)}</span>
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Right Column: Quiet glyphs + Time at rest, 4 Superhuman triage icons on hover */}
+                    <div
+                      className="inbox-row-right-cell"
+                      style={{
+                        position: 'relative',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'flex-end',
+                        minWidth: 108,
+                        height: 24,
+                      }}
+                    >
+                      <div
+                        className="row-rest-time"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          transition: 'opacity 100ms ease',
+                        }}
+                      >
+                        {t.hasCalendarInvite && <Calendar size={12.5} style={{ color: 'var(--text-tertiary)' }} />}
+                        {t.hasAttachments && <Paperclip size={12.5} style={{ color: 'var(--text-tertiary)' }} />}
+                        <span
+                          className="tabular-nums"
+                          style={{
+                            fontSize: 12,
+                            fontWeight: t.isUnread ? 560 : 420,
+                            color: t.isUnread ? 'var(--text-primary)' : 'var(--text-tertiary)',
                             whiteSpace: 'nowrap',
                           }}
                         >
-                          {senderLabel}
+                          {formatShortTime(t.lastMessageAt)}
                         </span>
-                        {t.messageCount > 1 && (
-                          <span
-                            className="tabular-nums"
-                            style={{
-                              fontSize: 11,
-                              color: 'var(--text-tertiary)',
-                              background: 'var(--fill-hover)',
-                              padding: '0 4.5px',
-                              borderRadius: 4,
-                              lineHeight: '16px',
-                            }}
-                          >
-                            {t.messageCount}
-                          </span>
-                        )}
                       </div>
-                      <div style={{ position: 'relative', display: 'flex', alignItems: 'center', flexShrink: 0 }}>
-                        <div className="thread-row-time" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                          {t.hasCalendarInvite && <Calendar size={11.5} style={{ color: 'var(--state-info)' }} />}
-                          {t.hasAttachments && <Paperclip size={11.5} style={{ color: 'var(--icon-secondary)' }} />}
-                          {t.isStarred && <Star size={11.5} fill="var(--state-warning)" color="var(--state-warning)" />}
-                          <span
-                            className="tabular-nums"
-                            style={{ font: 'var(--Label-regular)', fontSize: 11.5, color: 'var(--text-tertiary)' }}
-                          >
-                            {formatShortTime(t.lastMessageAt)}
-                          </span>
-                        </div>
-                        {/* Hover-reveal instant triage actions */}
-                        <div
-                          className="thread-quick-actions"
-                          style={{
-                            position: 'absolute',
-                            right: 0,
-                            top: '50%',
-                            transform: 'translateY(-50%)',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 2,
+
+                      <div
+                        className="row-hover-actions"
+                        style={{
+                          position: 'absolute',
+                          right: 0,
+                          top: '50%',
+                          transform: 'translateY(-50%)',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 2,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: 26, height: 26 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onArchive(t.id);
                           }}
+                          title={t.isArchived ? 'Move to inbox' : 'Archive (E)'}
+                          aria-label="Archive"
                         >
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            style={{ width: 24, height: 24 }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onArchive(t.id);
-                            }}
-                            title={t.isArchived ? 'Move to inbox' : 'Archive (E)'}
-                            aria-label="Archive"
-                          >
-                            <Archive size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            style={{ width: 24, height: 24 }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onTrash(t.id);
-                            }}
-                            title="Trash (#)"
-                            aria-label="Trash"
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
+                          <Archive size={13.5} />
+                        </button>
+
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: 26, height: 26 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSnooze(t.id, tomorrowMorningIso());
+                          }}
+                          title="Snooze until tomorrow 9:00 AM"
+                          aria-label="Snooze until tomorrow"
+                        >
+                          <Clock size={13.5} />
+                        </button>
+
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: 26, height: 26 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleUnread(t.id);
+                          }}
+                          title={t.isUnread ? 'Mark read (U)' : 'Mark unread (U)'}
+                          aria-label={t.isUnread ? 'Mark read' : 'Mark unread'}
+                        >
+                          {t.isUnread ? <MailOpen size={13.5} /> : <Mail size={13.5} />}
+                        </button>
+
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: 26, height: 26 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onTrash(t.id);
+                          }}
+                          title="Move to Trash (#)"
+                          aria-label="Move to Trash"
+                        >
+                          <Trash2 size={13.5} />
+                        </button>
                       </div>
                     </div>
-
-                    <div
-                      style={{
-                        fontSize: 12.5,
-                        lineHeight: '17px',
-                        fontWeight: t.isUnread ? 540 : 420,
-                        color: t.isUnread ? 'var(--text-primary)' : 'var(--text-secondary)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                        paddingLeft: 22,
-                      }}
-                    >
-                      {t.subject}
-                    </div>
-
-                    <div
-                      style={{
-                        fontSize: 12,
-                        lineHeight: '16.5px',
-                        color: 'var(--text-tertiary)',
-                        display: '-webkit-box',
-                        WebkitLineClamp: hasPills ? 1 : 2,
-                        WebkitBoxOrient: 'vertical',
-                        overflow: 'hidden',
-                        paddingLeft: 22,
-                      }}
-                    >
-                      {stripMarkdown(t.aiSummary || t.snippet)}
-                    </div>
-
-                    {hasPills && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 3, paddingLeft: 22, flexWrap: 'wrap' }}>
-                        {t.otpCode && (
-                          <button
-                            type="button"
-                            onClick={(e) => handleCopyOtp(t.id, t.otpCode!, e)}
-                            className="chip-btn emphasis"
-                            style={{ height: 20, fontSize: 11, padding: '0 8px', gap: 4, fontFamily: 'var(--font-family-code)' }}
-                            title="One-click copy 2FA code"
-                          >
-                            {copiedOtpId === t.id ? <Check size={10} /> : <Copy size={10} />}
-                            <span>{copiedOtpId === t.id ? `Copied ${t.otpCode}` : `Copy ${t.otpCode}`}</span>
-                          </button>
-                        )}
-                        {!t.aiTriaged ? (
-                          <span className="pill pill-neutral" style={{ height: 18, fontSize: 11 }}>
-                            New
-                          </span>
-                        ) : (
-                          mode === 'inbox' &&
-                          split === 'all' &&
-                          categoryBadgeMap[t.aiCategory] && (
-                            <span
-                              className={`pill ${categoryBadgeMap[t.aiCategory].cls}`}
-                              style={{ height: 18, fontSize: 11 }}
-                            >
-                              {categoryBadgeMap[t.aiCategory].label}
-                            </span>
-                          )
-                        )}
-                        {t.labels.map((lbl) => (
-                          <span
-                            key={lbl.id}
-                            className="pill pill-neutral"
-                            style={{ height: 18, fontSize: 11, gap: 4 }}
-                          >
-                            <span style={{ width: 6, height: 6, borderRadius: 99, background: lbl.color }} />
-                            <span>{lbl.name}</span>
-                          </span>
-                        ))}
-                        {t.aiDraft && (
-                          <span className="pill pill-green" style={{ height: 18, fontSize: 11 }}>
-                            <FileEdit size={10} />
-                            Draft ready
-                          </span>
-                        )}
-                        {t.aiSuggestedEvent && !t.aiSuggestedEvent.createdEventId && (
-                          <span className="pill pill-blue" style={{ height: 18, fontSize: 11 }}>
-                            <Calendar size={10} />
-                            Instant event
-                          </span>
-                        )}
-                        {t.snoozedUntil && (
-                          <span className="pill pill-purple" style={{ height: 18, fontSize: 11 }}>
-                            <Clock size={10} />
-                            {formatShortTime(t.snoozedUntil)}
-                          </span>
-                        )}
-                        {t.aiUrgency === 'high' && (
-                          <span className="pill pill-orange" style={{ height: 18, fontSize: 11 }}>
-                            Urgent
-                          </span>
-                        )}
-                        {t.aiDates[0] && (
-                          <span className="pill pill-blue" style={{ height: 18, fontSize: 11 }}>
-                            {t.aiDates[0].date}
-                          </span>
-                        )}
-                      </div>
-                    )}
                   </div>
                 );
-              })
-            )}
-          </div>
-        </div>
-
-        {/* Thread Reader Column */}
-        <ThreadDetail
-          thread={selectedThread}
-          messages={selectedMessages}
-          accountEmail={accountEmail}
-          internalDomains={internalDomains}
-          undoSendSeconds={undoSendSeconds}
-          labels={labels}
-          onToggleThreadLabel={onToggleThreadLabel}
-          onCreateLabel={onCreateLabel}
-          loading={loadingDetail}
-          onUpdateThread={onUpdateThread}
-          onMessagesUpdated={onMessagesUpdated}
-          onQueuedSend={onQueuedSend}
-          onArchive={onArchive}
-          onTrash={onTrash}
-          onSpam={onSpam}
-          onSnooze={onSnooze}
-          onToast={onToast}
-        />
+              })}
+            </section>
+          ))
+        )}
       </div>
     </div>
   );

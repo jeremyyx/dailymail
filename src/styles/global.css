@@ -771,89 +771,251 @@ select:focus-visible,
   animation: shimmer 1.2s ease-in-out infinite;
 }
 
-/* Thread list & reading layout */
-.split-pane {
+/* Full-Width Superhuman / Linear Inbox Flow */
+.inbox-chrome {
+  height: 46px;
+  min-height: 46px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--border-subtle);
   display: flex;
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.thread-list-col {
-  width: 356px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   flex-shrink: 0;
-  border-right: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  background: var(--fill-app);
-}
-
-@media (max-width: 1120px) {
-  .thread-list-col {
-    width: 300px;
-  }
-}
-
-@media (max-width: 900px) {
-  .sidebar:not(.collapsed) {
-    width: 196px;
-  }
-  .thread-list-col {
-    width: 248px;
-  }
-}
-
-/* Inset Apple Mail / Linear-grade Thread Row */
-.thread-row {
   position: relative;
-  margin: 2px 8px;
-  padding: 10px 11px;
-  border-radius: var(--radius-10);
-  border: 1px solid transparent;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
+  z-index: 15;
+}
+
+.inbox-tabs {
+  display: inline-flex;
+  align-items: stretch;
+  height: 46px;
+  gap: 16px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.inbox-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.inbox-tab {
+  position: relative;
+  height: 46px;
+  padding: 0 2px;
+  border: none;
   background: transparent;
-  transition: background 110ms ease, border-color 110ms ease;
+  color: var(--text-secondary);
+  font: var(--Title3-regular);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: color 130ms ease;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .thread-row:hover {
+  .inbox-tab:hover {
+    color: var(--text-primary);
+  }
+}
+
+.inbox-tab.active {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.inbox-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--text-primary);
+}
+
+.inbox-tab-count {
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+}
+
+.inbox-tab.active .inbox-tab-count {
+  color: var(--text-secondary);
+}
+
+.inbox-filter-wrap {
+  position: relative;
+  width: 158px;
+  transition: width 180ms var(--ease-out);
+}
+
+.inbox-filter-wrap:focus-within,
+.inbox-filter-wrap.has-value {
+  width: 224px;
+}
+
+.inbox-list-scroll {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--fill-app);
+  padding: 4px 0 36px 0;
+}
+
+.inbox-group-header {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 20px 6px 20px;
+  background: var(--fill-chrome);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  font-size: 11.5px;
+  font-weight: 560;
+  letter-spacing: -0.005em;
+  color: var(--text-tertiary);
+  user-select: none;
+}
+
+.inbox-flow-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 44px 186px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 41px;
+  padding: 7px 18px 7px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  cursor: pointer;
+  background: transparent;
+  transition: background-color 90ms ease;
+  user-select: none;
+}
+
+.inbox-flow-row::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: transparent;
+  transition: background-color 90ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .inbox-flow-row:hover {
     background: var(--fill-bg);
   }
 }
 
-.thread-row.selected {
+.inbox-flow-row.focused {
   background: var(--fill-bg);
-  border-color: var(--border-default);
-  box-shadow: var(--shadow-list-selected);
 }
 
-/* Hover-reveal quick actions & subtle checkbox gutter on thread rows */
-.thread-row .thread-checkbox {
-  opacity: 0;
-  transition: opacity 110ms ease;
+.inbox-flow-row.focused::before {
+  background: var(--blue);
 }
-.thread-row:hover .thread-checkbox,
-.thread-row.checked .thread-checkbox,
-.thread-list-selecting .thread-row .thread-checkbox {
+
+.inbox-flow-row.checked {
+  background: var(--blue-05);
+}
+
+/* Gutter: unread dot swaps cleanly to checkbox on hover/select; unstarred star reveals on hover */
+.inbox-flow-row .row-checkbox {
+  opacity: 0;
+  transition: opacity 100ms ease;
+}
+
+.inbox-flow-row:hover .row-checkbox,
+.inbox-flow-row.checked .row-checkbox,
+.inbox-list-selecting .inbox-flow-row .row-checkbox {
   opacity: 1;
 }
 
-.thread-row .thread-quick-actions {
+.inbox-flow-row:hover .row-unread-dot,
+.inbox-flow-row.checked .row-unread-dot,
+.inbox-list-selecting .inbox-flow-row .row-unread-dot {
+  opacity: 0;
+}
+
+.inbox-flow-row .row-star-btn {
+  opacity: 0;
+  transition: opacity 100ms ease, transform 120ms var(--ease-out);
+}
+
+.inbox-flow-row .row-star-btn.starred,
+.inbox-flow-row:hover .row-star-btn,
+.inbox-flow-row.focused .row-star-btn {
+  opacity: 1;
+}
+
+.inbox-flow-row .row-hover-actions {
   opacity: 0;
   pointer-events: none;
-  transition: opacity 110ms ease;
+  transition: opacity 100ms ease;
 }
+
 @media (hover: hover) and (pointer: fine) {
-  .thread-row:hover .thread-quick-actions {
+  .inbox-flow-row:hover .row-hover-actions {
     opacity: 1;
     pointer-events: auto;
   }
-  .thread-row:hover .thread-row-time {
+  .inbox-flow-row:hover .row-rest-time {
     opacity: 0;
+  }
+}
+
+@media (max-width: 960px) {
+  .inbox-chrome {
+    height: auto;
+    min-height: 44px;
+    padding: 6px 14px;
+    flex-wrap: wrap;
+  }
+  .inbox-tabs {
+    height: 36px;
+    gap: 12px;
+  }
+  .inbox-tab {
+    height: 36px;
+  }
+  .inbox-flow-row {
+    grid-template-columns: 40px 144px minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: 7px 14px 7px 10px;
+  }
+}
+
+@media (max-width: 720px) {
+  .inbox-filter-wrap,
+  .inbox-filter-wrap:focus-within {
+    width: 140px;
+  }
+  .inbox-flow-row {
+    grid-template-columns: 38px minmax(0, 1fr) auto;
+    row-gap: 2px;
+    padding: 9px 12px 9px 10px;
+  }
+  .inbox-row-sender-cell {
+    grid-column: 2 / 3;
+  }
+  .inbox-row-right-cell {
+    grid-column: 3 / 4;
+    grid-row: 1 / 2;
+  }
+  .inbox-row-body-cell {
+    grid-column: 2 / 4;
   }
 }
 
@@ -1010,7 +1172,8 @@ select:focus-visible,
 @media (prefers-reduced-transparency: reduce) {
   .modal-panel,
   .popover-menu,
-  .chrome-bar {
+  .chrome-bar,
+  .inbox-group-header {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     background: var(--fill-app) !important;

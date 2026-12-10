@@ -11,14 +11,15 @@ const GROUPS: Array<{ title: string; items: Array<{ keys: string[]; label: strin
     title: 'Command & Navigation',
     items: [
       { keys: ['⌘', 'K'], label: 'Command Palette & Ask AI (Tab to switch)' },
-      { keys: ['J', 'K'], label: 'Next / previous conversation (0ms cached)' },
-      { keys: ['G', 'I'], label: 'Go to Inbox' },
+      { keys: ['J', 'K'], label: 'Move cursor / step next & previous conversation' },
+      { keys: ['↵'], label: 'Open focused conversation (or O)' },
+      { keys: ['Esc'], label: 'Return to inbox stream, or close modal/popover' },
+      { keys: ['G', 'I'], label: 'Go to Inbox stream' },
       { keys: ['G', 'T'], label: 'Go to Today briefing' },
       { keys: ['G', 'X'], label: 'Go to Expenses & Invoices' },
       { keys: ['G', 'D'], label: 'Go to Drafts' },
       { keys: ['G', 'S'], label: 'Go to Snoozed' },
       { keys: ['?'], label: 'Show / hide keyboard shortcuts' },
-      { keys: ['Esc'], label: 'Close palette, modal, or popover' },
     ],
   },
   {
