@@ -625,17 +625,17 @@ app.get('/api/oauth/:provider/callback', async (req, res) => {
   }
 });
 
-// Organize inbox
+// Organize inbox (explicit user click runs interactively; automatic background syncs default to proactive priority=2)
 app.post('/api/accounts/:id/organize', (req, res) => {
   const { id } = req.params;
   const forceAll = Boolean(req.body?.forceAll);
   if (id === 'all') {
     const accs = db.prepare('SELECT id FROM accounts WHERE is_active = 1').all() as Array<{ id: string }>;
-    for (const a of accs) void organizeAccountThreads(a.id, forceAll);
+    for (const a of accs) void organizeAccountThreads(a.id, forceAll, { proactive: false });
     res.json({ status: accs[0] ? getOrganizeJobState(accs[0].id) : { accountId: 'all', running: false, total: 0, completed: 0, currentSubject: '' } });
     return;
   }
-  void organizeAccountThreads(id, forceAll);
+  void organizeAccountThreads(id, forceAll, { proactive: false });
   res.json({ status: getOrganizeJobState(id) });
 });
 

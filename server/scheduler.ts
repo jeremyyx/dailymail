@@ -1,9 +1,10 @@
 import { db, safeJsonParse, type AccountRow, type ProfileRow, type ScheduledSendRow } from './db.ts';
 import { sendEmailMessage, syncMailAccount } from './mailService.ts';
-import { organizeAccountThreads } from './aiEngine.ts';
+import { organizeAccountThreads, processPendingProactiveAi } from './aiEngine.ts';
 
 let dispatchBusy = false;
 let autoSyncBusy = false;
+let proactiveRetryBusy = false;
 let lastAutoSyncAt = 0;
 
 export async function processDueScheduledSends(): Promise<number> {
@@ -122,7 +123,7 @@ async function runBackgroundAutoSync(): Promise<void> {
       try {
         const res = await syncMailAccount(acc.id);
         if (res.newThreads.length > 0 && profile?.auto_triage_enabled) {
-          void organizeAccountThreads(acc.id, false);
+          void organizeAccountThreads(acc.id, false, { proactive: true });
         }
       } catch (err) {
         console.warn(`[Auto-sync skipped for ${acc.email}]`, err instanceof Error ? err.message : err);
@@ -130,6 +131,18 @@ async function runBackgroundAutoSync(): Promise<void> {
     }
   } finally {
     autoSyncBusy = false;
+  }
+}
+
+async function runProactiveAiRetry(): Promise<void> {
+  if (proactiveRetryBusy) return;
+  proactiveRetryBusy = true;
+  try {
+    await processPendingProactiveAi();
+  } catch (err) {
+    console.warn('[Proactive AI retry tick error]', err instanceof Error ? err.message : err);
+  } finally {
+    proactiveRetryBusy = false;
   }
 }
 
@@ -144,4 +157,9 @@ export function startBackgroundSchedulers(): void {
     processDueSnoozesAndReminders();
     void runBackgroundAutoSync();
   }, 15000);
+
+  // 30s tick for periodic retry of deferred priority=2 proactive AI tasks
+  setInterval(() => {
+    void runProactiveAiRetry();
+  }, 30000);
 }

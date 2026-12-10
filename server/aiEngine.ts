@@ -333,6 +333,63 @@ interface ChatMessage {
   content: ChatContent;
 }
 
+export type AiRequestPriority = 0 | 1 | 2;
+
+export class AiBusyError extends Error {
+  status: number;
+  retryAfterMs: number;
+  constructor(message: string, retryAfterMs = 30_000, status = 429) {
+    super(message);
+    this.name = 'AiBusyError';
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+let activeInteractiveCalls = 0;
+let proactivePausedUntil = 0;
+let consecutiveProactiveBusy = 0;
+
+function isTiinyOrLocalGateway(baseUrl: string): boolean {
+  return /tiiny|host\.docker\.internal|localhost|127\.0\.0\.1|\b10\.\d+\.\d+\.\d+|\b192\.168\.\d+\.\d+|\b172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+/i.test(
+    baseUrl
+  );
+}
+
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const secs = Number(headerVal.trim());
+  if (Number.isFinite(secs) && secs > 0) {
+    return Math.min(Math.max(secs * 1000, 5_000), 300_000);
+  }
+  const parsedDate = Date.parse(headerVal);
+  if (Number.isFinite(parsedDate)) {
+    const delta = parsedDate - Date.now();
+    if (delta > 0) return Math.min(Math.max(delta, 5_000), 300_000);
+  }
+  return null;
+}
+
+function recordProactiveBusy(retryAfterHeader: string | null, reason: string): number {
+  consecutiveProactiveBusy = Math.min(consecutiveProactiveBusy + 1, 5);
+  const backoffMs = Math.min(30_000 * Math.pow(2, consecutiveProactiveBusy - 1), 180_000);
+  const waitMs = parseRetryAfterMs(retryAfterHeader) ?? backoffMs;
+  proactivePausedUntil = Math.max(proactivePausedUntil, Date.now() + waitMs);
+  console.warn(
+    `[Proactive AI] Yielding priority=2 task (${reason}); will retry automatically in ${Math.round(waitMs / 1000)}s`
+  );
+  return waitMs;
+}
+
+function clearProactiveBusy(): void {
+  consecutiveProactiveBusy = 0;
+  proactivePausedUntil = 0;
+}
+
+export function isProactiveAiPaused(): boolean {
+  return activeInteractiveCalls > 0 || Date.now() < proactivePausedUntil;
+}
+
 export interface AiChatResult {
   content: string;
   model: string;
@@ -346,83 +403,159 @@ export async function runAiChat(
     temperature?: number;
     maxTokens?: number;
     thinking?: boolean;
+    priority?: AiRequestPriority;
   } = {}
 ): Promise<AiChatResult> {
-  const { temperature = 0.25, maxTokens = 900, thinking = false } = options;
-  const aiCfg = await getRuntimeAiConfig();
+  const { temperature = 0.25, maxTokens = 900, thinking = false, priority = 0 } = options;
+  const isProactive = priority === 2;
 
-  const sendRequest = async (modelId: string) => {
-    const body: Record<string, unknown> = {
-      model: modelId,
-      messages,
-      temperature,
-      max_tokens: maxTokens,
-      chat_template_kwargs: {
-        enable_thinking: thinking,
-      },
-    };
-    return fetch(`${aiCfg.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(aiCfg.apiKey ? { Authorization: `Bearer ${aiCfg.apiKey}` } : {}),
-      },
-      body: JSON.stringify(body),
-    });
-  };
-
-  let activeModel = aiCfg.model;
-  let res = await sendRequest(activeModel);
-
-  // Auto-heal when the Tiiny box switched its loaded model while an old model ID was pinned in DB
-  if (!res.ok) {
-    const errText = await res.text().catch(() => res.statusText);
-    const isStaleModel =
-      res.status === 404 && /model_not_found|is not loaded|does not exist|not found/i.test(errText);
-
-    if (isStaleModel) {
-      try {
-        const { models } = await listAiModels({ baseUrl: aiCfg.baseUrl, apiKey: aiCfg.apiKey });
-        const liveModel = models.find((m) => m.supports_chat !== false)?.id || models[0]?.id || '';
-        if (liveModel && liveModel !== activeModel) {
-          console.warn(`[AI auto-heal] Model "${activeModel}" not loaded; switching to live model "${liveModel}"`);
-          // Unpin stale model in DB so future calls follow whatever model the box loads
-          db.prepare("UPDATE ai_config SET model = '', updated_at = ? WHERE id = 'default'").run(
-            new Date().toISOString()
-          );
-          activeModel = liveModel;
-          res = await sendRequest(activeModel);
-          if (!res.ok) {
-            const retryErr = await res.text().catch(() => res.statusText);
-            throw new Error(`Personal AI request failed (${res.status}): ${retryErr.slice(0, 200)}`);
-          }
-        } else {
-          throw new Error(`Personal AI request failed (${res.status}): ${errText.slice(0, 200)}`);
-        }
-      } catch (healErr) {
-        if (healErr instanceof Error && healErr.message.startsWith('Personal AI request failed')) {
-          throw healErr;
-        }
-        throw new Error(`Personal AI request failed (${res.status}): ${errText.slice(0, 200)}`);
-      }
-    } else {
-      throw new Error(`Personal AI request failed (${res.status}): ${errText.slice(0, 200)}`);
+  if (isProactive) {
+    if (activeInteractiveCalls > 0) {
+      throw new AiBusyError('Yielding to active interactive AI request', 15_000, 429);
     }
+    if (Date.now() < proactivePausedUntil) {
+      throw new AiBusyError(
+        'Proactive AI cooling down while device is busy',
+        Math.max(5_000, proactivePausedUntil - Date.now()),
+        429
+      );
+    }
+  } else {
+    activeInteractiveCalls += 1;
   }
 
-  const data = (await res.json()) as {
-    model?: string;
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  let content = data.choices?.[0]?.message?.content || '';
-  // Strip any stray <think>...</think> blocks if present
-  content = content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-  return {
-    content,
-    model: typeof data.model === 'string' && data.model ? data.model : activeModel,
-    baseUrl: aiCfg.baseUrl,
-    provider: 'tiiny',
-  };
+  try {
+    const aiCfg = await getRuntimeAiConfig();
+    const useTiinyMeta = isTiinyOrLocalGateway(aiCfg.baseUrl);
+
+    const sendRequest = async (modelId: string, includeGatewayMeta = useTiinyMeta) => {
+      const body: Record<string, unknown> = {
+        model: modelId,
+        messages,
+        temperature,
+        max_tokens: maxTokens,
+        chat_template_kwargs: {
+          enable_thinking: thinking,
+        },
+        ...(includeGatewayMeta
+          ? {
+              app_id: 'dailymail',
+              task_type: isProactive ? 'background' : 'interactive',
+              ...(isProactive ? { priority: 2 } : {}),
+            }
+          : {}),
+      };
+      return fetch(`${aiCfg.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(aiCfg.apiKey ? { Authorization: `Bearer ${aiCfg.apiKey}` } : {}),
+          ...(includeGatewayMeta ? { 'X-Tiiny-App-Id': 'dailymail' } : {}),
+          ...(isProactive ? { 'X-Tiiny-Priority': '2' } : {}),
+        },
+        body: JSON.stringify(body),
+        signal: isProactive ? AbortSignal.timeout(45_000) : undefined,
+      });
+    };
+
+    let activeModel = aiCfg.model;
+    let res: Response;
+    try {
+      res = await sendRequest(activeModel);
+    } catch (fetchErr) {
+      if (isProactive) {
+        const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+        const waitMs = recordProactiveBusy(null, msg);
+        throw new AiBusyError(`Proactive AI deferred: ${msg}`, waitMs, 503);
+      }
+      throw fetchErr;
+    }
+
+    // If a strict third-party OpenAI-compatible server rejects extra gateway metadata fields, retry once cleanly
+    if (!res.ok && useTiinyMeta && (res.status === 400 || res.status === 422)) {
+      const probeText = await res.clone().text().catch(() => '');
+      if (/extra_forbidden|unknown field|unrecognized|priority|task_type|app_id/i.test(probeText)) {
+        res = await sendRequest(activeModel, false);
+      }
+    }
+
+    // Priority-2 busy / preempted handling (429 / 503 / 529 / 408 / 504)
+    if (isProactive && (res.status === 429 || res.status === 503 || res.status === 529 || res.status === 408 || res.status === 504)) {
+      const retryHdr = res.headers.get('retry-after');
+      const errSnippet = (await res.text().catch(() => res.statusText)).slice(0, 140);
+      const waitMs = recordProactiveBusy(retryHdr, `HTTP ${res.status}: ${errSnippet}`);
+      throw new AiBusyError(`Gateway busy (${res.status})`, waitMs, res.status);
+    }
+
+    // Auto-heal when the Tiiny box switched its loaded model while an old model ID was pinned in DB
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      const isStaleModel =
+        res.status === 404 && /model_not_found|is not loaded|does not exist|not found/i.test(errText);
+
+      if (isStaleModel) {
+        try {
+          const { models } = await listAiModels({ baseUrl: aiCfg.baseUrl, apiKey: aiCfg.apiKey });
+          const liveModel = models.find((m) => m.supports_chat !== false)?.id || models[0]?.id || '';
+          if (liveModel && liveModel !== activeModel) {
+            console.warn(`[AI auto-heal] Model "${activeModel}" not loaded; switching to live model "${liveModel}"`);
+            // Persist unpinned model in DB so future calls follow whatever model the box loads
+            db.prepare(`
+              INSERT INTO ai_config (id, base_url, encrypted_api_key, model, updated_at)
+              VALUES ('default', ?, ?, '', ?)
+              ON CONFLICT(id) DO UPDATE SET model = '', updated_at = excluded.updated_at
+            `).run(
+              aiCfg.baseUrl,
+              aiCfg.apiKey ? encryptSecret({ apiKey: aiCfg.apiKey }) : null,
+              new Date().toISOString()
+            );
+            activeModel = liveModel;
+            res = await sendRequest(activeModel);
+            if (!res.ok) {
+              if (isProactive && (res.status === 429 || res.status === 503 || res.status === 529 || res.status === 408 || res.status === 504)) {
+                const waitMs = recordProactiveBusy(res.headers.get('retry-after'), `HTTP ${res.status}`);
+                throw new AiBusyError(`Gateway busy (${res.status})`, waitMs, res.status);
+              }
+              const retryErr = await res.text().catch(() => res.statusText);
+              throw new Error(`Personal AI request failed (${res.status}): ${retryErr.slice(0, 200)}`);
+            }
+          } else {
+            throw new Error(`Personal AI request failed (${res.status}): ${errText.slice(0, 200)}`);
+          }
+        } catch (healErr) {
+          if (healErr instanceof AiBusyError) throw healErr;
+          if (healErr instanceof Error && healErr.message.startsWith('Personal AI request failed')) {
+            throw healErr;
+          }
+          throw new Error(`Personal AI request failed (${res.status}): ${errText.slice(0, 200)}`);
+        }
+      } else {
+        throw new Error(`Personal AI request failed (${res.status}): ${errText.slice(0, 200)}`);
+      }
+    }
+
+    if (isProactive) {
+      clearProactiveBusy();
+    }
+
+    const data = (await res.json()) as {
+      model?: string;
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    let content = data.choices?.[0]?.message?.content || '';
+    // Strip any stray <think>...</think> blocks if present
+    content = content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    return {
+      content,
+      model: typeof data.model === 'string' && data.model ? data.model : activeModel,
+      baseUrl: aiCfg.baseUrl,
+      provider: 'tiiny',
+    };
+  } finally {
+    if (!isProactive) {
+      activeInteractiveCalls = Math.max(0, activeInteractiveCalls - 1);
+    }
+  }
 }
 
 async function callAi(
@@ -431,6 +564,7 @@ async function callAi(
     temperature?: number;
     maxTokens?: number;
     thinking?: boolean;
+    priority?: AiRequestPriority;
   } = {}
 ): Promise<string> {
   return (await runAiChat(messages, options)).content;
@@ -521,7 +655,11 @@ interface TriageResult {
   } | null;
 }
 
-export async function triageThread(threadId: string): Promise<ThreadRow> {
+export async function triageThread(
+  threadId: string,
+  options: { priority?: AiRequestPriority } = {}
+): Promise<ThreadRow> {
+  const priority = options.priority ?? 0;
   const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(threadId) as ThreadRow | undefined;
   if (!thread) throw new Error('Thread not found');
 
@@ -611,7 +749,7 @@ Return JSON with these exact keys:
       },
       { role: 'user', content: prompt },
     ],
-    { temperature: 0.15, maxTokens: 700, thinking: false }
+    { temperature: 0.15, maxTokens: 700, thinking: false, priority }
   );
 
   const fallback: TriageResult = {
@@ -849,21 +987,29 @@ const enrichmentQueue: Array<{
   shouldArchive: boolean;
   autoAnalyzeAttachments: boolean;
   autoCollectExpenses: boolean;
+  attempts?: number;
 }> = [];
 let enrichmentWorkerBusy = false;
 
 function scheduleBackgroundEnrichment(task: (typeof enrichmentQueue)[number]) {
   if (enrichmentQueue.some((t) => t.threadId === task.threadId)) return;
-  enrichmentQueue.push(task);
-  if (enrichmentWorkerBusy) return;
+  enrichmentQueue.push({ ...task, attempts: task.attempts ?? 0 });
+  kickBackgroundEnrichment();
+}
+
+export function kickBackgroundEnrichment(): void {
+  if (enrichmentWorkerBusy || enrichmentQueue.length === 0) return;
+  if (isProactiveAiPaused()) return;
   enrichmentWorkerBusy = true;
   void (async () => {
     try {
       while (enrichmentQueue.length > 0) {
+        if (isProactiveAiPaused()) break;
         // Yield GPU bandwidth while an active Organize batch is running
         while (Array.from(organizeJobs.values()).some((j) => j.running)) {
           await new Promise((r) => setTimeout(r, 400));
         }
+        if (isProactiveAiPaused()) break;
         const job = enrichmentQueue.shift()!;
         try {
           if (job.autoAnalyzeAttachments && !job.shouldArchive) {
@@ -884,16 +1030,24 @@ function scheduleBackgroundEnrichment(task: (typeof enrichmentQueue)[number]) {
                 (job.category === 'priority' ||
                   /invoice|receipt|bill|contract|quote|folio|发票|合同|报价/i.test(`${job.subject} ${att.filename}`))
               ) {
-                await analyzeAttachment(att.id).catch(() => {});
+                await analyzeAttachment(att.id, false, { priority: 2 });
               }
             }
           }
 
           if (job.autoCollectExpenses) {
-            await tryAutoCollectThreadExpense(job.threadId, true).catch(() => {});
+            await tryAutoCollectThreadExpense(job.threadId, true, 2);
           }
-        } catch {
-          // non-fatal background enrichment
+        } catch (err) {
+          if (err instanceof AiBusyError) {
+            // Re-queue cleanly so the periodic retry scheduler picks it up once the box is free
+            const nextAttempts = (job.attempts || 0) + 1;
+            if (nextAttempts <= 10) {
+              enrichmentQueue.unshift({ ...job, attempts: nextAttempts });
+            }
+            break;
+          }
+          // non-fatal background enrichment error
         }
       }
     } finally {
@@ -1077,9 +1231,24 @@ export function refreshRuleMatchCounts(): void {
   }
 }
 
-export async function organizeAccountThreads(accountId: string, forceAll = false): Promise<OrganizeJobState> {
+export async function organizeAccountThreads(
+  accountId: string,
+  forceAll = false,
+  options: { proactive?: boolean } = {}
+): Promise<OrganizeJobState> {
   const existing = organizeJobs.get(accountId);
   if (existing?.running) return existing;
+
+  const isProactive = options.proactive ?? true;
+  if (isProactive && isProactiveAiPaused()) {
+    return {
+      accountId,
+      running: false,
+      total: 0,
+      completed: 0,
+      currentSubject: '',
+    };
+  }
 
   const query = forceAll
     ? 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL ORDER BY last_message_at DESC'
@@ -1101,29 +1270,41 @@ export async function organizeAccountThreads(accountId: string, forceAll = false
     return state;
   }
 
-  // Run in parallel chunks of 4 for fast throughput on Qwen3.6-35B-A3B
-  const concurrency = 4;
+  // Proactive background triage runs gently at priority=2 (concurrency 1) so it never competes with foreground user chats;
+  // explicit user-triggered Organize runs faster at concurrency 2.
+  const concurrency = isProactive ? 1 : 2;
+  const priority: AiRequestPriority = isProactive ? 2 : 0;
   let failureCount = 0;
+  let deferredByBusy = false;
   let lastErrorMsg = '';
   try {
     for (let i = 0; i < targets.length; i += concurrency) {
+      if (isProactive && isProactiveAiPaused()) {
+        deferredByBusy = true;
+        break;
+      }
       const batch = targets.slice(i, i + concurrency);
       state.currentSubject = batch[0]?.subject || '';
       await Promise.all(
         batch.map(async (item) => {
           try {
-            await triageThread(item.id);
+            await triageThread(item.id, { priority });
           } catch (err) {
+            if (err instanceof AiBusyError) {
+              deferredByBusy = true;
+              return;
+            }
             failureCount += 1;
             lastErrorMsg = err instanceof Error ? err.message : String(err);
             console.error(`[AI triage error for ${item.id}]`, lastErrorMsg);
           } finally {
-            state.completed += 1;
+            if (!deferredByBusy) state.completed += 1;
           }
         })
       );
+      if (deferredByBusy) break;
     }
-    if (failureCount > 0 && failureCount === targets.length) {
+    if (!deferredByBusy && failureCount > 0 && failureCount === targets.length) {
       state.error = lastErrorMsg.includes('DEVICE_NOT_SELECTED')
         ? 'Personal AI device is not connected. Reconnect your device and click Organize again.'
         : `Personal AI is temporarily unavailable (${lastErrorMsg.slice(0, 90)})`;
@@ -1132,13 +1313,48 @@ export async function organizeAccountThreads(accountId: string, forceAll = false
     // Invalidate briefing so Today regenerates cleanly with fresh data
     db.prepare('DELETE FROM briefings WHERE account_id = ?').run(accountId);
   } catch (err) {
-    state.error = err instanceof Error ? err.message : String(err);
+    if (!(err instanceof AiBusyError)) {
+      state.error = err instanceof Error ? err.message : String(err);
+    }
   } finally {
     state.running = false;
     state.currentSubject = '';
   }
 
   return state;
+}
+
+/**
+ * Periodic retry worker for deferred priority=2 proactive AI tasks
+ * (untriaged threads, background attachment summaries, and auto-collected receipts).
+ */
+export async function processPendingProactiveAi(): Promise<void> {
+  if (isProactiveAiPaused()) return;
+  kickBackgroundEnrichment();
+
+  const profile = getProfileRow();
+  if (!profile?.auto_triage_enabled) return;
+
+  const accountsWithUntriaged = db
+    .prepare(
+      `SELECT DISTINCT t.account_id
+       FROM threads t
+       JOIN accounts a ON a.id = t.account_id
+       WHERE a.is_active = 1
+         AND a.provider != 'demo'
+         AND t.ai_triaged = 0
+         AND t.is_archived = 0
+         AND t.is_trashed = 0
+         AND t.is_spam = 0
+         AND t.snoozed_until IS NULL
+       LIMIT 3`
+    )
+    .all() as Array<{ account_id: string }>;
+
+  for (const row of accountsWithUntriaged) {
+    if (isProactiveAiPaused()) break;
+    await organizeAccountThreads(row.account_id, false, { proactive: true });
+  }
 }
 
 export interface BriefingData {
@@ -1334,7 +1550,7 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
             content: `Priority threads (${priorityThreads.length}):\n${compactContext || '(none)'}\n\nWaiting on others (${waitingItems.length}):\n${waitContext || '(none)'}\n\nDigests & receipts: ${digestThreads.length}. Drafts ready: ${draftsReady}.`,
           },
         ],
-        { temperature: 0.3, maxTokens: 80, thinking: false }
+        { temperature: 0.3, maxTokens: 80, thinking: false, priority: forceRefresh ? 0 : 2 }
       );
       if (aiHeadline && aiHeadline.length > 12 && aiHeadline.length < 240) {
         headline = aiHeadline.replace(/^["']|["']$/g, '').trim();
@@ -1586,7 +1802,12 @@ function extractPdfReadableText(buf: Buffer): string {
   return chunks.join(' ').replace(/\s+/g, ' ').trim().slice(0, 10000);
 }
 
-export async function analyzeAttachment(attachmentId: string, forceRefresh = false): Promise<string> {
+export async function analyzeAttachment(
+  attachmentId: string,
+  forceRefresh = false,
+  options: { priority?: AiRequestPriority } = {}
+): Promise<string> {
+  const priority = options.priority ?? 0;
   const att = db.prepare('SELECT * FROM attachments WHERE id = ?').get(attachmentId) as unknown as
     | AttachmentRow
     | undefined;
@@ -1627,7 +1848,7 @@ export async function analyzeAttachment(attachmentId: string, forceRefresh = fal
           ],
         },
       ],
-      { temperature: 0.2, maxTokens: 320, thinking: false }
+      { temperature: 0.2, maxTokens: 320, thinking: false, priority }
     );
   } else {
     let extracted = '';
@@ -1657,7 +1878,7 @@ export async function analyzeAttachment(attachmentId: string, forceRefresh = fal
             content: `Filename: ${att.filename}\n\nDocument excerpt:\n${extracted}`,
           },
         ],
-        { temperature: 0.2, maxTokens: 350, thinking: false }
+        { temperature: 0.2, maxTokens: 350, thinking: false, priority }
       );
     }
   }
@@ -1686,6 +1907,7 @@ export async function extractStructuredExpenseWithAi(params: {
   sentAt: string;
   attachmentFilename?: string | null;
   attachmentSummary?: string | null;
+  priority?: AiRequestPriority;
 }): Promise<StructuredExpenseExtraction | null> {
   const prompt = `Extract structured business expense / reimbursement details from this email and its analyzed attachment.
 Return ONLY valid JSON:
@@ -1717,7 +1939,7 @@ ${params.attachmentFilename ? `\nAttachment (${params.attachmentFilename}) AI Ex
         },
         { role: 'user', content: prompt },
       ],
-      { temperature: 0.1, maxTokens: 320, thinking: false }
+      { temperature: 0.1, maxTokens: 320, thinking: false, priority: params.priority ?? 0 }
     );
     const parsed = parseJsonLoose<Partial<StructuredExpenseExtraction>>(raw, {});
     if (parsed.isReimbursable === false) {
@@ -1751,7 +1973,8 @@ ${params.attachmentFilename ? `\nAttachment (${params.attachmentFilename}) AI Ex
       invoiceNumber: parsed.invoiceNumber ? String(parsed.invoiceNumber).trim() : null,
       notes: String(parsed.notes || '').trim().slice(0, 140),
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof AiBusyError) throw err;
     return null;
   }
 }

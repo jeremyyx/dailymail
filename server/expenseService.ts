@@ -9,7 +9,7 @@ import {
   type ExpenseRow,
   type MessageRow,
 } from './db.ts';
-import { analyzeAttachment, extractStructuredExpenseWithAi } from './aiEngine.ts';
+import { AiBusyError, analyzeAttachment, extractStructuredExpenseWithAi, type AiRequestPriority } from './aiEngine.ts';
 import { saveAttachmentBuffer } from './mailService.ts';
 
 const RECEIPT_KEYWORDS =
@@ -160,6 +160,7 @@ export async function scanAccountExpenses(
         sentAt: m.sent_at,
         attachmentFilename: primaryAtt?.filename,
         attachmentSummary: attAiSummary,
+        priority: 0,
       });
       if (aiExt) {
         if (!aiExt.isReimbursable) continue; // AI confirmed this is a promo/non-receipt!
@@ -241,7 +242,8 @@ export async function scanAccountExpenses(
  */
 export async function tryAutoCollectThreadExpense(
   threadId: string,
-  useAi = true
+  useAi = true,
+  priority: AiRequestPriority = 2
 ): Promise<{ detected: boolean }> {
   const msgs = db
     .prepare(
@@ -282,8 +284,9 @@ export async function tryAutoCollectThreadExpense(
     let attAiSummary = primaryAtt?.ai_summary || null;
     if (useAi && primaryAtt && !attAiSummary) {
       try {
-        attAiSummary = await analyzeAttachment(primaryAtt.id);
-      } catch {
+        attAiSummary = await analyzeAttachment(primaryAtt.id, false, { priority });
+      } catch (err) {
+        if (err instanceof AiBusyError) throw err;
         // fallback to heuristic
       }
     }
@@ -311,6 +314,7 @@ export async function tryAutoCollectThreadExpense(
         sentAt: m.sent_at,
         attachmentFilename: primaryAtt?.filename,
         attachmentSummary: attAiSummary,
+        priority,
       });
       if (aiExt) {
         if (!aiExt.isReimbursable) continue;
