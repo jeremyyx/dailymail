@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   BellRing,
@@ -17,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api';
+import { ChannelSetupGuide } from './ChannelSetupGuide';
 import type { NotificationChannel, NotificationLogItem, NotificationProvider } from '../types';
 
 interface Props {
@@ -144,6 +145,7 @@ export const AutopilotChannelsSection: React.FC<Props> = ({ onToast }) => {
   const [detectingTg, setDetectingTg] = useState(false);
   const [detectedChats, setDetectedChats] = useState<Array<{ chatId: string; title: string; type: string }>>([]);
   const [showLogs, setShowLogs] = useState(false);
+  const credentialInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadData = async () => {
     try {
@@ -351,9 +353,9 @@ export const AutopilotChannelsSection: React.FC<Props> = ({ onToast }) => {
         borderRadius: 999,
         fontSize: 12,
         fontWeight: 520,
-        border: `1px solid ${active ? 'var(--accent-blue)' : 'var(--border-subtle)'}`,
+        border: `1px solid ${active ? 'var(--blue)' : 'var(--border-subtle)'}`,
         background: active ? 'var(--blue-10)' : 'var(--fill-bg)',
-        color: active ? 'var(--accent-blue)' : 'var(--text-secondary)',
+        color: active ? 'var(--blue)' : 'var(--text-secondary)',
         cursor: 'pointer',
         transition: 'background-color 140ms ease, border-color 140ms ease, color 140ms ease',
       }}
@@ -608,9 +610,9 @@ export const AutopilotChannelsSection: React.FC<Props> = ({ onToast }) => {
                         gap: 6,
                         height: 34,
                         borderRadius: 'var(--radius-8)',
-                        border: `1.5px solid ${selected ? 'var(--accent-blue)' : 'var(--border-subtle)'}`,
+                        border: `1.5px solid ${selected ? 'var(--blue)' : 'var(--border-subtle)'}`,
                         background: selected ? 'var(--blue-10)' : 'var(--fill-bg)',
-                        color: selected ? 'var(--accent-blue)' : 'var(--text-primary)',
+                        color: selected ? 'var(--blue)' : 'var(--text-primary)',
                         fontSize: 12.5,
                         fontWeight: selected ? 600 : 500,
                         cursor: form.editingId ? 'default' : 'pointer',
@@ -623,8 +625,15 @@ export const AutopilotChannelsSection: React.FC<Props> = ({ onToast }) => {
                   );
                 })}
               </div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)', marginTop: 6 }}>{meta.setupHint}</div>
             </div>
+
+            {/* Interactive 3-Step Visual Setup Guide */}
+            <ChannelSetupGuide
+              key={`${form.editingId || 'new'}-${form.provider}`}
+              provider={form.provider}
+              defaultOpen={!form.editingId}
+              onFocusCredential={() => credentialInputRef.current?.focus()}
+            />
 
             {/* Channel Name + Credentials */}
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
@@ -660,6 +669,7 @@ export const AutopilotChannelsSection: React.FC<Props> = ({ onToast }) => {
                   </label>
                   <div style={{ display: 'flex', gap: 6 }}>
                     <input
+                      ref={credentialInputRef}
                       className="input input-compact"
                       type="password"
                       style={{ flex: 1 }}
@@ -718,6 +728,7 @@ export const AutopilotChannelsSection: React.FC<Props> = ({ onToast }) => {
                     Webhook URL {form.editingId ? '(leave blank to keep current)' : ''}
                   </label>
                   <input
+                    ref={credentialInputRef}
                     className="input input-compact"
                     type="password"
                     value={form.webhookUrl}
