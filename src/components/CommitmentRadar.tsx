@@ -1,9 +1,6 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  AlertCircle,
-  ArrowUpRight,
   Check,
-  Clock,
   RefreshCw,
   Send,
   X,
@@ -20,26 +17,23 @@ interface Props {
   onNudge: (item: CommitmentItem) => Promise<void>;
 }
 
-function renderDueBadge(item: CommitmentItem) {
+type FilterTab = 'all' | 'made_by_me' | 'waiting_on_them';
+
+function formatDueText(item: CommitmentItem): { text: string; urgent: boolean } | null {
   if (item.isOverdue) {
-    return (
-      <span className="pill pill-red tabular-nums">
-        <AlertCircle size={10} />
-        Overdue {item.daysOverdue}d
-      </span>
-    );
+    return { text: `${item.daysOverdue}d overdue`, urgent: true };
   }
   if (item.isDueToday) {
-    return <span className="pill pill-orange">Due today</span>;
+    return { text: 'Due today', urgent: true };
   }
   if (item.dueLabel) {
-    return <span className="pill pill-neutral">{item.dueLabel}</span>;
+    return { text: item.dueLabel, urgent: false };
   }
   if (item.dueDate) {
-    return <span className="pill pill-neutral tabular-nums">Due {item.dueDate.slice(5)}</span>;
+    return { text: `Due ${item.dueDate.slice(5)}`, urgent: false };
   }
   if (item.direction === 'waiting_on_them' && item.waitingDays > 0) {
-    return <span className="pill pill-neutral tabular-nums">Waiting {item.waitingDays}d</span>;
+    return { text: `${item.waitingDays}d waiting`, urgent: false };
   }
   return null;
 }
@@ -53,11 +47,27 @@ export const CommitmentRadar: React.FC<Props> = ({
   onDismiss,
   onNudge,
 }) => {
+  const [tab, setTab] = useState<FilterTab>('all');
   const [nudgingId, setNudgingId] = useState<string | null>(null);
 
   const madeByMe = data?.madeByMe || [];
   const waitingOnThem = data?.waitingOnThem || [];
   const overdueCount = data?.overdueCount || 0;
+  const totalCount = madeByMe.length + waitingOnThem.length;
+
+  const visibleItems = useMemo(() => {
+    const merged =
+      tab === 'made_by_me'
+        ? madeByMe
+        : tab === 'waiting_on_them'
+          ? waitingOnThem
+          : [...madeByMe, ...waitingOnThem].sort((a, b) => {
+              if (a.isOverdue !== b.isOverdue) return a.isOverdue ? -1 : 1;
+              if (a.isDueToday !== b.isDueToday) return a.isDueToday ? -1 : 1;
+              return (b.daysOverdue || 0) - (a.daysOverdue || 0);
+            });
+    return merged.slice(0, 6);
+  }, [tab, madeByMe, waitingOnThem]);
 
   const handleNudgeClick = async (item: CommitmentItem, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -70,53 +80,135 @@ export const CommitmentRadar: React.FC<Props> = ({
     }
   };
 
-  const renderColumn = (
-    title: string,
-    icon: React.ReactNode,
-    items: CommitmentItem[],
-    emptyText: string,
-    ctaLabel: string
-  ) => (
-    <div
+  return (
+    <section
+      aria-label="Follow-ups and commitments"
       style={{
-        background: 'var(--fill-container)',
-        border: '1px solid var(--border-default)',
-        boxShadow: 'var(--shadow-card)',
-        borderRadius: 'var(--radius-12)',
+        borderTop: '1px solid var(--border-subtle)',
+        borderBottom: '1px solid var(--border-subtle)',
+        padding: '14px 0',
         display: 'flex',
         flexDirection: 'column',
-        overflow: 'hidden',
-        minWidth: 0,
+        gap: 8,
       }}
     >
+      {/* Compact Editorial Section Header */}
       <div
         style={{
-          padding: '10px 14px',
-          borderBottom: '1px solid var(--border-subtle)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          gap: 8,
+          gap: 12,
+          flexWrap: 'wrap',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-          {icon}
-          <span style={{ font: 'var(--Title2-Emphasized)', color: 'var(--text-primary)' }}>{title}</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+            <h2
+              style={{
+                fontSize: 12,
+                lineHeight: '16px',
+                fontWeight: 620,
+                letterSpacing: '0.04em',
+                textTransform: 'uppercase',
+                color: 'var(--text-tertiary)',
+                margin: 0,
+              }}
+            >
+              Follow-ups
+            </h2>
+            {overdueCount > 0 && (
+              <span
+                className="tabular-nums"
+                style={{
+                  fontSize: 12,
+                  fontWeight: 560,
+                  color: 'var(--state-error)',
+                }}
+              >
+                {overdueCount} overdue
+              </span>
+            )}
+          </div>
+
+          {totalCount > 0 && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }} role="tablist">
+              {(
+                [
+                  { id: 'all', label: 'All', count: totalCount },
+                  { id: 'made_by_me', label: 'You owe', count: madeByMe.length },
+                  { id: 'waiting_on_them', label: 'Waiting', count: waitingOnThem.length },
+                ] as const
+              ).map((t) => {
+                const active = tab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setTab(t.id)}
+                    style={{
+                      background: active ? 'var(--fill-hover)' : 'transparent',
+                      border: 'none',
+                      borderRadius: 6,
+                      padding: '3px 8px',
+                      fontSize: 12,
+                      fontWeight: active ? 580 : 460,
+                      color: active ? 'var(--text-primary)' : 'var(--text-tertiary)',
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      transition: 'background-color 140ms ease, color 140ms ease',
+                    }}
+                  >
+                    <span>{t.label}</span>
+                    <span className="tabular-nums" style={{ opacity: 0.7 }}>
+                      {t.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
-        <span className="pill pill-neutral tabular-nums">{items.length}</span>
+
+        <button
+          type="button"
+          className="btn btn-ghost btn-xs"
+          style={{ color: 'var(--text-tertiary)', height: 24 }}
+          onClick={onScan}
+          disabled={scanning}
+          title="Scan recent Priority & Waiting emails for commitments"
+        >
+          <RefreshCw size={11.5} className={scanning ? 'spin' : ''} aria-hidden="true" />
+          <span>{scanning ? 'Scanning…' : 'Scan'}</span>
+        </button>
       </div>
 
-      {items.length === 0 ? (
-        <div style={{ padding: '18px 14px', font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
-          {emptyText}
+      {/* Unified Hairline Ledger — zero empty half-box */}
+      {totalCount === 0 ? (
+        <div style={{ fontSize: 13, color: 'var(--text-tertiary)', padding: '2px 0' }}>
+          No open promises or overdue follow-ups.
+        </div>
+      ) : visibleItems.length === 0 ? (
+        <div style={{ fontSize: 13, color: 'var(--text-tertiary)', padding: '4px 0' }}>
+          {tab === 'made_by_me'
+            ? 'Nothing owed by you right now.'
+            : 'Nothing waiting on others right now.'}
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column' }}>
-          {items.slice(0, 5).map((item, idx) => {
+          {visibleItems.map((item, idx) => {
             const busy = nudgingId === item.id;
+            const due = formatDueText(item);
+            const ctaLabel = item.direction === 'made_by_me' ? 'Draft update' : 'Gentle nudge';
+
             return (
               <div
                 key={item.id}
+                className="today-row"
                 onClick={() => onOpenThread(item.threadId)}
                 role="button"
                 tabIndex={0}
@@ -127,21 +219,15 @@ export const CommitmentRadar: React.FC<Props> = ({
                   }
                 }}
                 style={{
-                  padding: '11px 14px',
                   borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
+                  borderRadius: 6,
+                  padding: '9px 10px',
                   display: 'flex',
                   alignItems: 'flex-start',
                   gap: 10,
-                  cursor: 'pointer',
-                  background: item.isOverdue ? 'rgba(229, 72, 77, 0.03)' : 'transparent',
-                  transition: 'background 120ms ease',
                 }}
-                onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--fill-hover)')}
-                onMouseLeave={(e) =>
-                  (e.currentTarget.style.background = item.isOverdue ? 'rgba(229, 72, 77, 0.03)' : 'transparent')
-                }
               >
-                {/* 1-click Complete button */}
+                {/* 1-click complete circle */}
                 <button
                   type="button"
                   onClick={(e) => {
@@ -151,20 +237,20 @@ export const CommitmentRadar: React.FC<Props> = ({
                   title="Mark completed"
                   aria-label={`Mark "${item.summary}" completed`}
                   style={{
-                    width: 18,
-                    height: 18,
-                    marginTop: 1,
+                    width: 17,
+                    height: 17,
+                    marginTop: 2,
                     borderRadius: 99,
                     border: '1.5px solid var(--border-default)',
-                    background: 'var(--fill-control-surface)',
-                    color: 'var(--text-tertiary)',
+                    background: 'transparent',
+                    color: 'transparent',
                     display: 'inline-flex',
                     alignItems: 'center',
                     justifyContent: 'center',
                     cursor: 'pointer',
                     flexShrink: 0,
                     padding: 0,
-                    transition: 'border-color 140ms ease, background 140ms ease, color 140ms ease',
+                    transition: 'border-color 140ms ease, color 140ms ease',
                   }}
                   onMouseEnter={(e) => {
                     e.currentTarget.style.borderColor = 'var(--state-success)';
@@ -172,130 +258,109 @@ export const CommitmentRadar: React.FC<Props> = ({
                   }}
                   onMouseLeave={(e) => {
                     e.currentTarget.style.borderColor = 'var(--border-default)';
-                    e.currentTarget.style.color = 'var(--text-tertiary)';
+                    e.currentTarget.style.color = 'transparent';
                   }}
                 >
                   <Check size={10} strokeWidth={2.5} />
                 </button>
 
-                <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
+                {/* Primary text */}
+                <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
                     <span
                       style={{
-                        fontSize: 13,
-                        lineHeight: '18px',
+                        fontSize: 10.5,
+                        fontWeight: 620,
+                        letterSpacing: '0.04em',
+                        textTransform: 'uppercase',
+                        color: item.direction === 'made_by_me' ? 'var(--text-secondary)' : 'var(--text-tertiary)',
+                        flexShrink: 0,
+                      }}
+                    >
+                      {item.direction === 'made_by_me' ? 'You owe' : 'Waiting'}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 13.5,
+                        lineHeight: '19px',
                         fontWeight: 560,
                         color: 'var(--text-primary)',
                       }}
                     >
                       {item.summary}
                     </span>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-                      {renderDueBadge(item)}
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        style={{ width: 20, height: 20 }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onDismiss(item);
-                        }}
-                        title="Dismiss"
-                        aria-label="Dismiss commitment"
-                      >
-                        <X size={11} />
-                      </button>
-                    </div>
                   </div>
 
                   <div
                     style={{
-                      font: 'var(--Label-regular)',
+                      fontSize: 12.5,
+                      lineHeight: '18px',
                       color: 'var(--text-secondary)',
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
                     }}
                   >
-                    {item.direction === 'made_by_me' ? 'To' : 'From'} {item.counterpartyName || item.counterpartyEmail}
-                    {item.quote ? ` · “${item.quote}”` : item.threadSubject ? ` · ${item.threadSubject}` : ''}
+                    <span>
+                      {item.direction === 'made_by_me' ? 'To ' : 'From '}
+                      {item.counterpartyName || item.counterpartyEmail}
+                    </span>
+                    {item.quote && (
+                      <span style={{ color: 'var(--text-tertiary)' }}> · “{item.quote}”</span>
+                    )}
                   </div>
+                </div>
 
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 2 }}>
+                {/* Right meta & quiet action */}
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0, marginTop: 1 }}>
+                  {due && (
                     <span
+                      className="tabular-nums"
                       style={{
-                        fontSize: 11,
-                        color: 'var(--text-tertiary)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
+                        fontSize: 12,
+                        fontWeight: due.urgent ? 580 : 450,
+                        color: due.urgent ? 'var(--state-error)' : 'var(--text-tertiary)',
                         whiteSpace: 'nowrap',
                       }}
                     >
-                      {item.threadSubject}
+                      {due.text}
                     </span>
-                    <button
-                      type="button"
-                      className={`btn btn-xs ${item.isOverdue ? 'btn-solid' : 'btn-outline'}`}
-                      style={{ height: 24, padding: '0 9px', flexShrink: 0 }}
-                      disabled={Boolean(nudgingId)}
-                      onClick={(e) => void handleNudgeClick(item, e)}
-                    >
-                      {busy ? <RefreshCw size={11} className="spin" /> : <Send size={11} />}
-                      <span>{busy ? 'Drafting…' : ctaLabel}</span>
-                    </button>
-                  </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className={`btn btn-xs ${item.isOverdue ? 'btn-solid' : 'btn-outline'}`}
+                    style={{ height: 26, padding: '0 9px' }}
+                    disabled={Boolean(nudgingId)}
+                    onClick={(e) => void handleNudgeClick(item, e)}
+                  >
+                    {busy ? (
+                      <RefreshCw size={11} className="spin" aria-hidden="true" />
+                    ) : (
+                      <Send size={11} aria-hidden="true" />
+                    )}
+                    <span>{busy ? 'Drafting…' : ctaLabel}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="icon-btn today-row-hover-reveal"
+                    style={{ width: 22, height: 22 }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDismiss(item);
+                    }}
+                    title="Dismiss"
+                    aria-label="Dismiss commitment"
+                  >
+                    <X size={12} />
+                  </button>
                 </div>
               </div>
             );
           })}
         </div>
       )}
-    </div>
-  );
-
-  return (
-    <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <h2 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>Commitment &amp; Follow-up Radar</h2>
-          {overdueCount > 0 ? (
-            <span className="pill pill-red tabular-nums">
-              <AlertCircle size={10} />
-              {overdueCount} overdue
-            </span>
-          ) : (
-            <span className="pill pill-green">All on track</span>
-          )}
-        </div>
-
-        <button
-          type="button"
-          className="btn btn-ghost btn-xs"
-          onClick={onScan}
-          disabled={scanning}
-          title="Scan recent Priority & Waiting emails for commitments"
-        >
-          <RefreshCw size={12} className={scanning ? 'spin' : ''} />
-          <span>{scanning ? 'Scanning…' : 'Scan radar'}</span>
-        </button>
-      </div>
-
-      <div className="commitment-radar-grid">
-        {renderColumn(
-          'Promises I made',
-          <ArrowUpRight size={14} style={{ color: 'var(--state-info)' }} />,
-          madeByMe,
-          'No open promises you owe others right now.',
-          'Draft update'
-        )}
-        {renderColumn(
-          'Waiting on them',
-          <Clock size={14} style={{ color: 'var(--state-warning)' }} />,
-          waitingOnThem,
-          'No overdue deliverables waiting on others.',
-          'Gentle nudge'
-        )}
-      </div>
     </section>
   );
 };

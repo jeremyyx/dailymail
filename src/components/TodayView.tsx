@@ -1,13 +1,11 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Archive,
   ArrowRight,
-  Calendar,
-  Clock,
-  FileEdit,
+  ArrowUpRight,
   Layers,
-  Newspaper,
   RefreshCw,
+  RotateCw,
   Search,
 } from 'lucide-react';
 import type { BriefingData, CommitmentItem, CommitmentRadarData, OrganizeStatus } from '../types';
@@ -37,6 +35,16 @@ interface Props {
   onNudgeCommitment: (item: CommitmentItem) => Promise<void>;
 }
 
+const SECTION_LABEL_STYLE: React.CSSProperties = {
+  fontSize: 12,
+  lineHeight: '16px',
+  fontWeight: 620,
+  letterSpacing: '0.04em',
+  textTransform: 'uppercase',
+  color: 'var(--text-tertiary)',
+  margin: 0,
+};
+
 export const TodayView: React.FC<Props> = ({
   briefing,
   commitments,
@@ -59,77 +67,159 @@ export const TodayView: React.FC<Props> = ({
   onDismissCommitment,
   onNudgeCommitment,
 }) => {
+  const [showAllDates, setShowAllDates] = useState(false);
   const isOrganizing = Boolean(organizeStatus?.running);
-  // While the first briefing is still loading, do not show empty Sync/Organize
-  // controls that are immediately replaced by the real content.
   const showActions = !(loading && !briefing);
 
+  const dateLine = new Date().toLocaleDateString('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  });
+
+  const allDates = briefing?.upcomingDates || [];
+  const visibleDates = showAllDates ? allDates : allDates.slice(0, 6);
+
+  const inlineStats = briefing
+    ? ([
+        { id: 'priority', count: briefing.counts.priority, label: 'priority' },
+        { id: 'drafts', count: briefing.counts.draftsReady, label: 'drafts ready' },
+        { id: 'waiting', count: briefing.counts.waiting, label: 'waiting' },
+        { id: 'digest', count: briefing.counts.digest, label: 'quiet digests' },
+      ] as const).filter((s) => s.count > 0)
+    : [];
+
   return (
-    <div style={{ flex: 1, overflowY: 'auto', padding: '28px 36px 48px 36px', background: 'var(--fill-bg)' }}>
-      <div style={{ maxWidth: 960, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 22 }}>
-        {/* Hero Header */}
-        <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
-          <div style={{ maxWidth: 640 }}>
-            <div
-              style={{
-                fontSize: 11.5,
-                fontWeight: 600,
-                letterSpacing: '0.04em',
-                textTransform: 'uppercase',
-                color: 'var(--text-tertiary)',
-                marginBottom: 5,
-              }}
-            >
-              {new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}
+    <div className="today-shell">
+      <div className="today-container">
+        {/* Masthead — Editorial Header, zero KPI box clutter */}
+        <header
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'space-between',
+            gap: 16,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ minWidth: 0, maxWidth: 640 }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
+              <h1
+                style={{
+                  fontSize: 24,
+                  lineHeight: '30px',
+                  fontWeight: 660,
+                  letterSpacing: '-0.028em',
+                  margin: 0,
+                  color: 'var(--text-primary)',
+                }}
+              >
+                {briefing?.greeting || 'Today'}
+              </h1>
+              <span
+                className="tabular-nums"
+                style={{
+                  fontSize: 13,
+                  color: 'var(--text-tertiary)',
+                  fontWeight: 450,
+                }}
+              >
+                {dateLine}
+              </span>
             </div>
-            <h1
-              style={{
-                fontSize: 26,
-                lineHeight: '32px',
-                fontWeight: 670,
-                letterSpacing: '-0.03em',
-                margin: '0 0 6px 0',
-                color: 'var(--text-primary)',
-              }}
-            >
-              {briefing?.greeting || 'Today’s briefing'}
-            </h1>
-            <p style={{ font: 'var(--Body1)', color: 'var(--text-secondary)', margin: 0 }}>
-              {loading && !briefing
-                ? 'Preparing your personal briefing…'
-                : briefing?.headline || 'Organize your inbox to surface what matters most today.'}
-            </p>
+
+            {/* Quiet inline interactive status strip — replaces 4 generic KPI boxes */}
+            {loading && !briefing ? (
+              <p style={{ fontSize: 13.5, color: 'var(--text-tertiary)', margin: '6px 0 0 0' }}>
+                Preparing your briefing…
+              </p>
+            ) : (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 6,
+                  marginTop: 6,
+                  fontSize: 13,
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                {inlineStats.length > 0 ? (
+                  inlineStats.map((stat, idx) => (
+                    <React.Fragment key={stat.id}>
+                      {idx > 0 && (
+                        <span aria-hidden="true" style={{ color: 'var(--border-default)' }}>
+                          ·
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="today-stat-link"
+                        onClick={() => (onJumpSplit ? onJumpSplit(stat.id) : onOpenInbox())}
+                      >
+                        <strong
+                          className="tabular-nums"
+                          style={{
+                            fontWeight: 620,
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          {stat.count}
+                        </strong>
+                        <span>{stat.label}</span>
+                      </button>
+                    </React.Fragment>
+                  ))
+                ) : (
+                  <span>Inbox clear — nothing urgent right now.</span>
+                )}
+              </div>
+            )}
           </div>
 
           {showActions && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-            <button className="btn btn-solid btn-sm" onClick={onSync} disabled={syncing}>
-              <RefreshCw size={13.5} className={syncing ? 'spin' : ''} />
-              <span>{syncing ? 'Syncing mail…' : 'Sync mail'}</span>
-            </button>
-            <button
-              className="btn btn-outline btn-sm"
-              onClick={() => onRunOrganize(untriagedCount === 0)}
-              disabled={isOrganizing}
-            >
-              <Layers size={13.5} style={{ color: 'var(--icon-primary)' }} />
-              <span>
-                {isOrganizing
-                  ? `Organizing ${organizeStatus?.completed}/${organizeStatus?.total}…`
-                  : untriagedCount > 0
-                    ? `Organize (${untriagedCount})`
-                    : 'Re-organize'}
-              </span>
-            </button>
-            <button className="btn btn-ghost btn-sm" onClick={onRefreshBriefing} disabled={loading}>
-              <RefreshCw size={13.5} className={loading ? 'spin' : ''} />
-              <span>Refresh</span>
-            </button>
-          </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn btn-solid btn-sm"
+                onClick={onSync}
+                disabled={syncing}
+              >
+                <RefreshCw size={13} className={syncing ? 'spin' : ''} aria-hidden="true" />
+                <span>{syncing ? 'Syncing…' : 'Sync'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={() => onRunOrganize(untriagedCount === 0)}
+                disabled={isOrganizing}
+              >
+                <Layers size={13} aria-hidden="true" />
+                <span>
+                  {isOrganizing
+                    ? `Organizing ${organizeStatus?.completed}/${organizeStatus?.total}…`
+                    : untriagedCount > 0
+                      ? `Organize (${untriagedCount})`
+                      : 'Re-organize'}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 30, height: 30 }}
+                onClick={onRefreshBriefing}
+                disabled={loading}
+                title="Refresh briefing"
+                aria-label="Refresh briefing"
+              >
+                <RotateCw size={13.5} className={loading ? 'spin' : ''} />
+              </button>
+            </div>
           )}
-        </div>
+        </header>
 
-        {/* Commitment & Follow-up Radar — prominent top-of-Today panel */}
+        {/* Unified Commitment & Follow-up Ledger */}
         <CommitmentRadar
           data={commitments}
           scanning={scanningCommitments}
@@ -140,345 +230,399 @@ export const TodayView: React.FC<Props> = ({
           onNudge={onNudgeCommitment}
         />
 
-        {/* Calm KPI strip */}
-        {briefing && (
-          <div className="today-stats-grid">
-            {(
-              [
-                { id: 'priority', label: 'Priority', value: briefing.counts.priority, accent: 'var(--state-info)' },
-                { id: 'drafts', label: 'Drafts ready', value: briefing.counts.draftsReady, accent: 'var(--state-success)' },
-                { id: 'waiting', label: 'Waiting on others', value: briefing.counts.waiting, accent: 'var(--state-warning)' },
-                { id: 'digest', label: 'Quiet digests', value: briefing.counts.digest, accent: 'var(--text-secondary)' },
-              ] as const
-            ).map((stat) => (
+        {/* Golden-Ratio Asymmetric Editorial Grid */}
+        <div className="today-editorial-grid">
+          {/* Primary Focus Column (~62%) */}
+          <main style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                paddingBottom: 4,
+              }}
+            >
+              <h2 style={SECTION_LABEL_STYLE}>Needs attention</h2>
               <button
-                key={stat.id}
                 type="button"
-                onClick={() => (onJumpSplit ? onJumpSplit(stat.id) : onOpenInbox())}
+                className="btn btn-ghost btn-xs"
+                style={{ color: 'var(--text-tertiary)', height: 24 }}
+                onClick={onOpenInbox}
+              >
+                <span>Open inbox</span>
+                <ArrowRight size={12} aria-hidden="true" />
+              </button>
+            </div>
+
+            {!briefing || briefing.attentionItems.length === 0 ? (
+              <div
                 style={{
-                  background: 'var(--fill-container)',
-                  border: '1px solid var(--border-default)',
-                  boxShadow: 'var(--shadow-card)',
-                  borderRadius: 'var(--radius-12)',
-                  padding: '13px 15px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'flex-start',
-                  gap: 4,
-                  cursor: 'pointer',
-                  textAlign: 'left',
-                  transition: 'border-color 140ms ease, transform 130ms var(--ease-out)',
+                  padding: '28px 0',
+                  borderTop: '1px solid var(--border-subtle)',
+                  color: 'var(--text-tertiary)',
+                  fontSize: 13.5,
                 }}
               >
-                <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>{stat.label}</span>
-                <span
-                  className="tabular-nums"
-                  style={{
-                    fontSize: 24,
-                    lineHeight: '28px',
-                    fontWeight: 660,
-                    letterSpacing: '-0.025em',
-                    color: stat.value > 0 ? stat.accent : 'var(--text-tertiary)',
-                  }}
-                >
-                  {stat.value}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* Main 2-column Briefing Grid */}
-        <div className="today-main-grid">
-          {/* Left column: Needs Your Attention + Waiting On */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-            <section>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-                <h2 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>Needs your attention</h2>
-                <button className="btn btn-ghost btn-xs" onClick={onOpenInbox}>
-                  Open inbox <ArrowRight size={12} />
-                </button>
+                {isOrganizing
+                  ? 'Scanning your inbox…'
+                  : 'Nothing urgent needs your reply right now.'}
               </div>
-
-              <div className="setting-list" style={{ padding: 6 }}>
-                {!briefing || briefing.attentionItems.length === 0 ? (
-                  <div style={{ padding: '24px 14px', textAlign: 'center', color: 'var(--text-tertiary)' }}>
-                    {isOrganizing
-                      ? 'Your personal AI is scanning your inbox…'
-                      : 'Nothing urgent needs your attention right now.'}
-                  </div>
-                ) : (
-                  briefing.attentionItems.map((item) => (
-                    <button
-                      key={item.threadId}
-                      onClick={() => onOpenThread(item.threadId)}
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column' }}>
+                {briefing.attentionItems.map((item) => (
+                  <button
+                    key={item.threadId}
+                    type="button"
+                    className="today-row"
+                    onClick={() => onOpenThread(item.threadId)}
+                    style={{
+                      borderTop: '1px solid var(--border-subtle)',
+                      borderRadius: 6,
+                      padding: '13px 10px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                    }}
+                  >
+                    <div
                       style={{
-                        width: '100%',
-                        textAlign: 'left',
-                        background: 'transparent',
-                        border: 'none',
-                        borderRadius: 'var(--radius-12)',
-                        padding: '12px 12px',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 5,
-                        transition: 'background 150ms',
-                      }}
-                      onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--fill-hover)')}
-                      onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
-                          <span
-                            style={{
-                              width: 7,
-                              height: 7,
-                              borderRadius: 99,
-                              background: item.urgency === 'high' ? 'var(--state-warning)' : 'var(--state-info)',
-                              flexShrink: 0,
-                            }}
-                          />
-                          <span
-                            style={{
-                              font: 'var(--Title2-Emphasized)',
-                              color: 'var(--text-primary)',
-                              whiteSpace: 'nowrap',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                            }}
-                          >
-                            {item.sender}
-                          </span>
-                        </div>
-                        {item.hasDraft && (
-                          <span className="pill pill-green" style={{ flexShrink: 0 }}>
-                            <FileEdit size={11} />
-                            Draft ready
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ font: 'var(--Body2)', color: 'var(--text-primary)', fontWeight: 500 }}>
-                        {item.subject}
-                      </div>
-                      <div style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>{renderInlineMarkdown(item.summary)}</div>
-                      <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>{item.reason}</div>
-                    </button>
-                  ))
-                )}
-              </div>
-            </section>
-
-            {/* Waiting On Others */}
-            <section>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 10 }}>
-                <Clock size={15} style={{ color: 'var(--state-warning)' }} />
-                <h2 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>Waiting on others</h2>
-              </div>
-              <div className="setting-list" style={{ padding: 6 }}>
-                {!briefing || briefing.waitingItems.length === 0 ? (
-                  <div style={{ padding: '18px 14px', color: 'var(--text-tertiary)', font: 'var(--Body2)' }}>
-                    No pending follow-ups.
-                  </div>
-                ) : (
-                  briefing.waitingItems.map((w) => (
-                    <button
-                      key={w.threadId}
-                      onClick={() => onOpenThread(w.threadId)}
-                      style={{
-                        width: '100%',
-                        textAlign: 'left',
-                        background: 'transparent',
-                        border: 'none',
-                        borderRadius: 'var(--radius-12)',
-                        padding: '10px 12px',
-                        cursor: 'pointer',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
                         gap: 12,
+                        width: '100%',
                       }}
-                      onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--fill-hover)')}
-                      onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
                     >
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ font: 'var(--Title2-regular)', color: 'var(--text-primary)' }}>{w.subject}</div>
-                        <div style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>
-                          To {w.recipient} · No reply for {w.waitingDays}d
-                        </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                        {item.urgency === 'high' && (
+                          <span
+                            aria-label="Urgent"
+                            style={{
+                              width: 5,
+                              height: 5,
+                              borderRadius: 99,
+                              background: 'var(--state-warning)',
+                              flexShrink: 0,
+                            }}
+                          />
+                        )}
+                        <span
+                          style={{
+                            fontSize: 12.5,
+                            fontWeight: 540,
+                            color: 'var(--text-secondary)',
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
+                        >
+                          {item.sender}
+                        </span>
                       </div>
-                      <span className="pill pill-orange">Follow up</span>
-                    </button>
-                  ))
+
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                        {item.hasDraft && (
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: 560,
+                              color: 'var(--state-success)',
+                            }}
+                          >
+                            Draft ready
+                          </span>
+                        )}
+                        <ArrowUpRight
+                          size={13}
+                          className="today-row-hover-reveal"
+                          style={{ color: 'var(--text-tertiary)' }}
+                          aria-hidden="true"
+                        />
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        fontSize: 14.5,
+                        lineHeight: '20px',
+                        fontWeight: 590,
+                        letterSpacing: '-0.012em',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      {item.subject}
+                    </div>
+
+                    <div
+                      style={{
+                        fontSize: 13,
+                        lineHeight: '19px',
+                        color: 'var(--text-secondary)',
+                        display: '-webkit-box',
+                        WebkitLineClamp: 2,
+                        WebkitBoxOrient: 'vertical',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      {renderInlineMarkdown(item.summary)}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </main>
+
+          {/* Secondary Quiet Rail (~38%) */}
+          <aside className="today-rail" aria-label="Schedule and quiet digests">
+            {/* Upcoming Dates — crisp tabular typography, ZERO rainbow pills */}
+            <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <h2 style={SECTION_LABEL_STYLE}>Upcoming dates</h2>
+                {allDates.length > 6 && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    style={{ color: 'var(--text-tertiary)', height: 22, fontSize: 11.5 }}
+                    onClick={() => setShowAllDates((v) => !v)}
+                  >
+                    {showAllDates ? 'Show less' : `All (${allDates.length})`}
+                  </button>
                 )}
               </div>
-            </section>
-          </div>
 
-          {/* Right column: Deadlines & Upcoming + Quiet Digest */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-            <section>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 10 }}>
-                <Calendar size={15} style={{ color: 'var(--icon-emphasis)' }} />
-                <h2 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>Deadlines & upcoming</h2>
-              </div>
-              <div className="setting-list" style={{ padding: 6 }}>
-                {!briefing || briefing.upcomingDates.length === 0 ? (
-                  <div style={{ padding: '18px 14px', color: 'var(--text-tertiary)', font: 'var(--Body2)' }}>
-                    No dates or bills extracted yet.
-                  </div>
-                ) : (
-                  briefing.upcomingDates.map((d, idx) => (
+              {visibleDates.length === 0 ? (
+                <div style={{ fontSize: 13, color: 'var(--text-tertiary)', padding: '4px 0' }}>
+                  No upcoming dates detected.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column' }}>
+                  {visibleDates.map((d, idx) => (
                     <button
                       key={`${d.threadId}-${idx}`}
+                      type="button"
+                      className="today-row"
                       onClick={() => onOpenThread(d.threadId)}
                       style={{
-                        width: '100%',
-                        textAlign: 'left',
-                        background: 'transparent',
-                        border: 'none',
-                        borderRadius: 'var(--radius-12)',
-                        padding: '10px 12px',
-                        cursor: 'pointer',
+                        borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
+                        padding: '8px 10px',
                         display: 'flex',
-                        flexDirection: 'column',
-                        alignItems: 'flex-start',
-                        gap: 5,
+                        alignItems: 'baseline',
+                        justifyContent: 'space-between',
+                        gap: 12,
                       }}
-                      onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--fill-hover)')}
-                      onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, width: '100%', flexWrap: 'wrap' }}>
-                        <span style={{ font: 'var(--Body2)', color: 'var(--text-primary)', fontWeight: 500 }}>
-                          {d.label}
-                        </span>
-                        <span
-                          className={`pill ${
-                            d.type === 'deadline'
-                              ? 'pill-orange'
-                              : d.type === 'travel'
-                                ? 'pill-teal'
-                                : d.type === 'bill'
-                                  ? 'pill-purple'
-                                  : 'pill-blue'
-                          }`}
-                          style={{ flexShrink: 0 }}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div
+                          style={{
+                            fontSize: 13,
+                            lineHeight: '18px',
+                            fontWeight: 520,
+                            color: 'var(--text-primary)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
                         >
-                          {d.date}
-                        </span>
+                          {d.label}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 12,
+                            lineHeight: '17px',
+                            color: 'var(--text-tertiary)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {d.subject}
+                        </div>
                       </div>
-                      <div
+                      <span
+                        className="tabular-nums"
                         style={{
-                          font: 'var(--Label-regular)',
-                          color: 'var(--text-tertiary)',
-                          width: '100%',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
+                          fontSize: 12,
+                          fontWeight: 520,
+                          color: d.type === 'deadline' ? 'var(--text-primary)' : 'var(--text-tertiary)',
                           whiteSpace: 'nowrap',
+                          flexShrink: 0,
                         }}
                       >
-                        {d.subject}
-                      </div>
+                        {d.date}
+                      </span>
                     </button>
-                  ))
-                )}
-              </div>
+                  ))}
+                </div>
+              )}
             </section>
 
-            {/* Quiet Digest */}
-            <section>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Newspaper size={15} style={{ color: 'var(--icon-secondary)' }} />
-                  <h2 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>Quiet digest</h2>
+            {/* Waiting On Others — only shown when non-empty */}
+            {briefing && briefing.waitingItems.length > 0 && (
+              <section
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  paddingTop: 18,
+                  borderTop: '1px solid var(--border-subtle)',
+                }}
+              >
+                <h2 style={SECTION_LABEL_STYLE}>Waiting on reply</h2>
+                <div style={{ display: 'flex', flexDirection: 'column' }}>
+                  {briefing.waitingItems.map((w, idx) => (
+                    <button
+                      key={w.threadId}
+                      type="button"
+                      className="today-row"
+                      onClick={() => onOpenThread(w.threadId)}
+                      style={{
+                        borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
+                        padding: '8px 10px',
+                        display: 'flex',
+                        alignItems: 'baseline',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 520,
+                            color: 'var(--text-primary)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {w.subject}
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>
+                          To {w.recipient}
+                        </div>
+                      </div>
+                      <span
+                        className="tabular-nums"
+                        style={{
+                          fontSize: 12,
+                          color: 'var(--text-tertiary)',
+                          flexShrink: 0,
+                        }}
+                      >
+                        {w.waitingDays}d
+                      </span>
+                    </button>
+                  ))}
                 </div>
+              </section>
+            )}
+
+            {/* Quiet Digest */}
+            <section
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+                paddingTop: 18,
+                borderTop: '1px solid var(--border-subtle)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <h2 style={SECTION_LABEL_STYLE}>Quiet digest</h2>
                 {briefing && briefing.digestThreadIds.length > 0 && (
                   <button
-                    className="btn btn-secondary btn-xs"
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    style={{ color: 'var(--text-secondary)', height: 24 }}
                     onClick={() => onArchiveDigests(briefing.digestThreadIds)}
                     disabled={archivingDigests}
                   >
-                    {archivingDigests ? <RefreshCw size={12} className="spin" /> : <Archive size={12} />}
+                    {archivingDigests ? (
+                      <RefreshCw size={11.5} className="spin" aria-hidden="true" />
+                    ) : (
+                      <Archive size={11.5} aria-hidden="true" />
+                    )}
                     <span>{archivingDigests ? 'Archiving…' : `Archive all (${briefing.digestThreadIds.length})`}</span>
                   </button>
                 )}
               </div>
-              <div className="setting-list" style={{ padding: 6 }}>
-                {!briefing || briefing.digestSummary.length === 0 ? (
-                  <div style={{ padding: '18px 14px', color: 'var(--text-tertiary)', font: 'var(--Body2)' }}>
-                    All newsletters, receipts, and promos are cleared.
-                  </div>
-                ) : (
-                  briefing.digestSummary.map((d) => (
+
+              {!briefing || briefing.digestSummary.length === 0 ? (
+                <div style={{ fontSize: 13, color: 'var(--text-tertiary)', padding: '4px 0' }}>
+                  All newsletters and receipts cleared.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column' }}>
+                  {briefing.digestSummary.slice(0, 6).map((d, idx) => (
                     <button
                       key={d.threadId}
+                      type="button"
+                      className="today-row"
                       onClick={() => onOpenThread(d.threadId)}
                       style={{
-                        width: '100%',
-                        textAlign: 'left',
-                        background: 'transparent',
-                        border: 'none',
-                        borderRadius: 'var(--radius-12)',
-                        padding: '9px 12px',
-                        cursor: 'pointer',
+                        borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
+                        padding: '8px 10px',
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 2,
                       }}
-                      onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--fill-hover)')}
-                      onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
                     >
-                      <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-primary)' }}>{d.source}</span>
-                      <span style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>{renderInlineMarkdown(d.takeaway)}</span>
+                      <span style={{ fontSize: 12.5, fontWeight: 560, color: 'var(--text-primary)' }}>
+                        {d.source}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 12,
+                          lineHeight: '17px',
+                          color: 'var(--text-secondary)',
+                          display: '-webkit-box',
+                          WebkitLineClamp: 2,
+                          WebkitBoxOrient: 'vertical',
+                          overflow: 'hidden',
+                        }}
+                      >
+                        {renderInlineMarkdown(d.takeaway)}
+                      </span>
                     </button>
-                  ))
-                )}
-              </div>
+                  ))}
+                </div>
+              )}
             </section>
 
-            {/* Quick Ask Inbox card */}
+            {/* Quiet inline command trigger */}
             <button
+              type="button"
+              className="today-row"
               onClick={onOpenAsk}
               style={{
-                background: 'var(--fill-container)',
-                border: '1px solid var(--border-default)',
-                boxShadow: 'var(--shadow-card)',
-                borderRadius: 'var(--radius-12)',
-                padding: '13px 15px',
-                cursor: 'pointer',
-                textAlign: 'left',
+                borderTop: '1px solid var(--border-subtle)',
+                borderRadius: 0,
+                padding: '14px 10px 6px 10px',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                gap: 12,
-                transition: 'border-color 140ms ease, background 140ms ease',
+                gap: 10,
               }}
-              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--fill-hover)')}
-              onMouseLeave={(e) => (e.currentTarget.style.background = 'var(--fill-container)')}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <Search size={15} style={{ color: 'var(--icon-secondary)' }} />
-                <div>
-                  <div style={{ font: 'var(--Title2-regular)', color: 'var(--text-primary)' }}>Ask your inbox</div>
-                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
-                    “Which emails still need a reply from me?”
-                  </div>
-                </div>
-              </div>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--text-secondary)' }}>
+                <Search size={13.5} style={{ color: 'var(--text-tertiary)' }} aria-hidden="true" />
+                <span>Ask Daily Mail or run an action…</span>
+              </span>
               <kbd
                 style={{
                   fontFamily: 'var(--font-family-code)',
                   fontSize: 11,
                   color: 'var(--text-tertiary)',
                   padding: '2px 6px',
-                  borderRadius: 6,
+                  borderRadius: 5,
                   border: '1px solid var(--border-default)',
                 }}
               >
                 ⌘K
               </kbd>
             </button>
-          </div>
+          </aside>
         </div>
       </div>
     </div>
