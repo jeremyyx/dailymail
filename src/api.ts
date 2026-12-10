@@ -7,6 +7,8 @@ import type {
   CalendarEventItem,
   CalendarInvite,
   CalendarSource,
+  CommitmentItem,
+  CommitmentRadarData,
   ContactItem,
   ExpenseItem,
   FreeSlot,
@@ -531,4 +533,29 @@ export const api = {
     }),
 
   deleteExpense: (id: string) => request<{ ok: boolean }>(`/api/expenses/${id}`, { method: 'DELETE' }),
+
+  // Commitment & Follow-up Radar
+  getCommitments: (accountId = 'all', threadId?: string) => {
+    const params = new URLSearchParams({ accountId });
+    if (threadId) params.set('threadId', threadId);
+    return request<CommitmentRadarData>(`/api/commitments?${params.toString()}`);
+  },
+
+  updateCommitment: (id: string, patch: { status?: 'open' | 'done' | 'dismissed'; snoozedUntil?: string | null }) =>
+    request<{ commitment: CommitmentItem }>(`/api/commitments/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  nudgeCommitment: (id: string, style: 'gentle' | 'direct' = 'gentle') =>
+    request<{ threadId: string; draft: string }>(`/api/commitments/${id}/nudge`, {
+      method: 'POST',
+      body: JSON.stringify({ style }),
+    }),
+
+  scanCommitments: (accountId = 'all', rescan = false) =>
+    request<{ ok: boolean; scanned: number; found: number }>('/api/commitments/scan', {
+      method: 'POST',
+      body: JSON.stringify({ accountId, rescan }),
+    }),
 };

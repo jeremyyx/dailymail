@@ -918,11 +918,19 @@ select:focus-visible,
   align-items: start;
 }
 
+.commitment-radar-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
 @media (max-width: 1024px) {
   .today-stats-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .today-main-grid {
+  .today-main-grid,
+  .commitment-radar-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }

@@ -284,6 +284,29 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_expenses_account_date ON expenses(account_id, expense_date DESC);
+
+  CREATE TABLE IF NOT EXISTS commitments (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    counterparty_name TEXT NOT NULL DEFAULT '',
+    counterparty_email TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL,
+    quote TEXT NOT NULL DEFAULT '',
+    due_date TEXT,
+    due_label TEXT,
+    promised_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    snoozed_until TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE,
+    FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_commitments_account_status ON commitments(account_id, status, direction);
+  CREATE INDEX IF NOT EXISTS idx_commitments_thread ON commitments(thread_id);
 `);
 
 // Safe idempotent column migrations for pre-existing local databases
@@ -299,6 +322,7 @@ ensureColumn('threads', 'is_spam', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'unsubscribed', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'remind_if_no_reply_at', 'TEXT');
 ensureColumn('threads', 'ai_suggested_event_json', 'TEXT');
+ensureColumn('threads', 'commitments_scanned', 'INTEGER NOT NULL DEFAULT 0');
 
 ensureColumn('messages', 'bcc_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('messages', 'list_unsubscribe', 'TEXT');
@@ -981,6 +1005,75 @@ export function serializeCalendarEvent(row: CalendarEventRow) {
     meetingUrl: row.meeting_url,
     isAllDay: Boolean(row.is_all_day),
     status: row.status,
+  };
+}
+
+export interface CommitmentRow {
+  id: string;
+  account_id: string;
+  thread_id: string;
+  direction: 'made_by_me' | 'waiting_on_them';
+  counterparty_name: string;
+  counterparty_email: string;
+  summary: string;
+  quote: string;
+  due_date: string | null;
+  due_label: string | null;
+  promised_at: string;
+  status: 'open' | 'done' | 'dismissed';
+  snoozed_until: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export function serializeCommitment(row: CommitmentRow, threadSubject = '') {
+  const now = new Date();
+  const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  let isOverdue = false;
+  let daysOverdue = 0;
+  let isDueToday = false;
+
+  if (row.due_date && /^\d{4}-\d{2}-\d{2}$/.test(row.due_date)) {
+    const [y, m, d] = row.due_date.split('-').map(Number);
+    const dueMidnight = new Date(y, m - 1, d).getTime();
+    const diffDays = Math.floor((todayMidnight - dueMidnight) / (24 * 3600 * 1000));
+    if (diffDays > 0) {
+      isOverdue = true;
+      daysOverdue = diffDays;
+    } else if (diffDays === 0) {
+      isDueToday = true;
+    }
+  }
+
+  const promisedMs = Date.parse(row.promised_at) || now.getTime();
+  const waitingDays = Math.max(0, Math.floor((now.getTime() - promisedMs) / (24 * 3600 * 1000)));
+  // If no explicit due_date on waiting_on_them and waiting >= 3 days, treat as overdue follow-up
+  if (!row.due_date && row.direction === 'waiting_on_them' && waitingDays >= 3) {
+    isOverdue = true;
+    daysOverdue = waitingDays - 2;
+  }
+
+  return {
+    id: row.id,
+    accountId: row.account_id,
+    threadId: row.thread_id,
+    threadSubject,
+    direction: row.direction,
+    counterpartyName: row.counterparty_name,
+    counterpartyEmail: row.counterparty_email,
+    summary: row.summary,
+    quote: row.quote,
+    dueDate: row.due_date,
+    dueLabel: row.due_label,
+    promisedAt: row.promised_at,
+    status: row.status,
+    snoozedUntil: row.snoozed_until,
+    isOverdue,
+    isDueToday,
+    daysOverdue,
+    waitingDays,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 

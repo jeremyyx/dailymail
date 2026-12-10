@@ -424,6 +424,36 @@ export interface AiProviderConfig {
   source: 'database' | 'env' | 'discovery';
 }
 
+export interface CommitmentItem {
+  id: string;
+  accountId: string;
+  threadId: string;
+  threadSubject: string;
+  direction: 'made_by_me' | 'waiting_on_them';
+  counterpartyName: string;
+  counterpartyEmail: string;
+  summary: string;
+  quote: string;
+  dueDate: string | null;
+  dueLabel: string | null;
+  promisedAt: string;
+  status: 'open' | 'done' | 'dismissed';
+  snoozedUntil: string | null;
+  isOverdue: boolean;
+  isDueToday: boolean;
+  daysOverdue: number;
+  waitingDays: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CommitmentRadarData {
+  madeByMe: CommitmentItem[];
+  waitingOnThem: CommitmentItem[];
+  overdueCount: number;
+  totalOpen: number;
+}
+
 export interface AiModelInfo {
   id: string;
   aliases: string[];

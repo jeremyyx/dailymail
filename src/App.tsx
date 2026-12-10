@@ -4,6 +4,8 @@ import { api } from './api';
 import type {
   AiRule,
   BriefingData,
+  CommitmentItem,
+  CommitmentRadarData,
   InboxSplit,
   MailAccount,
   MailMessage,
@@ -82,6 +84,8 @@ export function App() {
   const [briefing, setBriefing] = useState<BriefingData | null>(null);
   const [loadingBriefing, setLoadingBriefing] = useState(false);
   const briefingReqSeqRef = useRef(0);
+  const [commitments, setCommitments] = useState<CommitmentRadarData | null>(null);
+  const [scanningCommitments, setScanningCommitments] = useState(false);
   const [rules, setRules] = useState<AiRule[]>([]);
 
   const [organizeStatus, setOrganizeStatus] = useState<OrganizeStatus | null>(null);
@@ -164,6 +168,15 @@ export function App() {
     try {
       const res = await api.getLabels(accId || 'all');
       setLabels(res.labels);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const loadCommitments = useCallback(async (accId?: string | null) => {
+    try {
+      const res = await api.getCommitments(accId || 'all');
+      setCommitments(res);
     } catch {
       // ignore
     }
@@ -428,10 +441,11 @@ export function App() {
     if (!activeAccountId) return;
     if (activeNav === 'today') {
       void loadBriefing(activeAccountId, false);
+      void loadCommitments(activeAccountId);
     } else if (activeNav === 'scheduled') {
       void loadScheduled(activeAccountId);
     }
-  }, [activeAccountId, activeNav, loadBriefing, loadScheduled]);
+  }, [activeAccountId, activeNav, loadBriefing, loadCommitments, loadScheduled]);
 
   // Poll account syncStatus when backend is actively syncing (only re-binds when account changes)
   useEffect(() => {
@@ -1191,6 +1205,87 @@ export function App() {
     handleTrash,
   ]);
 
+  const handleScanCommitments = useCallback(async () => {
+    if (!activeAccountId || scanningCommitments) return;
+    setScanningCommitments(true);
+    try {
+      const res = await api.scanCommitments(activeAccountId, true);
+      await loadCommitments(activeAccountId);
+      pushToast(
+        res.found > 0
+          ? `Radar scanned ${res.scanned} threads — ${res.found} active commitment${res.found === 1 ? '' : 's'} tracked`
+          : `Radar scanned ${res.scanned} threads — all clear`
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Commitment scan failed');
+    } finally {
+      setScanningCommitments(false);
+    }
+  }, [activeAccountId, scanningCommitments, loadCommitments, pushToast]);
+
+  const removeCommitmentOptimistically = useCallback((id: string) => {
+    setCommitments((prev) => {
+      if (!prev) return prev;
+      const madeByMe = prev.madeByMe.filter((c) => c.id !== id);
+      const waitingOnThem = prev.waitingOnThem.filter((c) => c.id !== id);
+      const all = [...madeByMe, ...waitingOnThem];
+      return {
+        madeByMe,
+        waitingOnThem,
+        overdueCount: all.filter((c) => c.isOverdue).length,
+        totalOpen: all.length,
+      };
+    });
+  }, []);
+
+  const handleMarkCommitmentDone = useCallback(
+    (item: CommitmentItem) => {
+      removeCommitmentOptimistically(item.id);
+      void api.updateCommitment(item.id, { status: 'done' }).catch(() => {
+        if (activeAccountId) void loadCommitments(activeAccountId);
+      });
+      pushToast('Marked commitment completed', 'Undo', () => {
+        void api.updateCommitment(item.id, { status: 'open' }).then(() => {
+          if (activeAccountId) void loadCommitments(activeAccountId);
+        });
+      });
+    },
+    [activeAccountId, loadCommitments, pushToast, removeCommitmentOptimistically]
+  );
+
+  const handleDismissCommitment = useCallback(
+    (item: CommitmentItem) => {
+      removeCommitmentOptimistically(item.id);
+      void api.updateCommitment(item.id, { status: 'dismissed' }).catch(() => {
+        if (activeAccountId) void loadCommitments(activeAccountId);
+      });
+      pushToast('Dismissed commitment', 'Undo', () => {
+        void api.updateCommitment(item.id, { status: 'open' }).then(() => {
+          if (activeAccountId) void loadCommitments(activeAccountId);
+        });
+      });
+    },
+    [activeAccountId, loadCommitments, pushToast, removeCommitmentOptimistically]
+  );
+
+  const handleNudgeCommitment = useCallback(
+    async (item: CommitmentItem) => {
+      try {
+        const res = await api.nudgeCommitment(item.id, 'gentle');
+        invalidateCaches(res.threadId);
+        await handleJumpToThread(res.threadId);
+        pushToast(
+          item.direction === 'waiting_on_them'
+            ? 'Gentle nudge draft ready — press ⌘Enter to send'
+            : 'Follow-through draft ready — press ⌘Enter to send'
+        );
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : 'Could not draft follow-up');
+      }
+    },
+    [handleJumpToThread, invalidateCaches, pushToast]
+  );
+
   const activeAccount =
     activeAccountId === 'all' ? accounts[0] || null : accounts.find((a) => a.id === activeAccountId) || null;
   const undoSendSeconds = profile?.undoSendSeconds ?? 8;
@@ -1381,13 +1476,20 @@ export function App() {
         {activeNav === 'today' && (
           <TodayView
             briefing={briefing}
+            commitments={commitments}
+            scanningCommitments={scanningCommitments}
             loading={loadingBriefing}
             syncing={syncing}
             archivingDigests={archivingBulk}
             organizeStatus={organizeStatus}
             untriagedCount={counts.untriaged}
             onSync={handleSync}
-            onRefreshBriefing={() => activeAccountId && void loadBriefing(activeAccountId, true)}
+            onRefreshBriefing={() => {
+              if (activeAccountId) {
+                void loadBriefing(activeAccountId, true);
+                void loadCommitments(activeAccountId);
+              }
+            }}
             onRunOrganize={handleRunOrganize}
             onOpenThread={handleJumpToThread}
             onArchiveDigests={handleBulkArchive}
@@ -1408,6 +1510,10 @@ export function App() {
                 setInboxSplit(target);
               }
             }}
+            onScanCommitments={() => void handleScanCommitments()}
+            onMarkCommitmentDone={handleMarkCommitmentDone}
+            onDismissCommitment={handleDismissCommitment}
+            onNudgeCommitment={handleNudgeCommitment}
           />
         )}
 

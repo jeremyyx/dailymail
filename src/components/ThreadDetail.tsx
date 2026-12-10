@@ -29,7 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { ActionItem, MailAttachment, MailMessage, MailThread, ThreadLabel } from '../types';
+import type { ActionItem, CommitmentItem, MailAttachment, MailMessage, MailThread, ThreadLabel } from '../types';
 import { ComposerPanel, type ComposerMode } from './ComposerPanel';
 import { EmailBody } from './EmailBody';
 import { MarkdownText, renderInlineMarkdown } from './MarkdownText';
@@ -132,16 +132,31 @@ export const ThreadDetail: React.FC<Props> = ({
   const [creatingEvent, setCreatingEvent] = useState(false);
   const [composerMode, setComposerMode] = useState<ComposerMode>('reply');
   const [modeNonce, setModeNonce] = useState(0);
+  const [threadCommitments, setThreadCommitments] = useState<CommitmentItem[]>([]);
+  const [nudgingCommitmentId, setNudgingCommitmentId] = useState<string | null>(null);
   const topBarRef = useRef<HTMLDivElement>(null);
 
-  // Close sender / snooze popovers when switching threads, pressing Escape, or clicking outside
+  // Close sender / snooze popovers & load open commitments for this thread
   useEffect(() => {
     setSnoozeOpen(false);
     setSenderMenuOpen(false);
     setLabelsOpen(false);
     setCopiedOtp(false);
     setSelectedSlotIdx(0);
-  }, [thread?.id]);
+    setThreadCommitments([]);
+    if (!thread?.id) return;
+    let alive = true;
+    void api
+      .getCommitments(thread.accountId, thread.id)
+      .then((res) => {
+        if (!alive) return;
+        setThreadCommitments([...res.madeByMe, ...res.waitingOnThem]);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [thread?.id, thread?.accountId]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -725,6 +740,80 @@ export const ThreadDetail: React.FC<Props> = ({
           >
             {thread.subject}
           </h1>
+
+          {/* Open Commitment Radar Strip for this thread */}
+          {threadCommitments.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {threadCommitments.map((cmt) => {
+                const isWaiting = cmt.direction === 'waiting_on_them';
+                const busy = nudgingCommitmentId === cmt.id;
+                return (
+                  <div
+                    key={cmt.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                      padding: '9px 13px',
+                      borderRadius: 'var(--radius-12)',
+                      background: cmt.isOverdue ? 'var(--red-10)' : 'var(--fill-container)',
+                      border: `1px solid ${cmt.isOverdue ? 'rgba(229, 72, 77, 0.25)' : 'var(--border-default)'}`,
+                      boxShadow: cmt.isOverdue ? 'none' : 'var(--shadow-xs)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1, flexWrap: 'wrap' }}>
+                      <span className={`pill ${isWaiting ? 'pill-orange' : 'pill-blue'}`}>
+                        {isWaiting ? 'Waiting on them' : 'Promise I made'}
+                      </span>
+                      {cmt.isOverdue && (
+                        <span className="pill pill-red tabular-nums">Overdue {cmt.daysOverdue}d</span>
+                      )}
+                      <span style={{ fontSize: 13, fontWeight: 540, color: 'var(--text-primary)' }}>
+                        {cmt.summary}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-xs"
+                        style={{ height: 24 }}
+                        disabled={busy}
+                        onClick={async () => {
+                          setNudgingCommitmentId(cmt.id);
+                          try {
+                            const res = await api.nudgeCommitment(cmt.id, 'gentle');
+                            onUpdateThread({ ...thread, aiDraft: res.draft });
+                            onToast(isWaiting ? 'Gentle nudge draft ready below' : 'Follow-through draft ready below');
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : 'Could not draft follow-up');
+                          } finally {
+                            setNudgingCommitmentId(null);
+                          }
+                        }}
+                      >
+                        <span>{busy ? 'Drafting…' : isWaiting ? 'Gentle nudge' : 'Draft update'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        style={{ height: 24 }}
+                        onClick={() => {
+                          setThreadCommitments((prev) => prev.filter((x) => x.id !== cmt.id));
+                          void api.updateCommitment(cmt.id, { status: 'done' }).catch(() => {});
+                          onToast('Commitment marked done');
+                        }}
+                      >
+                        <Check size={12} />
+                        <span>Done</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           {/* One-Click Unsubscribe Banner (RFC 8058) */}
           {unsubUrl && !thread.unsubscribed && (

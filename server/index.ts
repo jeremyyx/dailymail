@@ -13,6 +13,7 @@ import {
   serializeAccount,
   serializeAttachment,
   serializeCalendarSource,
+  serializeCommitment,
   serializeExpense,
   serializeLabel,
   serializeMessage,
@@ -25,6 +26,7 @@ import {
   type AccountRow,
   type AttachmentRow,
   type CalendarSourceRow,
+  type CommitmentRow,
   type ExpenseRow,
   type LabelRow,
   type MessageRow,
@@ -48,6 +50,7 @@ import {
   analyzeAttachment,
   askInbox,
   composeNewEmailWithAi,
+  generateCommitmentFollowUpDraft,
   generateDraftForThread,
   getOrGenerateBriefing,
   getOrganizeJobState,
@@ -58,6 +61,7 @@ import {
   resetRuntimeAiConfig,
   runAiChat,
   saveRuntimeAiConfig,
+  scanAccountCommitments,
   testAiEndpoint,
   triageThread,
 } from './aiEngine.ts';
@@ -2008,6 +2012,108 @@ app.post('/api/calendar/create-invite', (req, res) => {
 });
 
 // =========================================================================
+// Commitment & Follow-up Radar (Promises I made / Waiting on them)
+// =========================================================================
+app.get('/api/commitments', (req, res) => {
+  const accountId = String(req.query.accountId || 'all');
+  const threadId = req.query.threadId ? String(req.query.threadId) : null;
+  const nowIso = new Date().toISOString();
+
+  const clauses = ["c.status = 'open'", 't.is_trashed = 0', 't.is_spam = 0', '(c.snoozed_until IS NULL OR c.snoozed_until <= ?)'];
+  const params: Array<string | number> = [nowIso];
+
+  if (accountId && accountId !== 'all') {
+    clauses.push('c.account_id = ?');
+    params.push(accountId);
+  }
+  if (threadId) {
+    clauses.push('c.thread_id = ?');
+    params.push(threadId);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT c.*, t.subject AS thread_subject
+       FROM commitments c
+       JOIN threads t ON t.id = c.thread_id
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY
+         CASE WHEN c.due_date IS NOT NULL THEN 0 ELSE 1 END ASC,
+         c.due_date ASC,
+         c.promised_at ASC
+       LIMIT 40`
+    )
+    .all(...params) as unknown as Array<CommitmentRow & { thread_subject: string }>;
+
+  const serialized = rows.map((r) => serializeCommitment(r, r.thread_subject || ''));
+  const sortPriority = (a: (typeof serialized)[number], b: (typeof serialized)[number]) => {
+    if (a.isOverdue !== b.isOverdue) return a.isOverdue ? -1 : 1;
+    if (a.daysOverdue !== b.daysOverdue) return b.daysOverdue - a.daysOverdue;
+    if (a.isDueToday !== b.isDueToday) return a.isDueToday ? -1 : 1;
+    return b.waitingDays - a.waitingDays;
+  };
+
+  const madeByMe = serialized.filter((c) => c.direction === 'made_by_me').sort(sortPriority);
+  const waitingOnThem = serialized.filter((c) => c.direction === 'waiting_on_them').sort(sortPriority);
+  const overdueCount = serialized.filter((c) => c.isOverdue).length;
+
+  res.json({
+    madeByMe,
+    waitingOnThem,
+    overdueCount,
+    totalOpen: serialized.length,
+  });
+});
+
+app.patch('/api/commitments/:id', (req, res) => {
+  const existing = db.prepare('SELECT * FROM commitments WHERE id = ?').get(req.params.id) as unknown as
+    | CommitmentRow
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Commitment not found' });
+    return;
+  }
+  const { status, snoozedUntil } = req.body || {};
+  const nextStatus =
+    status && ['open', 'done', 'dismissed'].includes(String(status)) ? String(status) : existing.status;
+  const nextSnooze = snoozedUntil !== undefined ? (snoozedUntil ? String(snoozedUntil) : null) : existing.snoozed_until;
+  const now = new Date().toISOString();
+
+  db.prepare('UPDATE commitments SET status = ?, snoozed_until = ?, updated_at = ? WHERE id = ?').run(
+    nextStatus,
+    nextSnooze,
+    now,
+    existing.id
+  );
+  const updated = db.prepare('SELECT * FROM commitments WHERE id = ?').get(existing.id) as unknown as CommitmentRow;
+  const thread = db.prepare('SELECT subject FROM threads WHERE id = ?').get(updated.thread_id) as
+    | { subject: string }
+    | undefined;
+  res.json({ commitment: serializeCommitment(updated, thread?.subject || '') });
+});
+
+app.post('/api/commitments/:id/nudge', async (req, res) => {
+  try {
+    const style = req.body?.style === 'direct' ? 'direct' : 'gentle';
+    const result = await generateCommitmentFollowUpDraft(req.params.id, style);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Could not generate follow-up draft' });
+  }
+});
+
+app.post('/api/commitments/scan', async (req, res) => {
+  try {
+    const accountId = String(req.body?.accountId || 'all');
+    const rescan = Boolean(req.body?.rescan);
+    const result = await scanAccountCommitments(accountId, { priority: 0, limit: 12, rescan });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Commitment scan failed' });
+  }
+});
+
+// =========================================================================
 // Expenses / Invoices Auto-Aggregation & CSV/ZIP Export
 // =========================================================================
 app.get('/api/expenses', (req, res) => {
@@ -2470,6 +2576,43 @@ VP of Operations, Northstar Labs`;
     from_email: 'deals@cloudbox.example',
     body_text: 'Save 40% on CloudBox Annual plans this week only!',
   });
+
+  // Seed two realistic Demo 1 commitments (1 overdue Promise I made + 1 Waiting on them)
+  const twoDaysAgo = new Date(Date.now() - 2 * 24 * 3600 * 1000).toISOString();
+  const yesterdayIsoDate = new Date(Date.now() - 24 * 3600 * 1000).toISOString().slice(0, 10);
+  const fourDaysAgo = new Date(Date.now() - 4 * 24 * 3600 * 1000).toISOString();
+  db.prepare(`
+    INSERT INTO commitments (
+      id, account_id, thread_id, direction, counterparty_name, counterparty_email,
+      summary, quote, due_date, due_label, promised_at, status, created_at, updated_at
+    ) VALUES (?, ?, ?, 'made_by_me', '王总', 'boss@tiiny.ai', ?, ?, ?, 'Before EOD yesterday', ?, 'open', ?, ?)
+  `).run(
+    'cmt-demo1-boss',
+    demoAccountId,
+    bossThreadId,
+    'Confirm Northstar $18,500 contract terms & renewal cap',
+    '麻烦你用本地模型尽快帮我确认三件事，下班前回复我',
+    yesterdayIsoDate,
+    twoDaysAgo,
+    now.toISOString(),
+    now.toISOString()
+  );
+  db.prepare(`
+    INSERT INTO commitments (
+      id, account_id, thread_id, direction, counterparty_name, counterparty_email,
+      summary, quote, due_date, due_label, promised_at, status, created_at, updated_at
+    ) VALUES (?, ?, ?, 'waiting_on_them', 'Sarah Chen', 'sarah.chen@northstarlabs.io', ?, ?, ?, 'Mon (3d ago)', ?, 'open', ?, ?)
+  `).run(
+    'cmt-demo1-northstar',
+    demoAccountId,
+    contractThreadId,
+    'Return countersigned Q1 Enterprise Retainer PDF',
+    'Will send over our legal redlines and countersigned copy once reviewed',
+    yesterdayIsoDate,
+    fourDaysAgo,
+    now.toISOString(),
+    now.toISOString()
+  );
 
   // Configure internal domain tiiny.ai so External Recipient Guard works live on Demo 1 too
   db.prepare("UPDATE profile SET internal_domains = CASE WHEN internal_domains = '' THEN 'tiiny.ai' ELSE internal_domains END WHERE id = 'default'").run();

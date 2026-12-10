@@ -7,6 +7,7 @@ import {
   db,
   safeJsonParse,
   type AttachmentRow,
+  type CommitmentRow,
   type MessageRow,
   type ProfileRow,
   type RuleRow,
@@ -636,6 +637,16 @@ function buildPersonaSystemBlock(profile: ProfileRow, styleExamples: string): st
     .join('\n\n');
 }
 
+interface ExtractedCommitment {
+  direction: 'made_by_me' | 'waiting_on_them';
+  summary: string;
+  quote?: string;
+  dueDate?: string | null;
+  dueLabel?: string | null;
+  counterpartyName?: string;
+  counterpartyEmail?: string;
+}
+
 interface TriageResult {
   category: 'priority' | 'waiting' | 'fyi' | 'digest';
   urgency: 'high' | 'normal' | 'low';
@@ -653,6 +664,101 @@ interface TriageResult {
     preferredTimeHint?: string;
     location?: string;
   } | null;
+  commitments?: ExtractedCommitment[];
+}
+
+function persistThreadCommitments(
+  thread: ThreadRow,
+  messages: MessageRow[],
+  rawItems: ExtractedCommitment[] | undefined
+): number {
+  const now = new Date().toISOString();
+  const participants = safeJsonParse<Array<{ name: string; email: string }>>(thread.participants_json, []);
+  const accountRow = db.prepare('SELECT email FROM accounts WHERE id = ?').get(thread.account_id) as
+    | { email: string }
+    | undefined;
+  const myEmail = (accountRow?.email || '').toLowerCase();
+  const defaultCounterparty =
+    [...messages]
+      .reverse()
+      .find((m) => !m.is_from_me && m.from_email.toLowerCase() !== myEmail) || null;
+  const fallbackName =
+    defaultCounterparty?.from_name ||
+    participants.find((p) => p.email.toLowerCase() !== myEmail)?.name ||
+    participants[0]?.name ||
+    'Counterparty';
+  const fallbackEmail =
+    defaultCounterparty?.from_email ||
+    participants.find((p) => p.email.toLowerCase() !== myEmail)?.email ||
+    participants[0]?.email ||
+    '';
+
+  const existingRows = db
+    .prepare('SELECT * FROM commitments WHERE thread_id = ?')
+    .all(thread.id) as unknown as CommitmentRow[];
+  const closedSummaries = new Set(
+    existingRows
+      .filter((r) => r.status !== 'open')
+      .map((r) => `${r.direction}:${r.summary.toLowerCase().trim()}`)
+  );
+
+  // Replace open AI-extracted commitments for this thread cleanly
+  db.prepare("DELETE FROM commitments WHERE thread_id = ? AND status = 'open'").run(thread.id);
+
+  const items = Array.isArray(rawItems) ? rawItems.slice(0, 3) : [];
+  let savedCount = 0;
+
+  for (const raw of items) {
+    if (!raw || typeof raw !== 'object') continue;
+    const direction: 'made_by_me' | 'waiting_on_them' | null =
+      raw.direction === 'made_by_me' || raw.direction === 'waiting_on_them' ? raw.direction : null;
+    const summary = String(raw.summary || '').trim().slice(0, 140);
+    if (!direction || summary.length < 4) continue;
+
+    const dedupeKey = `${direction}:${summary.toLowerCase()}`;
+    if (closedSummaries.has(dedupeKey)) continue;
+
+    const quote = String(raw.quote || '').trim().slice(0, 160);
+    const dueDate =
+      raw.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(String(raw.dueDate).trim())
+        ? String(raw.dueDate).trim()
+        : null;
+    const dueLabel = raw.dueLabel ? String(raw.dueLabel).trim().slice(0, 48) : null;
+    const cpName = String(raw.counterpartyName || fallbackName).trim().slice(0, 80);
+    const cpEmail = String(raw.counterpartyEmail || fallbackEmail).trim().toLowerCase().slice(0, 120);
+
+    // Anchor promised_at to the latest relevant message in that direction
+    const anchorMsg =
+      direction === 'made_by_me'
+        ? [...messages].reverse().find((m) => Boolean(m.is_from_me)) || messages[messages.length - 1]
+        : [...messages].reverse().find((m) => !m.is_from_me) || messages[messages.length - 1];
+    const promisedAt = anchorMsg?.sent_at || thread.last_message_at || now;
+
+    db.prepare(`
+      INSERT INTO commitments (
+        id, account_id, thread_id, direction, counterparty_name, counterparty_email,
+        summary, quote, due_date, due_label, promised_at, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+    `).run(
+      `cmt-${crypto.randomUUID().slice(0, 12)}`,
+      thread.account_id,
+      thread.id,
+      direction,
+      cpName,
+      cpEmail,
+      summary,
+      quote,
+      dueDate,
+      dueLabel,
+      promisedAt,
+      now,
+      now
+    );
+    savedCount++;
+  }
+
+  db.prepare('UPDATE threads SET commitments_scanned = 1 WHERE id = ?').run(thread.id);
+  return savedCount;
 }
 
 export async function triageThread(
@@ -737,7 +843,8 @@ Return JSON with these exact keys:
   "tags": ["1 or 2 short lowercase tags like client, housing, tax, personal, travel, receipt, newsletter, promo"],
   "intentChips": ["If needsReply is true (or waiting), 3 short specific reply intents under 36 chars each; else []"],
   "matchedRuleIds": ["array of matching rule ids from Active User Rules, or []"],
-  "suggestedEvent": "If the email proposes scheduling a meeting/call/coffee/demo/sync, return {\"title\": \"Short clear meeting title\", \"durationMin\": 30, \"preferredTimeHint\": \"optional hint like Thu 2pm\", \"location\": \"optional Zoom/Meet/office\"}; otherwise null"
+  "suggestedEvent": "If the email proposes scheduling a meeting/call/coffee/demo/sync, return {\"title\": \"Short clear meeting title\", \"durationMin\": 30, \"preferredTimeHint\": \"optional hint like Thu 2pm\", \"location\": \"optional Zoom/Meet/office\"}; otherwise null",
+  "commitments": "Extract ONLY concrete, STILL-UNFULFILLED promises/commitments in human emails (never newsletters/promos/automated alerts). Return array (usually [] or 1-2 items) of {\"direction\": \"made_by_me\" (when USER promised to send/review/do something) | \"waiting_on_them\" (when the other person promised to send/sign/confirm something OR USER asked a direct question awaiting their deliverable), \"summary\": \"Crisp 5-14 word deliverable (same language as email)\", \"quote\": \"Short verbatim excerpt <= 85 chars\", \"dueDate\": \"YYYY-MM-DD resolved from Today=${todayStr}, or null\", \"dueLabel\": \"e.g. Thu, Dec 10 / By Friday / null\", \"counterpartyName\": \"Other person's name\", \"counterpartyEmail\": \"Other person's email\"}. If a later message in the thread already delivered or resolved the promise, omit it."
 }`;
 
   const raw = await callAi(
@@ -749,7 +856,7 @@ Return JSON with these exact keys:
       },
       { role: 'user', content: prompt },
     ],
-    { temperature: 0.15, maxTokens: 700, thinking: false, priority }
+    { temperature: 0.15, maxTokens: 860, thinking: false, priority }
   );
 
   const fallback: TriageResult = {
@@ -963,6 +1070,13 @@ Return JSON with these exact keys:
     shouldSpam ? 1 : 0,
     threadId
   );
+
+  // Persist bidirectional commitments (Promises I made / Waiting on them) for real human threads
+  if (!shouldSpam && !shouldArchive && category !== 'digest') {
+    persistThreadCommitments(thread, messages, parsed.commitments);
+  } else {
+    db.prepare('UPDATE threads SET commitments_scanned = 1 WHERE id = ?').run(threadId);
+  }
 
   // Run secondary proactive enrichment (key attachments + receipt auto-collection) asynchronously
   // in the background so core triage & Organize progress never block on PDF/Vision calls.
@@ -1355,6 +1469,207 @@ export async function processPendingProactiveAi(): Promise<void> {
     if (isProactiveAiPaused()) break;
     await organizeAccountThreads(row.account_id, false, { proactive: true });
   }
+
+  // Gently backfill Commitment Radar on already-triaged Priority/Waiting threads (priority=2)
+  if (!isProactiveAiPaused()) {
+    const accountsWithUnscanned = db
+      .prepare(
+        `SELECT DISTINCT t.account_id
+         FROM threads t
+         JOIN accounts a ON a.id = t.account_id
+         WHERE a.is_active = 1
+           AND a.provider != 'demo'
+           AND t.ai_triaged = 1
+           AND t.commitments_scanned = 0
+           AND t.ai_category IN ('priority', 'waiting')
+           AND t.is_archived = 0
+           AND t.is_trashed = 0
+           AND t.is_spam = 0
+         LIMIT 2`
+      )
+      .all() as Array<{ account_id: string }>;
+
+    for (const row of accountsWithUnscanned) {
+      if (isProactiveAiPaused()) break;
+      await scanAccountCommitments(row.account_id, { priority: 2, limit: 4 });
+    }
+  }
+}
+
+export async function extractCommitmentsForThread(
+  threadId: string,
+  options: { priority?: AiRequestPriority } = {}
+): Promise<number> {
+  const priority = options.priority ?? 2;
+  const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(threadId) as ThreadRow | undefined;
+  if (!thread) return 0;
+
+  const messages = db
+    .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC')
+    .all(threadId) as unknown as MessageRow[];
+  if (messages.length === 0) {
+    db.prepare('UPDATE threads SET commitments_scanned = 1 WHERE id = ?').run(threadId);
+    return 0;
+  }
+
+  const profile = getProfileRow();
+  const langRule =
+    profile.summary_language === 'zh'
+      ? 'Write summary in concise Chinese.'
+      : profile.summary_language === 'en'
+        ? 'Write summary in concise English.'
+        : 'Write summary in the SAME language as the email.';
+
+  const threadText = messages
+    .map(
+      (m) =>
+        `From: ${m.from_name} <${m.from_email}> ${m.is_from_me ? '(USER)' : ''}\nDate: ${m.sent_at}\n${m.body_text.slice(0, 1600)}`
+    )
+    .join('\n\n---\n\n');
+  const todayStr = new Date().toISOString().slice(0, 10);
+
+  const raw = await callAi(
+    [
+      {
+        role: 'system',
+        content:
+          'You are a precision Commitment & Follow-up Radar for busy professionals. Extract ONLY concrete, still-unfulfilled promises or deliverables. Never extract newsletters, receipts, promotions, or completed items. Output strict JSON only.',
+      },
+      {
+        role: 'user',
+        content: `Today is ${todayStr}. ${langRule}
+Subject: ${thread.subject}
+
+Thread:
+${threadText}
+
+Return ONLY valid JSON:
+{
+  "commitments": [
+    {
+      "direction": "made_by_me" | "waiting_on_them",
+      "summary": "Crisp 5-14 word deliverable (e.g. 'Send updated Q1 pricing deck' or 'Sign and return MSA contract')",
+      "quote": "Short verbatim excerpt <= 85 chars",
+      "dueDate": "YYYY-MM-DD resolved from Today=${todayStr}, or null",
+      "dueLabel": "Short human due hint like 'Thu, Dec 10' or 'End of week' or null",
+      "counterpartyName": "Other person's name",
+      "counterpartyEmail": "Other person's email"
+    }
+  ]
+}
+If there are no open unfulfilled commitments, return {"commitments": []}.`,
+      },
+    ],
+    { temperature: 0.1, maxTokens: 420, thinking: false, priority }
+  );
+
+  const parsed = parseJsonLoose<{ commitments?: ExtractedCommitment[] }>(raw, { commitments: [] });
+  return persistThreadCommitments(thread, messages, parsed.commitments);
+}
+
+export async function scanAccountCommitments(
+  accountId: string,
+  options: { priority?: AiRequestPriority; limit?: number; rescan?: boolean } = {}
+): Promise<{ scanned: number; found: number }> {
+  const priority = options.priority ?? 2;
+  const limit = Math.max(1, Math.min(options.limit ?? 15, 30));
+  const rescan = Boolean(options.rescan);
+
+  const whereAccount = accountId === 'all' ? '' : 'AND account_id = ?';
+  const whereScanned = rescan ? '' : 'AND commitments_scanned = 0';
+  const sql = `
+    SELECT id FROM threads
+    WHERE is_archived = 0 AND is_trashed = 0 AND is_spam = 0
+      AND ai_category IN ('priority', 'waiting')
+      ${whereAccount}
+      ${whereScanned}
+    ORDER BY last_message_at DESC
+    LIMIT ?
+  `;
+  const rows = (
+    accountId === 'all'
+      ? db.prepare(sql).all(limit)
+      : db.prepare(sql).all(accountId, limit)
+  ) as Array<{ id: string }>;
+
+  let scanned = 0;
+  let found = 0;
+  for (const r of rows) {
+    if (priority === 2 && isProactiveAiPaused()) break;
+    try {
+      const n = await extractCommitmentsForThread(r.id, { priority });
+      scanned++;
+      found += n;
+    } catch (err) {
+      if (err instanceof AiBusyError) break;
+      console.warn(`[Commitment scan error for ${r.id}]`, err instanceof Error ? err.message : err);
+    }
+  }
+  return { scanned, found };
+}
+
+export async function generateCommitmentFollowUpDraft(
+  commitmentId: string,
+  style: 'gentle' | 'direct' = 'gentle'
+): Promise<{ threadId: string; draft: string }> {
+  const row = db.prepare('SELECT * FROM commitments WHERE id = ?').get(commitmentId) as unknown as
+    | CommitmentRow
+    | undefined;
+  if (!row) throw new Error('Commitment not found');
+
+  const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(row.thread_id) as ThreadRow | undefined;
+  if (!thread) throw new Error('Thread not found');
+
+  const messages = db
+    .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC')
+    .all(thread.id) as unknown as MessageRow[];
+
+  const profile = getProfileRow();
+  const styleExamples = getSentStyleExamples(thread.account_id);
+  const systemPrompt = buildPersonaSystemBlock(profile, styleExamples);
+
+  const threadText = messages
+    .slice(-4)
+    .map(
+      (m) =>
+        `From: ${m.from_name} <${m.from_email}> ${m.is_from_me ? '(USER)' : ''}\nDate: ${m.sent_at}\n${m.body_text.slice(0, 1400)}`
+    )
+    .join('\n\n---\n\n');
+
+  const isWaiting = row.direction === 'waiting_on_them';
+  const instruction = isWaiting
+    ? style === 'direct'
+      ? `Write a crisp, polite, executive follow-up nudging ${row.counterparty_name || 'them'} on their commitment: "${row.summary}"${row.due_label ? ` (originally targeted for ${row.due_label})` : ''}. Ask clearly for a quick ETA or next step. Keep under 70 words. Never use passive-aggressive phrases like "Per my last email" or "Just circling back again".`
+      : `Write a warm, effortless, modern overseas business "Gentle Nudge" following up with ${row.counterparty_name || 'them'} on: "${row.summary}"${row.due_label ? ` (${row.due_label})` : ''}. Make it easy for them to reply (offer to help or clarify if anything is blocking them). Keep it under 75 words. Match the email thread's language (English or Chinese). Never use robotic clichés like "I hope this email finds you well" or "Per my last email".`
+    : `Write a proactive, concise follow-through reply to ${row.counterparty_name || 'them'} fulfilling or updating them on the promise I made: "${row.summary}"${row.due_label ? ` (due ${row.due_label})` : ''}. Leave a clear bracketed placeholder only if a file/number still needs to be pasted. Keep under 85 words and match the email thread's language.`;
+
+  const draft = await callAi(
+    [
+      { role: 'system', content: systemPrompt },
+      {
+        role: 'user',
+        content: `Subject: ${thread.subject}
+
+Commitment context:
+- Type: ${isWaiting ? 'Waiting on them' : 'Promise I made'}
+- Deliverable: ${row.summary}
+${row.quote ? `- Original quote: "${row.quote}"` : ''}
+${row.due_date ? `- Due date: ${row.due_date}` : ''}
+
+Recent thread messages:
+${threadText}
+
+Instruction: ${instruction}
+
+Output ONLY the email body ready to send (including greeting and sign-off). No subject line or commentary.`,
+      },
+    ],
+    { temperature: 0.35, maxTokens: 420, thinking: false, priority: 0 }
+  );
+
+  const cleanDraft = draft.trim();
+  db.prepare('UPDATE threads SET ai_draft = ? WHERE id = ?').run(cleanDraft, thread.id);
+  return { threadId: thread.id, draft: cleanDraft };
 }
 
 export interface BriefingData {

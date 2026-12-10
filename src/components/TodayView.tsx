@@ -10,11 +10,14 @@ import {
   RefreshCw,
   Search,
 } from 'lucide-react';
-import type { BriefingData, OrganizeStatus } from '../types';
+import type { BriefingData, CommitmentItem, CommitmentRadarData, OrganizeStatus } from '../types';
+import { CommitmentRadar } from './CommitmentRadar';
 import { renderInlineMarkdown } from './MarkdownText';
 
 interface Props {
   briefing: BriefingData | null;
+  commitments: CommitmentRadarData | null;
+  scanningCommitments: boolean;
   loading: boolean;
   syncing: boolean;
   archivingDigests: boolean;
@@ -28,10 +31,16 @@ interface Props {
   onOpenAsk: () => void;
   onOpenInbox: () => void;
   onJumpSplit?: (target: 'priority' | 'drafts' | 'waiting' | 'digest') => void;
+  onScanCommitments: () => void;
+  onMarkCommitmentDone: (item: CommitmentItem) => void;
+  onDismissCommitment: (item: CommitmentItem) => void;
+  onNudgeCommitment: (item: CommitmentItem) => Promise<void>;
 }
 
 export const TodayView: React.FC<Props> = ({
   briefing,
+  commitments,
+  scanningCommitments,
   loading,
   syncing,
   archivingDigests,
@@ -45,6 +54,10 @@ export const TodayView: React.FC<Props> = ({
   onOpenAsk,
   onOpenInbox,
   onJumpSplit,
+  onScanCommitments,
+  onMarkCommitmentDone,
+  onDismissCommitment,
+  onNudgeCommitment,
 }) => {
   const isOrganizing = Boolean(organizeStatus?.running);
   // While the first briefing is still loading, do not show empty Sync/Organize
@@ -115,6 +128,17 @@ export const TodayView: React.FC<Props> = ({
           </div>
           )}
         </div>
+
+        {/* Commitment & Follow-up Radar — prominent top-of-Today panel */}
+        <CommitmentRadar
+          data={commitments}
+          scanning={scanningCommitments}
+          onScan={onScanCommitments}
+          onOpenThread={onOpenThread}
+          onMarkDone={onMarkCommitmentDone}
+          onDismiss={onDismissCommitment}
+          onNudge={onNudgeCommitment}
+        />
 
         {/* Calm KPI strip */}
         {briefing && (
