@@ -1810,7 +1810,40 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
     return b.last_message_at.localeCompare(a.last_message_at);
   });
 
-  const attentionItems = sortedAttention.slice(0, 5).map((t) => {
+  const cleanAiSummaryText = (text: string): string =>
+    (text || '')
+      .replace(/[，,。;；\s]*(?:无需回复|无需操作|无需处理|仅供参考|no action (?:needed|required)|no reply (?:needed|required))[。.!！\s]*$/i, '')
+      .trim();
+
+  const isLikelyPastDate = (label: string): boolean => {
+    const s = (label || '').trim();
+    if (!s) return false;
+    const now = new Date();
+    const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    // Match YYYY-MM-DD
+    const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+    if (iso) {
+      const dt = new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3])).getTime();
+      return dt < todayMidnight;
+    }
+    // Match "Nov 30", "Dec 6", etc.
+    const md = /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{1,2})(?:,?\s*(\d{4}))?/i.exec(s);
+    if (md) {
+      const months: Record<string, number> = {
+        jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+        jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
+      };
+      const mIdx = months[md[1].slice(0, 3).toLowerCase()];
+      const day = Number(md[2]);
+      let year = md[3] ? Number(md[3]) : now.getFullYear();
+      if (!md[3] && mIdx === 0 && now.getMonth() === 11) year += 1;
+      const dt = new Date(year, mIdx, day).getTime();
+      return dt < todayMidnight;
+    }
+    return false;
+  };
+
+  const attentionItems = sortedAttention.slice(0, 8).map((t) => {
     const participants = safeJsonParse<Array<{ name: string; email: string }>>(t.participants_json, []);
     const sender = participants[0]?.name || participants[0]?.email || 'Sender';
     const dates = safeJsonParse<Array<{ label: string; date: string }>>(t.ai_dates_json, []);
@@ -1818,7 +1851,7 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
       threadId: t.id,
       subject: t.subject,
       sender,
-      summary: t.ai_summary || t.snippet,
+      summary: cleanAiSummaryText(t.ai_summary || t.snippet),
       urgency: (t.ai_urgency as 'high' | 'normal' | 'low') || 'normal',
       hasDraft: Boolean(t.ai_draft),
       reason: dates[0] ? `${dates[0].label} (${dates[0].date})` : t.ai_needs_reply ? 'Reply requested' : 'Needs review',
@@ -1827,8 +1860,11 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
 
   const upcomingDates: BriefingData['upcomingDates'] = [];
   for (const t of threads) {
+    // Never extract calendar/deadline noise from promotional/newsletter digests
+    if (t.ai_category === 'digest') continue;
     const dates = safeJsonParse<Array<{ label: string; date: string; type?: string }>>(t.ai_dates_json, []);
     for (const d of dates) {
+      if (isLikelyPastDate(d.date)) continue;
       upcomingDates.push({
         threadId: t.id,
         subject: t.subject,
@@ -1843,7 +1879,7 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
       .all(t.id) as Array<{ calendar_invite_json: string }>;
     for (const im of invMsgs) {
       const inv = safeJsonParse<ParsedCalendarInvite | null>(im.calendar_invite_json, null);
-      if (inv && inv.summary && inv.start) {
+      if (inv && inv.summary && inv.start && !isLikelyPastDate(inv.start.slice(0, 10))) {
         upcomingDates.push({
           threadId: t.id,
           subject: t.subject,

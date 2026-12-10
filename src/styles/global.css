@@ -904,36 +904,20 @@ select:focus-visible,
   }
 }
 
-/* Today editorial responsive layout */
+/* Today — Calm Single-Stream Editorial Layout (Things 3 / Linear craft) */
 .today-shell {
   flex: 1;
   overflow-y: auto;
   background: var(--fill-app);
-  padding: 28px 40px 56px 40px;
+  padding: 32px 44px 64px 44px;
 }
 
 .today-container {
-  max-width: 1060px;
+  max-width: 780px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 24px;
-}
-
-.today-editorial-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.58fr) minmax(280px, 1fr);
-  gap: 36px;
-  align-items: start;
-}
-
-.today-rail {
-  border-left: 1px solid var(--border-subtle);
-  padding-left: 28px;
-  display: flex;
-  flex-direction: column;
-  gap: 26px;
-  min-width: 0;
+  gap: 30px;
 }
 
 .today-row {
@@ -942,7 +926,7 @@ select:focus-visible,
   background: transparent;
   border: none;
   border-radius: var(--radius-8);
-  padding: 11px 10px;
+  padding: 10px 10px;
   margin: 0 -10px;
   cursor: pointer;
   transition: background-color 140ms ease;
@@ -962,36 +946,23 @@ select:focus-visible,
   opacity: 1;
 }
 
-.today-stat-link {
-  display: inline-flex;
+.today-mail-row-grid {
+  display: grid;
+  grid-template-columns: 144px minmax(0, 1fr) auto;
+  gap: 14px;
   align-items: baseline;
-  gap: 5px;
-  background: transparent;
-  border: none;
-  padding: 3px 0;
-  cursor: pointer;
-  color: var(--text-secondary);
-  font-size: 13px;
-  transition: color 140ms ease;
 }
 
-.today-stat-link:hover {
-  color: var(--text-primary);
-}
-
-@media (max-width: 980px) {
+@media (max-width: 720px) {
   .today-shell {
-    padding: 22px 20px 44px 20px;
+    padding: 20px 18px 44px 18px;
   }
-  .today-editorial-grid {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 28px;
+  .today-mail-row-grid {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
   }
-  .today-rail {
-    border-left: none;
-    border-top: 1px solid var(--border-subtle);
-    padding-left: 0;
-    padding-top: 22px;
+  .today-mail-sender-col {
+    grid-column: 1 / -1;
   }
 }
 
