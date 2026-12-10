@@ -81,6 +81,7 @@ export function App() {
   const [activeLabelId, setActiveLabelId] = useState<string | null>(null);
   const [briefing, setBriefing] = useState<BriefingData | null>(null);
   const [loadingBriefing, setLoadingBriefing] = useState(false);
+  const briefingReqSeqRef = useRef(0);
   const [rules, setRules] = useState<AiRule[]>([]);
 
   const [organizeStatus, setOrganizeStatus] = useState<OrganizeStatus | null>(null);
@@ -298,14 +299,16 @@ export function App() {
   );
 
   const loadBriefing = useCallback(async (accId: string, refresh = false) => {
+    const reqSeq = ++briefingReqSeqRef.current;
     setLoadingBriefing(true);
     try {
       const res = await api.getBriefing(accId, refresh);
+      if (briefingReqSeqRef.current !== reqSeq) return;
       setBriefing(res.briefing);
     } catch {
       // ignore
     } finally {
-      setLoadingBriefing(false);
+      if (briefingReqSeqRef.current === reqSeq) setLoadingBriefing(false);
     }
   }, []);
 
@@ -1192,8 +1195,21 @@ export function App() {
     activeAccountId === 'all' ? accounts[0] || null : accounts.find((a) => a.id === activeAccountId) || null;
   const undoSendSeconds = profile?.undoSendSeconds ?? 8;
 
+  // Keep the app shell off-screen until the initial profile/accounts/rules load,
+  // otherwise Today briefly renders an empty Sync mail / Organize state.
+  if (initializing) {
+    return (
+      <div
+        className="app-shell"
+        style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}
+      >
+        <BrandMark size="lg" />
+      </div>
+    );
+  }
+
   // Welcome / Direct Mailbox Connect screen
-  if (!initializing && accounts.length === 0) {
+  if (accounts.length === 0) {
     return (
       <div className="app-shell" style={{ padding: 12 }}>
         <div className="workspace" style={{ alignItems: 'center', justifyContent: 'center', padding: 32 }}>
@@ -1346,7 +1362,8 @@ export function App() {
           setActiveAccountId(id);
           setSelectedThreadId(null);
           setSelectedThread(null);
-          setBriefing(null);
+          // Keep the current briefing on screen while the new mailbox's briefing
+          // loads in the background; clearing it flashed Today's empty Sync/Organize state.
         }}
         onOpenConnect={() => openConnectFor(null)}
         onOpenCompose={() => setComposeOpen(true)}

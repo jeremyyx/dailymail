@@ -47,6 +47,9 @@ export const TodayView: React.FC<Props> = ({
   onJumpSplit,
 }) => {
   const isOrganizing = Boolean(organizeStatus?.running);
+  // While the first briefing is still loading, do not show empty Sync/Organize
+  // controls that are immediately replaced by the real content.
+  const showActions = !(loading && !briefing);
 
   return (
     <div style={{ flex: 1, overflowY: 'auto', padding: '28px 36px 48px 36px', background: 'var(--fill-bg)' }}>
@@ -85,6 +88,7 @@ export const TodayView: React.FC<Props> = ({
             </p>
           </div>
 
+          {showActions && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
             <button className="btn btn-solid btn-sm" onClick={onSync} disabled={syncing}>
               <RefreshCw size={13.5} className={syncing ? 'spin' : ''} />
@@ -109,6 +113,7 @@ export const TodayView: React.FC<Props> = ({
               <span>Refresh</span>
             </button>
           </div>
+          )}
         </div>
 
         {/* Calm KPI strip */}
