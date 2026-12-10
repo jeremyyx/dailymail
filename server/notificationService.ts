@@ -1211,7 +1211,10 @@ export async function notifyRealtimeOtpForNewThreads(threadIds: string[]): Promi
   }
 }
 
-export async function notifyRealtimeVipOrUrgentThread(threadId: string): Promise<void> {
+export async function notifyRealtimeVipOrUrgentThread(
+  threadId: string,
+  skipChannelIds?: Set<string>
+): Promise<void> {
   const channels = db
     .prepare('SELECT * FROM notification_channels WHERE enabled = 1 AND alert_vip_urgent = 1')
     .all() as unknown as NotificationChannelRow[];
@@ -1252,6 +1255,7 @@ export async function notifyRealtimeVipOrUrgentThread(threadId: string): Promise
   };
 
   for (const ch of channels) {
+    if (skipChannelIds?.has(ch.id)) continue;
     await sendCardToChannel(ch, card, `vip:${thread.id}`);
   }
 }
@@ -1372,15 +1376,15 @@ export async function notifyCustomRuleMatch(params: {
   ruleName: string;
   notifyChannelId?: string | null;
   threadId: string;
-}): Promise<void> {
+}): Promise<string[]> {
   const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(params.threadId) as unknown as
     | ThreadRow
     | undefined;
-  if (!thread || thread.is_trashed || thread.is_spam) return;
+  if (!thread || thread.is_trashed || thread.is_spam) return [];
 
   // Avoid blasting ancient historical mail during bulk initial sync (>72h old)
   const msgTime = Date.parse(thread.last_message_at);
-  if (Number.isFinite(msgTime) && Date.now() - msgTime > 72 * 3600 * 1000) return;
+  if (Number.isFinite(msgTime) && Date.now() - msgTime > 72 * 3600 * 1000) return [];
 
   let targets: NotificationChannelRow[] = [];
   if (params.notifyChannelId) {
@@ -1393,7 +1397,7 @@ export async function notifyCustomRuleMatch(params: {
       .prepare('SELECT * FROM notification_channels WHERE enabled = 1 ORDER BY created_at ASC')
       .all() as unknown as NotificationChannelRow[];
   }
-  if (targets.length === 0) return;
+  if (targets.length === 0) return [];
 
   const participants = safeJsonParse<Array<{ name: string; email: string }>>(thread.participants_json, []);
   const sender = participants[0]?.name || participants[0]?.email || 'Sender';
@@ -1421,9 +1425,12 @@ export async function notifyCustomRuleMatch(params: {
     ],
   };
 
+  const notifiedIds: string[] = [];
   for (const ch of targets) {
-    await sendCardToChannel(ch, card, `rule:${params.ruleId}:${thread.id}`);
+    const res = await sendCardToChannel(ch, card, `rule:${params.ruleId}:${thread.id}`);
+    if (res.ok) notifiedIds.push(ch.id);
   }
+  return notifiedIds;
 }
 
 // ============================================================================

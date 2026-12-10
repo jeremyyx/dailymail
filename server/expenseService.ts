@@ -16,7 +16,7 @@ const RECEIPT_KEYWORDS =
   /\b(invoice|receipt|billing|payment|charged|statement|itinerary|boarding pass|flight|hotel|reservation|booking|uber|lyft|didi|airbnb|stripe|openai|anthropic|aws|vercel|github|figma|notion|zoom|subscription|order confirmation|tax invoice)\b|发票|账单|电子客票|行程单|报销|收据|扣款|支付成功|机票|酒店|打车|滴滴|携程|美团/i;
 
 const PROMO_EXCLUSION =
-  /\b(up to \d+% off|save \d+%|promo|promotional|newsletter|unsubscribe to stop|special offer|limited time|webinar|gift cards?)\b|优惠券|立减|促销|折扣/i;
+  /\b(up to \d+% off|save \d+%|save \$\d+|flash sale|coupon|promo|promotional|newsletter|unsubscribe to stop|special offer|limited[- ]time|webinar|gift cards?)\b|优惠券|立减|促销|折扣/i;
 
 function classifyExpenseCategory(text: string): string {
   if (/\b(flight|airline|boarding|airways|delta|united|american airlines|cathay|ana)\b|机票|航班|航空|电子客票/i.test(text)) {
@@ -38,13 +38,19 @@ function classifyExpenseCategory(text: string): string {
 }
 
 function extractAmountAndCurrency(text: string): { amount: number; currency: string } | null {
-  // Prioritize labeled total/amount lines first
+  // Prioritize labeled final total / paid / charged lines first (never subtotal before total!)
   const patterns: Array<{ re: RegExp; currency?: string }> = [
-    { re: /(?:total|amount(?:\s+due|\s+paid)?|charged|paid|grand total|subtotal|应付|实付|合计|总计|金额)[\s:：]*\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'USD' },
-    { re: /(?:total|amount(?:\s+due|\s+paid)?|charged|paid|应付|实付|合计|总计|金额)[\s:：]*(?:¥|￥|RMB|CNY)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'CNY' },
-    { re: /(?:total|amount(?:\s+due|\s+paid)?|charged|paid)[\s:：]*€\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'EUR' },
-    { re: /(?:total|amount(?:\s+due|\s+paid)?|charged|paid)[\s:：]*£\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'GBP' },
-    { re: /(?:USD|US\$)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'USD' },
+    { re: /\b(?:grand\s+total|total\s+paid|total\s+charged|amount\s+paid|amount\s+due|total|charged|paid)\b[\s:：]*(?:USD|US\$)?\s*\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'USD' },
+    { re: /(?:应付|实付|合计|总计|金额)[\s:：]*(?:USD|US\$)?\s*\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'USD' },
+    { re: /(?:\b(?:grand\s+total|total\s+paid|total\s+charged|amount\s+paid|amount\s+due|total|charged|paid)\b|应付|实付|合计|总计|金额)[\s:：]*(?:¥|￥|RMB|CNY)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'CNY' },
+    { re: /\b(?:grand\s+total|total\s+paid|total\s+charged|amount\s+paid|amount\s+due|total|charged|paid)\b[\s:：]*(?:EUR\s*)?€\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'EUR' },
+    { re: /\b(?:grand\s+total|total\s+paid|total\s+charged|amount\s+paid|amount\s+due|total|charged|paid)\b[\s:：]*(?:GBP\s*)?£\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'GBP' },
+    { re: /\b(?:grand\s+total|total\s+paid|total\s+charged|amount\s+paid|amount\s+due|total|charged|paid)\b[\s:：]*USD\s*\$?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'USD' },
+    { re: /\b(?:grand\s+total|total\s+paid|total\s+charged|amount\s+paid|amount\s+due|total|charged|paid)\b[\s:：]*EUR\s*€?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'EUR' },
+    { re: /\b(?:grand\s+total|total\s+paid|total\s+charged|amount\s+paid|amount\s+due|total|charged|paid)\b[\s:：]*GBP\s*£?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'GBP' },
+    { re: /(?:USD|US\$)\s*\$?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'USD' },
+    { re: /(?:EUR)\s*€?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'EUR' },
+    { re: /(?:GBP)\s*£?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'GBP' },
     { re: /(?:CNY|RMB|¥|￥)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'CNY' },
     { re: /(?:HKD|HK\$)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'HKD' },
     { re: /€\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, currency: 'EUR' },
@@ -383,8 +389,11 @@ export async function tryAutoCollectThreadExpense(
 }
 
 function extractTaxHeuristic(text: string, totalAmount: number): { netAmount: number; taxAmount: number; taxRate: string | null } {
-  const taxAmtMatch = text.match(/(?:vat|sales\s*tax|gst|tax|iva|税额)[^0-9\n]{0,18}(?:[$€£¥]|USD|EUR|GBP|CNY)?\s*([0-9]{1,6}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/i);
-  const taxRateMatch = text.match(/(vat|sales\s*tax|gst|tax|iva)\s*@?\s*(\d{1,2}(?:\.\d{1,3})?)\s*%/i);
+  const taxRateMatch = text.match(/(vat|sales\s*tax|gst|tax|iva)[\s(@:：]*(\d{1,2}(?:\.\d{1,3})?)\s*%/i);
+  // Skip parenthesized percentage like "UK VAT (20%): £40.00" and capture the actual monetary figure
+  const taxAmtMatch = text.match(
+    /(?:vat|sales\s*tax|gst|tax|iva|税额)(?:\s*\([^)\n]{1,12}\))?[\s:：-]{0,6}(?:USD|EUR|GBP|CNY|RMB)?\s*[$€£¥￥]\s*([0-9]{1,6}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/i
+  );
   let taxAmount = 0;
   if (taxAmtMatch) {
     const parsed = Number(taxAmtMatch[1].replace(/,/g, ''));

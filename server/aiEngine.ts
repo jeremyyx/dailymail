@@ -1094,15 +1094,19 @@ Return JSON with these exact keys:
   // in the background so core triage & Organize progress never block on PDF/Vision calls.
   if (!shouldSpam) {
     if (!shouldArchive) {
-      void notifyRealtimeVipOrUrgentThread(threadId);
-      for (const nRule of matchedNotifyRules) {
-        void notifyCustomRuleMatch({
-          ruleId: nRule.id,
-          ruleName: nRule.name,
-          notifyChannelId: nRule.notify_channel_id || null,
-          threadId,
-        });
-      }
+      void (async () => {
+        const alreadyNotified = new Set<string>();
+        for (const nRule of matchedNotifyRules) {
+          const ids = await notifyCustomRuleMatch({
+            ruleId: nRule.id,
+            ruleName: nRule.name,
+            notifyChannelId: nRule.notify_channel_id || null,
+            threadId,
+          });
+          for (const id of ids) alreadyNotified.add(id);
+        }
+        await notifyRealtimeVipOrUrgentThread(threadId, alreadyNotified);
+      })();
     }
     scheduleBackgroundEnrichment({
       threadId,
