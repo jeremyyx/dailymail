@@ -48,11 +48,77 @@ const EMPTY_COUNTS: ThreadCounts = {
   spam: 0,
 };
 
+const VALID_NAVS: NavSection[] = ['today', 'inbox', 'drafts', 'snoozed', 'scheduled', 'expenses', 'rules', 'settings'];
+const VALID_SPLITS: InboxSplit[] = ['all', 'priority', 'waiting', 'fyi', 'digest', 'starred', 'sent', 'archived', 'trash', 'spam'];
+
+interface AppRoute {
+  nav: NavSection;
+  split: InboxSplit;
+  labelId: string | null;
+  threadId: string | null;
+}
+
+function parseRouteHash(rawHash: string): AppRoute {
+  const cleaned = rawHash.replace(/^#\/?/, '').trim();
+  if (!cleaned) {
+    return { nav: 'today', split: 'all', labelId: null, threadId: null };
+  }
+  const parts = cleaned.split('/').map((p) => {
+    try {
+      return decodeURIComponent(p);
+    } catch {
+      return p;
+    }
+  });
+  const nav = VALID_NAVS.includes(parts[0] as NavSection) ? (parts[0] as NavSection) : 'today';
+  let split: InboxSplit = 'all';
+  let labelId: string | null = null;
+  let threadId: string | null = null;
+
+  if (nav === 'inbox') {
+    if (parts[1] === 'label' && parts[2]) {
+      labelId = parts[2];
+      if (parts[3] === 't' && parts[4]) threadId = parts[4];
+    } else {
+      if (VALID_SPLITS.includes(parts[1] as InboxSplit)) {
+        split = parts[1] as InboxSplit;
+      }
+      if (parts[2] === 't' && parts[3]) threadId = parts[3];
+    }
+  } else if (nav === 'drafts' || nav === 'snoozed') {
+    if (parts[1] === 't' && parts[2]) threadId = parts[2];
+  }
+
+  return { nav, split, labelId, threadId };
+}
+
+function buildRouteHash(route: AppRoute): string {
+  if (route.nav === 'inbox') {
+    if (route.labelId) {
+      const base = `#inbox/label/${encodeURIComponent(route.labelId)}`;
+      return route.threadId ? `${base}/t/${encodeURIComponent(route.threadId)}` : base;
+    }
+    const base = `#inbox/${route.split}`;
+    return route.threadId ? `${base}/t/${encodeURIComponent(route.threadId)}` : base;
+  }
+  if ((route.nav === 'drafts' || route.nav === 'snoozed') && route.threadId) {
+    return `#${route.nav}/t/${encodeURIComponent(route.threadId)}`;
+  }
+  return `#${route.nav}`;
+}
+
 export function App() {
+  const initialRouteRef = useRef<AppRoute>(
+    typeof window !== 'undefined'
+      ? parseRouteHash(window.location.hash)
+      : { nav: 'today', split: 'all', labelId: null, threadId: null }
+  );
+  const lastSyncedHashRef = useRef<string>(buildRouteHash(initialRouteRef.current));
+
   const [initializing, setInitializing] = useState(true);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [activeNav, setActiveNav] = useState<NavSection>('today');
-  const [inboxSplit, setInboxSplit] = useState<InboxSplit>('all');
+  const [activeNav, setActiveNav] = useState<NavSection>(initialRouteRef.current.nav);
+  const [inboxSplit, setInboxSplit] = useState<InboxSplit>(initialRouteRef.current.split);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterHasAttachment, setFilterHasAttachment] = useState(false);
   const [filterUnreadOnly, setFilterUnreadOnly] = useState(false);
@@ -66,8 +132,8 @@ export function App() {
   const [loadingThreads, setLoadingThreads] = useState(false);
   const [archivingBulk, setArchivingBulk] = useState(false);
   const [counts, setCounts] = useState<ThreadCounts>(EMPTY_COUNTS);
-  const [focusedThreadId, setFocusedThreadId] = useState<string | null>(null);
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [focusedThreadId, setFocusedThreadId] = useState<string | null>(initialRouteRef.current.threadId);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(initialRouteRef.current.threadId);
   const [selectedThread, setSelectedThread] = useState<MailThread | null>(null);
   const [selectedMessages, setSelectedMessages] = useState<MailMessage[]>([]);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -81,7 +147,7 @@ export function App() {
 
   const [scheduledItems, setScheduledItems] = useState<ScheduledSend[]>([]);
   const [labels, setLabels] = useState<ThreadLabel[]>([]);
-  const [activeLabelId, setActiveLabelId] = useState<string | null>(null);
+  const [activeLabelId, setActiveLabelId] = useState<string | null>(initialRouteRef.current.labelId);
   const [briefing, setBriefing] = useState<BriefingData | null>(null);
   const [loadingBriefing, setLoadingBriefing] = useState(false);
   const briefingReqSeqRef = useRef(0);
@@ -190,12 +256,15 @@ export function App() {
         const params = new URLSearchParams(window.location.search);
         const oauthConnected = params.get('connected');
         const oauthError = params.get('oauth_error');
+        const initHash = buildRouteHash(initialRouteRef.current);
         if (oauthError) {
           pushToast(`Sign-in error: ${oauthError}`);
-          window.history.replaceState({}, '', '/');
+          window.history.replaceState(initialRouteRef.current, '', `${window.location.pathname}${initHash}`);
         } else if (oauthConnected) {
           pushToast('Mailbox connected');
-          window.history.replaceState({}, '', '/');
+          window.history.replaceState(initialRouteRef.current, '', `${window.location.pathname}${initHash}`);
+        } else if (window.location.hash !== initHash) {
+          window.history.replaceState(initialRouteRef.current, '', `${window.location.pathname}${window.location.search}${initHash}`);
         }
 
         const [profRes, oauthRes] = await Promise.all([
@@ -392,6 +461,72 @@ export function App() {
     },
     [pushToast]
   );
+
+  // Hydrate opened thread when reloading directly on a deep-link hash (e.g. #inbox/all/t/thr-...)
+  const hydratedInitialThreadRef = useRef(false);
+  useEffect(() => {
+    if (initializing || hydratedInitialThreadRef.current) return;
+    hydratedInitialThreadRef.current = true;
+    const initThreadId = initialRouteRef.current.threadId;
+    if (initThreadId && accounts.length > 0) {
+      void openThreadDetail(initThreadId);
+    }
+  }, [initializing, accounts.length, openThreadDetail]);
+
+  // Sync in-app navigation (nav, split, label, opened thread) to browser History API
+  useEffect(() => {
+    if (initializing) return;
+    const route: AppRoute = {
+      nav: activeNav,
+      split: inboxSplit,
+      labelId: activeNav === 'inbox' ? activeLabelId : null,
+      threadId: activeNav === 'inbox' || activeNav === 'drafts' || activeNav === 'snoozed' ? selectedThreadId : null,
+    };
+    const nextHash = buildRouteHash(route);
+    if (nextHash === lastSyncedHashRef.current) return;
+    lastSyncedHashRef.current = nextHash;
+    window.history.pushState(route, '', `${window.location.pathname}${window.location.search}${nextHash}`);
+  }, [initializing, activeNav, inboxSplit, activeLabelId, selectedThreadId]);
+
+  // Handle browser Back / Forward buttons & trackpad swipe gestures seamlessly inside the app
+  useEffect(() => {
+    const onPopState = (e: PopStateEvent) => {
+      const state = e.state as Partial<AppRoute> | null;
+      const route: AppRoute =
+        state && typeof state.nav === 'string' && VALID_NAVS.includes(state.nav as NavSection)
+          ? {
+              nav: state.nav as NavSection,
+              split: VALID_SPLITS.includes(state.split as InboxSplit) ? (state.split as InboxSplit) : 'all',
+              labelId: state.labelId || null,
+              threadId: state.threadId || null,
+            }
+          : parseRouteHash(window.location.hash);
+
+      lastSyncedHashRef.current = buildRouteHash(route);
+      setAskOpen(false);
+      setComposeOpen(false);
+      setConnectOpen(false);
+      setShortcutsOpen(false);
+
+      setActiveNav(route.nav);
+      setInboxSplit(route.split);
+      setActiveLabelId(route.labelId);
+
+      if (route.threadId) {
+        void openThreadDetail(route.threadId);
+      } else {
+        setSelectedThreadId((curr) => {
+          if (curr) setFocusedThreadId(curr);
+          return null;
+        });
+        setSelectedThread(null);
+        setSelectedMessages([]);
+        setLoadingDetail(false);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [openThreadDetail]);
 
   // Keep keyboard cursor valid whenever thread list changes
   useEffect(() => {
