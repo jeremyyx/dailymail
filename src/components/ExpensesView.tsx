@@ -34,6 +34,15 @@ const CATEGORY_PILL: Record<string, string> = {
   Other: 'pill-neutral',
 };
 
+const OVERSEAS_FINANCE_TARGETS = [
+  { id: 'expensify', label: 'Expensify', email: 'receipts@expensify.com', hint: 'Auto-SmartScans attached receipts into your Expensify inbox' },
+  { id: 'ramp', label: 'Ramp', email: 'receipts@ramp.com', hint: 'Matches receipts & VAT automatically to Ramp card transactions' },
+  { id: 'brex', label: 'Brex', email: 'receipts@brex.com', hint: 'Auto-attaches invoices & receipts to your Brex expenses' },
+  { id: 'quickbooks', label: 'QuickBooks', email: 'receipts@quickbooks.com', hint: 'Forwards into QuickBooks Online Receipts + QBO CSV format' },
+  { id: 'xero', label: 'Xero', email: 'bills@xero.com', hint: 'Files into Xero Draft Bills with Tax/VAT line splits' },
+  { id: 'finance', label: 'Company Finance', email: 'finance@company.com', hint: 'Send full CSV + original invoices ZIP pack to Finance' },
+] as const;
+
 export const ExpensesView: React.FC<Props> = ({
   accountId,
   undoSendSeconds,
@@ -46,12 +55,14 @@ export const ExpensesView: React.FC<Props> = ({
   const [loading, setLoading] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [selectedMonth, setSelectedMonth] = useState<string>('');
+  const [csvFormat, setCsvFormat] = useState<'standard' | 'quickbooks' | 'xero'>('standard');
 
   // Send-to-Finance modal state
   const [financeOpen, setFinanceOpen] = useState(false);
   const [preparingPack, setPreparingPack] = useState(false);
   const [sendingFinance, setSendingFinance] = useState(false);
-  const [financeTo, setFinanceTo] = useState('finance@tiiny.ai');
+  const [financePresetId, setFinancePresetId] = useState<string>('expensify');
+  const [financeTo, setFinanceTo] = useState('receipts@expensify.com');
   const [financeSubject, setFinanceSubject] = useState('');
   const [financeBody, setFinanceBody] = useState('');
   const [financeZip, setFinanceZip] = useState<MailAttachment | null>(null);
@@ -174,16 +185,20 @@ export const ExpensesView: React.FC<Props> = ({
   }, [expenses, selectedIds]);
 
   const totalsByCurrency = useMemo(() => {
-    const map = new Map<string, number>();
+    const map = new Map<string, { total: number; tax: number }>();
     for (const e of activeForTotals) {
-      map.set(e.currency, (map.get(e.currency) || 0) + e.amount);
+      const prev = map.get(e.currency) || { total: 0, tax: 0 };
+      map.set(e.currency, {
+        total: prev.total + e.amount,
+        tax: prev.tax + (e.taxAmount || 0),
+      });
     }
     return Array.from(map.entries());
   }, [activeForTotals]);
 
   const attachmentCount = expenses.filter((e) => Boolean(e.attachmentId)).length;
   const aiVerifiedCount = expenses.filter((e) => e.aiVerified).length;
-  const csvUrl = `/api/expenses/export.csv?accountId=${encodeURIComponent(accountId || 'all')}${selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : ''}`;
+  const csvUrl = `/api/expenses/export.csv?accountId=${encodeURIComponent(accountId || 'all')}&format=${csvFormat}${selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : ''}`;
   const zipUrl = `/api/expenses/export.zip?accountId=${encodeURIComponent(accountId || 'all')}${selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : ''}`;
 
   return (
@@ -196,7 +211,7 @@ export const ExpensesView: React.FC<Props> = ({
               Expenses &amp; invoices
             </h1>
             <p style={{ font: 'var(--Body2)', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>
-              Local AI reads flight PDFs, hotel receipt photos (Vision), transit &amp; SaaS bills into a one-click reimbursement pack.
+              Local Tiiny OCR &amp; Vision read scanned PDFs, receipt photos, DOCX &amp; XLSX invoices with automatic USD/EUR/GBP Tax/VAT splits.
             </p>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -226,13 +241,26 @@ export const ExpensesView: React.FC<Props> = ({
               )}
               <span>{scanning ? 'AI reading PDFs & photos…' : 'AI Scan Inbox'}</span>
             </button>
-            <a href={csvUrl} download className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
-              <FileSpreadsheet size={13} />
-              <span>CSV</span>
-            </a>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <select
+                className="input input-compact"
+                style={{ width: 122, height: 30, fontSize: 12 }}
+                value={csvFormat}
+                onChange={(e) => setCsvFormat(e.target.value as 'standard' | 'quickbooks' | 'xero')}
+                title="Accounting CSV format"
+              >
+                <option value="standard">Standard CSV</option>
+                <option value="quickbooks">QuickBooks</option>
+                <option value="xero">Xero Bills</option>
+              </select>
+              <a href={csvUrl} download className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+                <FileSpreadsheet size={13} />
+                <span>Export CSV</span>
+              </a>
+            </div>
             <a href={zipUrl} download className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
               <Archive size={13} />
-              <span>Download ZIP</span>
+              <span>ZIP</span>
             </a>
             <button
               type="button"
@@ -241,7 +269,7 @@ export const ExpensesView: React.FC<Props> = ({
               onClick={handleOpenFinanceModal}
             >
               <Send size={13} />
-              <span>{preparingPack ? 'Packing ZIP…' : 'Send to Finance'}</span>
+              <span>{preparingPack ? 'Packing…' : 'Forward / Finance'}</span>
             </button>
           </div>
         </div>
@@ -284,9 +312,16 @@ export const ExpensesView: React.FC<Props> = ({
               {totalsByCurrency.length === 0 ? (
                 <span>0.00</span>
               ) : (
-                totalsByCurrency.map(([cur, sum]) => (
-                  <span key={cur}>
-                    {cur} {sum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                totalsByCurrency.map(([cur, agg]) => (
+                  <span key={cur} style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+                    <span>
+                      {cur} {agg.total.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </span>
+                    {agg.tax > 0 && (
+                      <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-tertiary)' }}>
+                        incl. {cur} {agg.tax.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} Tax/VAT
+                      </span>
+                    )}
                   </span>
                 ))
               )}
@@ -381,7 +416,8 @@ export const ExpensesView: React.FC<Props> = ({
                     <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Date</th>
                     <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Merchant &amp; Details</th>
                     <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Category</th>
-                    <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', textAlign: 'right' }}>Amount</th>
+                    <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', textAlign: 'right' }}>Tax / VAT</th>
+                    <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', textAlign: 'right' }}>Total</th>
                     <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>Invoice File</th>
                     <th style={{ padding: '10px 12px', font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', textAlign: 'right' }}>Actions</th>
                   </tr>
@@ -446,6 +482,20 @@ export const ExpensesView: React.FC<Props> = ({
                         </td>
                         <td style={{ padding: '10px 12px', whiteSpace: 'nowrap' }}>
                           <span className={`pill ${CATEGORY_PILL[exp.category] || 'pill-neutral'}`}>{exp.category}</span>
+                        </td>
+                        <td className="tabular-nums" style={{ padding: '10px 12px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--text-secondary)', fontSize: 12 }}>
+                          {exp.taxAmount && exp.taxAmount > 0 ? (
+                            <div>
+                              <div>
+                                {exp.currency} {exp.taxAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </div>
+                              {exp.taxRate && (
+                                <div style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>{exp.taxRate}</div>
+                              )}
+                            </div>
+                          ) : (
+                            <span style={{ color: 'var(--text-tertiary)' }}>—</span>
+                          )}
                         </td>
                         <td className="tabular-nums" style={{ padding: '10px 12px', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 600 }}>
                           {exp.currency} {exp.amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
@@ -528,6 +578,31 @@ export const ExpensesView: React.FC<Props> = ({
             </div>
 
             <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12, overflowY: 'auto' }}>
+              {/* 1-Click Overseas Finance & Expense Tool Presets */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)' }}>
+                  Quick-forward to overseas expense / accounting tool
+                </span>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {OVERSEAS_FINANCE_TARGETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`chip-btn ${financePresetId === preset.id ? 'emphasis' : ''}`}
+                      onClick={() => {
+                        setFinancePresetId(preset.id);
+                        setFinanceTo(preset.email);
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                  {OVERSEAS_FINANCE_TARGETS.find((p) => p.id === financePresetId)?.hint}
+                </span>
+              </div>
+
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-tertiary)', width: 52 }}>To</span>
                 <input

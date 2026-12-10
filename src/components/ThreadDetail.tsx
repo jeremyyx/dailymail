@@ -14,6 +14,7 @@ import {
   ExternalLink,
   FileSearch,
   Forward,
+  GitCompare,
   Mail,
   MailWarning,
   Paperclip,
@@ -29,7 +30,16 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { ActionItem, CommitmentItem, MailAttachment, MailMessage, MailThread, ThreadLabel } from '../types';
+import type {
+  ActionItem,
+  AttachmentDiffReport,
+  CommitmentItem,
+  ContractRedFlagReport,
+  MailAttachment,
+  MailMessage,
+  MailThread,
+  ThreadLabel,
+} from '../types';
 import { ComposerPanel, type ComposerMode } from './ComposerPanel';
 import { EmailBody } from './EmailBody';
 import { MarkdownText, renderInlineMarkdown } from './MarkdownText';
@@ -127,6 +137,12 @@ export const ThreadDetail: React.FC<Props> = ({
   const [copiedOtp, setCopiedOtp] = useState(false);
   const [unsubscribing, setUnsubscribing] = useState(false);
   const [analyzingAttId, setAnalyzingAttId] = useState<string | null>(null);
+  const [redFlagBusyId, setRedFlagBusyId] = useState<string | null>(null);
+  const [diffBusy, setDiffBusy] = useState(false);
+  const [diffBaseId, setDiffBaseId] = useState<string>('');
+  const [diffCompareId, setDiffCompareId] = useState<string>('');
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffReport, setDiffReport] = useState<AttachmentDiffReport | null>(null);
   const [rsvpBusy, setRsvpBusy] = useState<string | null>(null);
   const [selectedSlotIdx, setSelectedSlotIdx] = useState(0);
   const [creatingEvent, setCreatingEvent] = useState(false);
@@ -144,6 +160,8 @@ export const ThreadDetail: React.FC<Props> = ({
     setCopiedOtp(false);
     setSelectedSlotIdx(0);
     setThreadCommitments([]);
+    setDiffOpen(false);
+    setDiffReport(null);
     if (!thread?.id) return;
     let alive = true;
     void api
@@ -345,6 +363,43 @@ export const ThreadDetail: React.FC<Props> = ({
       onToast(err instanceof Error ? err.message : 'Could not analyze attachment');
     } finally {
       setAnalyzingAttId(null);
+    }
+  };
+
+  const handleRedFlagCheck = async (att: MailAttachment) => {
+    setRedFlagBusyId(att.id);
+    try {
+      const res = await api.redFlagAttachment(att.id, Boolean(att.redFlags));
+      onMessagesUpdated(
+        messages.map((m) => ({
+          ...m,
+          attachments: m.attachments.map((a) => (a.id === att.id ? res.attachment : a)),
+        }))
+      );
+      onToast(`Red-flag check complete (${res.report.overallRisk.toUpperCase()} risk · ${res.report.redFlags.length} flags)`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Red-flag check failed');
+    } finally {
+      setRedFlagBusyId(null);
+    }
+  };
+
+  const allThreadAttachments = messages.flatMap((m) => m.attachments.filter((a) => Boolean(a.downloadUrl)));
+
+  const handleRunDiff = async () => {
+    if (!diffBaseId || !diffCompareId || diffBaseId === diffCompareId) {
+      onToast('Select two different attachments to compare');
+      return;
+    }
+    setDiffBusy(true);
+    try {
+      const res = await api.diffAttachments(diffBaseId, diffCompareId);
+      setDiffReport(res.diff);
+      onToast(`Compared versions — ${res.diff.changes.length} material changes found`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not compare documents');
+    } finally {
+      setDiffBusy(false);
     }
   };
 
@@ -1126,6 +1181,114 @@ export const ThreadDetail: React.FC<Props> = ({
             </div>
           )}
 
+          {/* Local Document Version Diff Card */}
+          {diffOpen && allThreadAttachments.length >= 2 && (
+            <div
+              style={{
+                background: 'var(--fill-container)',
+                border: '1px solid var(--border-default)',
+                boxShadow: 'var(--shadow-card)',
+                borderRadius: 'var(--radius-12)',
+                padding: '12px 14px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                  <GitCompare size={14} style={{ color: 'var(--state-info)' }} />
+                  <span style={{ font: 'var(--Title2-Emphasized)' }}>Compare document versions (100% Local)</span>
+                </div>
+                <button type="button" className="icon-btn" style={{ width: 22, height: 22 }} onClick={() => setDiffOpen(false)}>
+                  <X size={13} />
+                </button>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <select
+                  className="input input-compact"
+                  style={{ flex: '1 1 180px', height: 28, fontSize: 12 }}
+                  value={diffBaseId}
+                  onChange={(e) => setDiffBaseId(e.target.value)}
+                >
+                  {allThreadAttachments.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      Base (v1): {a.filename}
+                    </option>
+                  ))}
+                </select>
+                <span style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>→</span>
+                <select
+                  className="input input-compact"
+                  style={{ flex: '1 1 180px', height: 28, fontSize: 12 }}
+                  value={diffCompareId}
+                  onChange={(e) => setDiffCompareId(e.target.value)}
+                >
+                  {allThreadAttachments.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      Revised (v2): {a.filename}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-solid btn-xs"
+                  style={{ height: 28 }}
+                  disabled={diffBusy || !diffBaseId || !diffCompareId || diffBaseId === diffCompareId}
+                  onClick={() => void handleRunDiff()}
+                >
+                  {diffBusy ? <RefreshCw size={11} className="spin" /> : <GitCompare size={11} />}
+                  <span>{diffBusy ? 'Comparing…' : 'Run diff'}</span>
+                </button>
+              </div>
+
+              {diffReport && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4, borderTop: '1px solid var(--border-subtle)' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span
+                      className={`pill ${
+                        diffReport.overallImpact === 'riskier'
+                          ? 'pill-red'
+                          : diffReport.overallImpact === 'favorable'
+                            ? 'pill-green'
+                            : 'pill-neutral'
+                      }`}
+                    >
+                      {diffReport.overallImpact.toUpperCase()}
+                    </span>
+                    <span style={{ font: 'var(--Body2)', color: 'var(--text-primary)' }}>{diffReport.summary}</span>
+                  </div>
+                  {diffReport.changes.map((ch, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 'var(--radius-8)',
+                        background: 'var(--fill-bg)',
+                        border: '1px solid var(--border-subtle)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 4,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span className={`pill ${ch.severity === 'high' ? 'pill-red' : ch.severity === 'medium' ? 'pill-orange' : 'pill-neutral'}`}>
+                          {ch.severity.toUpperCase()}
+                        </span>
+                        <span style={{ font: 'var(--Label-Emphasized)' }}>{ch.section}</span>
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                        <span style={{ color: 'var(--state-error)', textDecoration: 'line-through', marginRight: 8 }}>{ch.before}</span>
+                        <span style={{ color: 'var(--state-success)', fontWeight: 550 }}>{ch.after}</span>
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{ch.impact}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Message List */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {messages.map((m) => (
@@ -1327,16 +1490,46 @@ export const ThreadDetail: React.FC<Props> = ({
                                 </a>
                               )}
                               {canAnalyze && (
-                                <button
-                                  type="button"
-                                  className="btn btn-outline btn-xs"
-                                  style={{ height: 22, padding: '0 8px' }}
-                                  disabled={analyzingAttId === att.id}
-                                  onClick={() => handleAnalyzeAttachment(att)}
-                                >
-                                  <FileSearch size={11} style={{ color: 'var(--icon-primary)' }} />
-                                  <span>{analyzingAttId === att.id ? 'Analyzing…' : att.aiSummary ? 'Re-analyze' : 'AI summary'}</span>
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-outline btn-xs"
+                                    style={{ height: 22, padding: '0 8px' }}
+                                    disabled={analyzingAttId === att.id}
+                                    onClick={() => handleAnalyzeAttachment(att)}
+                                  >
+                                    <FileSearch size={11} style={{ color: 'var(--icon-primary)' }} />
+                                    <span>{analyzingAttId === att.id ? 'Reading…' : att.aiSummary ? 'Re-analyze' : 'AI summary'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-outline btn-xs"
+                                    style={{ height: 22, padding: '0 8px' }}
+                                    disabled={redFlagBusyId === att.id}
+                                    onClick={() => void handleRedFlagCheck(att)}
+                                    title="100% local contract & quote red-flag scan (auto-renewal, liability cap, payment terms)"
+                                  >
+                                    <ShieldAlert size={11} style={{ color: 'var(--state-warning)' }} />
+                                    <span>{redFlagBusyId === att.id ? 'Scanning…' : att.redFlags ? 'Re-scan risks' : 'Red-flag check'}</span>
+                                  </button>
+                                  {allThreadAttachments.length >= 2 && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-ghost btn-xs"
+                                      style={{ height: 22, padding: '0 7px' }}
+                                      onClick={() => {
+                                        const other = allThreadAttachments.find((x) => x.id !== att.id);
+                                        setDiffBaseId(other?.id || att.id);
+                                        setDiffCompareId(att.id);
+                                        setDiffOpen(true);
+                                      }}
+                                      title="Compare two attachment versions in this thread"
+                                    >
+                                      <GitCompare size={11} />
+                                      <span>Diff</span>
+                                    </button>
+                                  )}
+                                </>
                               )}
                             </div>
 
@@ -1350,6 +1543,132 @@ export const ThreadDetail: React.FC<Props> = ({
                                 }}
                               >
                                 <MarkdownText content={att.aiSummary} compact />
+                              </div>
+                            )}
+
+                            {/* Local Contract / Quote Red-Flag Audit Card */}
+                            {att.redFlags && (
+                              <div
+                                style={{
+                                  background: 'var(--fill-container)',
+                                  padding: '10px 12px',
+                                  borderRadius: 'var(--radius-10)',
+                                  border: `1px solid ${
+                                    att.redFlags.overallRisk === 'high'
+                                      ? 'rgba(229, 72, 77, 0.35)'
+                                      : att.redFlags.overallRisk === 'medium'
+                                        ? 'rgba(217, 119, 6, 0.3)'
+                                        : 'var(--border-default)'
+                                  }`,
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: 8,
+                                }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                    <ShieldAlert
+                                      size={13}
+                                      style={{
+                                        color:
+                                          att.redFlags.overallRisk === 'high'
+                                            ? 'var(--state-error)'
+                                            : att.redFlags.overallRisk === 'medium'
+                                              ? 'var(--state-warning)'
+                                              : 'var(--state-success)',
+                                      }}
+                                    />
+                                    <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-primary)' }}>
+                                      Red-Flag Audit · {att.redFlags.documentType}
+                                    </span>
+                                    <span
+                                      className={`pill ${
+                                        att.redFlags.overallRisk === 'high'
+                                          ? 'pill-red'
+                                          : att.redFlags.overallRisk === 'medium'
+                                            ? 'pill-orange'
+                                            : 'pill-green'
+                                      }`}
+                                    >
+                                      {att.redFlags.overallRisk.toUpperCase()} RISK
+                                    </span>
+                                  </div>
+                                  <span style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
+                                    100% Local · {att.redFlags.parseMethod}
+                                  </span>
+                                </div>
+
+                                <div style={{ font: 'var(--Body2)', color: 'var(--text-secondary)' }}>
+                                  {att.redFlags.executiveSummary}
+                                </div>
+
+                                {att.redFlags.keyTerms.length > 0 && (
+                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                                    {att.redFlags.keyTerms.map((kt, idx) => (
+                                      <span
+                                        key={idx}
+                                        style={{
+                                          fontSize: 11.5,
+                                          padding: '3px 8px',
+                                          borderRadius: 'var(--radius-6)',
+                                          background: 'var(--fill-bg)',
+                                          border: '1px solid var(--border-subtle)',
+                                          color: 'var(--text-primary)',
+                                        }}
+                                      >
+                                        <strong style={{ color: 'var(--text-tertiary)', fontWeight: 600 }}>{kt.label}:</strong>{' '}
+                                        {kt.value}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {att.redFlags.redFlags.length > 0 && (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                    {att.redFlags.redFlags.map((rf, idx) => (
+                                      <div
+                                        key={idx}
+                                        style={{
+                                          padding: '8px 10px',
+                                          borderRadius: 'var(--radius-8)',
+                                          background: rf.severity === 'high' ? 'var(--red-10)' : 'var(--fill-bg)',
+                                          border: '1px solid var(--border-subtle)',
+                                          display: 'flex',
+                                          flexDirection: 'column',
+                                          gap: 3,
+                                        }}
+                                      >
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                          <span
+                                            className={`pill ${
+                                              rf.severity === 'high'
+                                                ? 'pill-red'
+                                                : rf.severity === 'medium'
+                                                  ? 'pill-orange'
+                                                  : 'pill-neutral'
+                                            }`}
+                                          >
+                                            {rf.severity.toUpperCase()}
+                                          </span>
+                                          <span style={{ font: 'var(--Label-Emphasized)', color: 'var(--text-primary)' }}>
+                                            {rf.clause}
+                                          </span>
+                                        </div>
+                                        {rf.excerpt && (
+                                          <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)', fontStyle: 'italic' }}>
+                                            “{rf.excerpt}”
+                                          </div>
+                                        )}
+                                        <div style={{ font: 'var(--Body2)', color: 'var(--text-primary)' }}>{rf.risk}</div>
+                                        {rf.suggestion && (
+                                          <div style={{ fontSize: 12, color: 'var(--state-info)' }}>
+                                            <strong>Suggested redline:</strong> {rf.suggestion}
+                                          </div>
+                                        )}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
                               </div>
                             )}
                           </div>

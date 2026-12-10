@@ -3,6 +3,7 @@ import type {
   AiProviderConfig,
   AiRule,
   AskInboxResponse,
+  AttachmentDiffReport,
   BriefingData,
   CalendarEventItem,
   CalendarInvite,
@@ -10,6 +11,7 @@ import type {
   CommitmentItem,
   CommitmentRadarData,
   ContactItem,
+  ContractRedFlagReport,
   ExpenseItem,
   FreeSlot,
   MailAccount,
@@ -222,6 +224,21 @@ export const api = {
     request<{ ok: boolean; summary: string; attachment: MailAttachment }>(`/api/attachments/${id}/analyze`, {
       method: 'POST',
       body: JSON.stringify({ force }),
+    }),
+
+  redFlagAttachment: (id: string, force = false) =>
+    request<{ ok: boolean; report: ContractRedFlagReport; attachment: MailAttachment }>(
+      `/api/attachments/${id}/red-flags`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ force }),
+      }
+    ),
+
+  diffAttachments: (baseAttachmentId: string, compareAttachmentId: string) =>
+    request<{ ok: boolean; diff: AttachmentDiffReport }>('/api/attachments/diff', {
+      method: 'POST',
+      body: JSON.stringify({ baseAttachmentId, compareAttachmentId }),
     }),
 
   triageThread: (id: string) => request<{ thread: MailThread }>(`/api/threads/${id}/triage`, { method: 'POST' }),

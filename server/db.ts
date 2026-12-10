@@ -337,6 +337,10 @@ ensureColumn('profile', 'auto_analyze_attachments', 'INTEGER NOT NULL DEFAULT 1'
 ensureColumn('profile', 'auto_collect_expenses', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('expenses', 'notes', 'TEXT');
 ensureColumn('expenses', 'ai_verified', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('expenses', 'net_amount', 'REAL');
+ensureColumn('expenses', 'tax_amount', 'REAL NOT NULL DEFAULT 0');
+ensureColumn('expenses', 'tax_rate', 'TEXT');
+ensureColumn('attachments', 'red_flags_json', 'TEXT');
 
 export interface AccountRow {
   id: string;
@@ -570,6 +574,9 @@ export interface ExpenseRow {
   subject: string;
   notes: string | null;
   ai_verified: number;
+  net_amount?: number | null;
+  tax_amount?: number | null;
+  tax_rate?: string | null;
   status: string;
   created_at: string;
 }
@@ -850,7 +857,7 @@ export function serializeThread(row: ThreadRow) {
   };
 }
 
-export function serializeAttachment(row: AttachmentRow) {
+export function serializeAttachment(row: AttachmentRow & { red_flags_json?: string | null }) {
   return {
     id: row.id,
     messageId: row.message_id,
@@ -861,6 +868,7 @@ export function serializeAttachment(row: AttachmentRow) {
     contentId: row.content_id,
     isInline: Boolean(row.is_inline),
     aiSummary: row.ai_summary,
+    redFlags: row.red_flags_json ? safeJsonParse(row.red_flags_json, null) : null,
     downloadUrl: `/api/attachments/${row.id}/content`,
   };
 }
@@ -1095,6 +1103,12 @@ export function serializeExpense(row: ExpenseRow) {
     subject: row.subject,
     notes: row.notes || null,
     aiVerified: Boolean(row.ai_verified),
+    netAmount:
+      typeof row.net_amount === 'number' && Number.isFinite(row.net_amount)
+        ? row.net_amount
+        : Math.max(0, Math.round((row.amount - Number(row.tax_amount || 0)) * 100) / 100),
+    taxAmount: Math.round(Number(row.tax_amount || 0) * 100) / 100,
+    taxRate: row.tax_rate || null,
     status: row.status,
     createdAt: row.created_at,
   };

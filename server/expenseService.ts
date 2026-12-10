@@ -150,6 +150,10 @@ export async function scanAccountExpenses(
     let expenseDate = (m.sent_at || new Date().toISOString()).slice(0, 10);
     let notes: string | null = null;
     let aiVerified = 0;
+    const hTax = extractTaxHeuristic(enrichedHaystack, money?.amount ?? 0);
+    let netAmount = hTax.netAmount;
+    let taxAmount = hTax.taxAmount;
+    let taxRate: string | null = hTax.taxRate;
 
     if (useAi) {
       const aiExt = await extractStructuredExpenseWithAi({
@@ -167,6 +171,9 @@ export async function scanAccountExpenses(
         merchant = aiExt.merchant;
         category = aiExt.category;
         money = { amount: aiExt.amount, currency: aiExt.currency };
+        netAmount = aiExt.netAmount;
+        taxAmount = aiExt.taxAmount;
+        taxRate = aiExt.taxRate;
         expenseDate = aiExt.expenseDate;
         invoiceNum = aiExt.invoiceNumber || invoiceNum;
         notes = aiExt.notes || null;
@@ -183,14 +190,17 @@ export async function scanAccountExpenses(
     if (existing) {
       db.prepare(
         `UPDATE expenses
-         SET merchant = ?, category = ?, amount = ?, currency = ?, expense_date = ?,
-             invoice_number = ?, attachment_id = ?, filename = ?, notes = COALESCE(?, notes),
-             ai_verified = MAX(ai_verified, ?)
+         SET merchant = ?, category = ?, amount = ?, net_amount = ?, tax_amount = ?, tax_rate = ?,
+             currency = ?, expense_date = ?, invoice_number = ?, attachment_id = ?, filename = ?,
+             notes = COALESCE(?, notes), ai_verified = MAX(ai_verified, ?)
          WHERE id = ?`
       ).run(
         merchant,
         category,
         money?.amount ?? 0,
+        netAmount,
+        taxAmount,
+        taxRate,
         money?.currency ?? 'USD',
         expenseDate,
         invoiceNum,
@@ -203,9 +213,9 @@ export async function scanAccountExpenses(
     } else {
       db.prepare(
         `INSERT INTO expenses (
-          id, account_id, thread_id, message_id, merchant, category, amount, currency,
-          expense_date, invoice_number, attachment_id, filename, subject, notes, ai_verified, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'detected', ?)`
+          id, account_id, thread_id, message_id, merchant, category, amount, net_amount, tax_amount, tax_rate,
+          currency, expense_date, invoice_number, attachment_id, filename, subject, notes, ai_verified, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'detected', ?)`
       ).run(
         `exp-${crypto.randomUUID().slice(0, 12)}`,
         m.account_id,
@@ -214,6 +224,9 @@ export async function scanAccountExpenses(
         merchant,
         category,
         money?.amount ?? 0,
+        netAmount,
+        taxAmount,
+        taxRate,
         money?.currency ?? 'USD',
         expenseDate,
         invoiceNum,
@@ -304,6 +317,10 @@ export async function tryAutoCollectThreadExpense(
     let expenseDate = (m.sent_at || new Date().toISOString()).slice(0, 10);
     let notes: string | null = null;
     let aiVerified = 0;
+    const hTax = extractTaxHeuristic(enrichedHaystack, money?.amount ?? 0);
+    let netAmount = hTax.netAmount;
+    let taxAmount = hTax.taxAmount;
+    let taxRate: string | null = hTax.taxRate;
 
     if (useAi) {
       const aiExt = await extractStructuredExpenseWithAi({
@@ -321,6 +338,9 @@ export async function tryAutoCollectThreadExpense(
         merchant = aiExt.merchant;
         category = aiExt.category;
         money = { amount: aiExt.amount, currency: aiExt.currency };
+        netAmount = aiExt.netAmount;
+        taxAmount = aiExt.taxAmount;
+        taxRate = aiExt.taxRate;
         expenseDate = aiExt.expenseDate;
         invoiceNum = aiExt.invoiceNumber || invoiceNum;
         notes = aiExt.notes || null;
@@ -332,9 +352,9 @@ export async function tryAutoCollectThreadExpense(
 
     db.prepare(
       `INSERT INTO expenses (
-        id, account_id, thread_id, message_id, merchant, category, amount, currency,
-        expense_date, invoice_number, attachment_id, filename, subject, notes, ai_verified, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'detected', ?)`
+        id, account_id, thread_id, message_id, merchant, category, amount, net_amount, tax_amount, tax_rate,
+        currency, expense_date, invoice_number, attachment_id, filename, subject, notes, ai_verified, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'detected', ?)`
     ).run(
       `exp-${crypto.randomUUID().slice(0, 12)}`,
       m.account_id,
@@ -343,6 +363,9 @@ export async function tryAutoCollectThreadExpense(
       merchant,
       category,
       money?.amount ?? 0,
+      netAmount,
+      taxAmount,
+      taxRate,
       money?.currency ?? 'USD',
       expenseDate,
       invoiceNum,
@@ -357,6 +380,27 @@ export async function tryAutoCollectThreadExpense(
   }
 
   return { detected };
+}
+
+function extractTaxHeuristic(text: string, totalAmount: number): { netAmount: number; taxAmount: number; taxRate: string | null } {
+  const taxAmtMatch = text.match(/(?:vat|sales\s*tax|gst|tax|iva|税额)[^0-9\n]{0,18}(?:[$€£¥]|USD|EUR|GBP|CNY)?\s*([0-9]{1,6}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/i);
+  const taxRateMatch = text.match(/(vat|sales\s*tax|gst|tax|iva)\s*@?\s*(\d{1,2}(?:\.\d{1,3})?)\s*%/i);
+  let taxAmount = 0;
+  if (taxAmtMatch) {
+    const parsed = Number(taxAmtMatch[1].replace(/,/g, ''));
+    if (Number.isFinite(parsed) && parsed > 0 && parsed < totalAmount * 0.45) {
+      taxAmount = Math.round(parsed * 100) / 100;
+    }
+  }
+  const taxRate = taxRateMatch ? `${taxRateMatch[1].toUpperCase()} ${taxRateMatch[2]}%` : null;
+  if (taxAmount === 0 && taxRateMatch && totalAmount > 0) {
+    const pct = Number(taxRateMatch[2]);
+    if (Number.isFinite(pct) && pct > 0 && pct <= 30) {
+      taxAmount = Math.round((totalAmount - totalAmount / (1 + pct / 100)) * 100) / 100;
+    }
+  }
+  const netAmount = Math.max(0, Math.round((totalAmount - taxAmount) * 100) / 100);
+  return { netAmount, taxAmount, taxRate };
 }
 
 export function listExpenses(accountId: string, month?: string) {
@@ -389,8 +433,93 @@ function csvCell(val: string | number | null | undefined): string {
   return s;
 }
 
-export function buildExpensesCsv(expenses: ReturnType<typeof serializeExpense>[]): string {
-  const header = ['Date', 'Merchant', 'Category', 'Amount', 'Currency', 'Invoice #', 'Subject', 'Attachment'];
+const ACCOUNTING_CODE_MAP: Record<string, { qbo: string; xero: string }> = {
+  Flight: { qbo: 'Travel - Airfare', xero: '493' },
+  Hotel: { qbo: 'Travel - Lodging', xero: '493' },
+  Transit: { qbo: 'Travel - Ground Transportation', xero: '494' },
+  'Software / SaaS': { qbo: 'Software & Subscriptions', xero: '485' },
+  Dining: { qbo: 'Meals & Entertainment', xero: '420' },
+  Other: { qbo: 'General Business Expenses', xero: '429' },
+};
+
+export function buildExpensesCsv(
+  expenses: ReturnType<typeof serializeExpense>[],
+  format: 'standard' | 'quickbooks' | 'xero' = 'standard'
+): string {
+  if (format === 'quickbooks') {
+    const header = ['Date', 'Payee', 'Account', 'Description', 'Net Amount', 'Tax/VAT', 'Total Amount', 'Currency', 'Ref No'];
+    const lines = [
+      header.join(','),
+      ...expenses.map((e) =>
+        [
+          e.expenseDate,
+          e.merchant,
+          ACCOUNTING_CODE_MAP[e.category]?.qbo || 'General Business Expenses',
+          e.notes || e.subject,
+          (e.netAmount ?? e.amount).toFixed(2),
+          (e.taxAmount ?? 0).toFixed(2),
+          e.amount.toFixed(2),
+          e.currency,
+          e.invoiceNumber || '',
+        ]
+          .map(csvCell)
+          .join(',')
+      ),
+    ];
+    return `\uFEFF${lines.join('\r\n')}\r\n`;
+  }
+
+  if (format === 'xero') {
+    const header = [
+      '*ContactName',
+      '*InvoiceNumber',
+      '*InvoiceDate',
+      '*DueDate',
+      '*Description',
+      '*Quantity',
+      '*UnitAmount',
+      '*AccountCode',
+      '*TaxType',
+      'TaxAmount',
+      'Currency',
+    ];
+    const lines = [
+      header.join(','),
+      ...expenses.map((e) =>
+        [
+          e.merchant,
+          e.invoiceNumber || e.id.toUpperCase(),
+          e.expenseDate,
+          e.expenseDate,
+          e.notes || e.subject,
+          '1',
+          (e.netAmount ?? e.amount).toFixed(2),
+          ACCOUNTING_CODE_MAP[e.category]?.xero || '429',
+          e.taxRate || (e.taxAmount > 0 ? 'Tax on Purchases' : 'Tax Exempt'),
+          (e.taxAmount ?? 0).toFixed(2),
+          e.currency,
+        ]
+          .map(csvCell)
+          .join(',')
+      ),
+    ];
+    return `\uFEFF${lines.join('\r\n')}\r\n`;
+  }
+
+  const header = [
+    'Date',
+    'Merchant',
+    'Category',
+    'Net Amount',
+    'Tax / VAT',
+    'Tax Rate',
+    'Total Amount',
+    'Currency',
+    'Invoice #',
+    'Notes',
+    'Status',
+    'Attachment',
+  ];
   const lines = [
     header.join(','),
     ...expenses.map((e) =>
@@ -398,10 +527,14 @@ export function buildExpensesCsv(expenses: ReturnType<typeof serializeExpense>[]
         e.expenseDate,
         e.merchant,
         e.category,
+        (e.netAmount ?? e.amount).toFixed(2),
+        (e.taxAmount ?? 0).toFixed(2),
+        e.taxRate || '',
         e.amount.toFixed(2),
         e.currency,
         e.invoiceNumber || '',
-        e.subject,
+        e.notes || e.subject,
+        e.status,
         e.filename || '',
       ]
         .map(csvCell)

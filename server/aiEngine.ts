@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import zlib from 'node:zlib';
 import { config } from './config.ts';
 import { decryptSecret, encryptSecret } from './crypto.ts';
+import { extractAttachmentDocumentText } from './documentParser.ts';
 import {
   db,
   safeJsonParse,
@@ -856,7 +856,7 @@ Return JSON with these exact keys:
       },
       { role: 'user', content: prompt },
     ],
-    { temperature: 0.15, maxTokens: 860, thinking: false, priority }
+    { temperature: 0.15, maxTokens: 1600, thinking: false, priority }
   );
 
   const fallback: TriageResult = {
@@ -1137,8 +1137,9 @@ export function kickBackgroundEnrichment(): void {
 
             for (const att of unanalyzedAtts) {
               const isAnalyzable =
-                /pdf|image\/(png|jpeg|jpg|webp)|text\/(plain|csv|markdown)/i.test(att.content_type) ||
-                /\.(pdf|png|jpe?g|webp|txt|csv|md)$/i.test(att.filename);
+                /pdf|image\/(png|jpeg|jpg|webp)|text\/(plain|csv|markdown)|wordprocessingml|spreadsheetml/i.test(
+                  att.content_type
+                ) || /\.(pdf|docx|xlsx|png|jpe?g|webp|txt|csv|md)$/i.test(att.filename);
               if (
                 isAnalyzable &&
                 (job.category === 'priority' ||
@@ -1560,7 +1561,7 @@ Return ONLY valid JSON:
 If there are no open unfulfilled commitments, return {"commitments": []}.`,
       },
     ],
-    { temperature: 0.1, maxTokens: 420, thinking: false, priority }
+    { temperature: 0.1, maxTokens: 1200, thinking: false, priority }
   );
 
   const parsed = parseJsonLoose<{ commitments?: ExtractedCommitment[] }>(raw, { commitments: [] });
@@ -2082,39 +2083,70 @@ export async function askInbox(accountId: string, question: string): Promise<Ask
   return { answer: answerText, citations };
 }
 
-function extractPdfReadableText(buf: Buffer): string {
-  const raw = buf.toString('latin1');
-  const chunks: string[] = [];
+async function readAttachmentTextForAi(
+  att: AttachmentRow,
+  priority: AiRequestPriority = 0
+): Promise<{
+  text: string;
+  parseMethod: string;
+  ocrEngine?: string;
+}> {
+  const aiCfg = await getRuntimeAiConfig();
+  const extracted = await extractAttachmentDocumentText({
+    storagePath: att.storage_path,
+    filename: att.filename,
+    contentType: att.content_type,
+    gateway: { baseUrl: aiCfg.baseUrl, apiKey: aiCfg.apiKey },
+  });
 
-  // Attempt to inflate FlateDecode streams and extract literal strings inside (...)
-  const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
-  let match: RegExpExecArray | null;
-  while ((match = streamRe.exec(raw)) !== null) {
-    const streamBuf = Buffer.from(match[1], 'latin1');
-    let textCandidate = '';
-    try {
-      textCandidate = zlib.inflateSync(streamBuf).toString('utf8');
-    } catch {
-      textCandidate = streamBuf.toString('utf8');
+  if (extracted.method === 'vision-needed') {
+    const pages =
+      extracted.scannedPages && extracted.scannedPages.length > 0
+        ? extracted.scannedPages
+        : [
+            {
+              mime: att.content_type.startsWith('image/') ? att.content_type : 'image/png',
+              data: fs.readFileSync(att.storage_path),
+            },
+          ];
+
+    const transcriptions: string[] = [];
+    for (let i = 0; i < pages.length; i++) {
+      const p = pages[i];
+      const dataUri = `data:${p.mime};base64,${p.data.toString('base64')}`;
+      const part = await callAi(
+        [
+          {
+            role: 'system',
+            content:
+              'You are a precise local OCR & document reader. Transcribe ALL visible text, tables, line items, prices, taxes/VAT, dates, invoice numbers, and clauses faithfully with zero omissions.',
+          },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: `Transcribe all text and numbers from ${att.filename}${pages.length > 1 ? ` (page ${i + 1})` : ''}:`,
+              },
+              { type: 'image_url', image_url: { url: dataUri } },
+            ],
+          },
+        ],
+        { temperature: 0.1, maxTokens: 900, thinking: false, priority }
+      );
+      if (part.trim()) transcriptions.push(part.trim());
     }
-    const parenMatches = textCandidate.matchAll(/\(([^()\\]{2,200})\)/g);
-    for (const pm of parenMatches) {
-      const cleaned = pm[1].replace(/[^\x20-\x7E\u4e00-\u9fa5]/g, ' ').trim();
-      if (cleaned.length >= 2) chunks.push(cleaned);
-    }
-    if (chunks.join(' ').length > 8000) break;
+    return {
+      text: transcriptions.join('\n\n'),
+      parseMethod: extracted.scannedPages ? 'pdf-vision' : 'image-vision',
+    };
   }
 
-  // Fallback for uncompressed simple PDFs
-  if (chunks.length === 0) {
-    const parenMatches = raw.matchAll(/\(([^()\\]{2,200})\)/g);
-    for (const pm of parenMatches) {
-      const cleaned = pm[1].replace(/[^\x20-\x7E\u4e00-\u9fa5]/g, ' ').trim();
-      if (cleaned.length >= 2) chunks.push(cleaned);
-    }
-  }
-
-  return chunks.join(' ').replace(/\s+/g, ' ').trim().slice(0, 10000);
+  return {
+    text: extracted.text,
+    parseMethod: extracted.method,
+    ocrEngine: extracted.ocrEngine,
+  };
 }
 
 export async function analyzeAttachment(
@@ -2140,62 +2172,36 @@ export async function analyzeAttachment(
         ? 'Respond in concise English.'
         : 'Respond in the same language as the document.';
 
-  const buf = fs.readFileSync(att.storage_path);
-  const mime = (att.content_type || '').toLowerCase();
-  const lowerName = att.filename.toLowerCase();
-
+  const doc = await readAttachmentTextForAi(att, priority);
   let summary = '';
 
-  if (mime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(lowerName)) {
-    const safeMime = mime.startsWith('image/') ? mime : 'image/png';
-    const dataUri = `data:${safeMime};base64,${buf.toString('base64')}`;
+  if (!doc.text || doc.text.length < 10) {
+    summary = `Attachment "${att.filename}" (${Math.round(att.size / 1024)} KB) — binary file ready for download.`;
+  } else {
+    const methodBadge =
+      doc.parseMethod === 'pdf-ocr' || doc.parseMethod === 'image-ocr'
+        ? `Parsed locally via ${doc.ocrEngine || 'Tiiny OCR'}`
+        : doc.parseMethod === 'docx'
+          ? 'Parsed locally from Word (.docx)'
+          : doc.parseMethod === 'xlsx'
+            ? 'Parsed locally from Excel (.xlsx)'
+            : doc.parseMethod.includes('vision')
+              ? 'Parsed locally via Vision'
+              : 'Parsed locally';
+
     summary = await callAi(
       [
         {
           role: 'system',
-          content: `You are a Personal AI email assistant inspecting an email image attachment. Summarize what this image shows in 2-3 crisp sentences, explicitly extracting any prices/totals, dates, confirmation numbers, or action items. ${langHint}`,
+          content: `You are a Personal AI email assistant summarizing a document attachment for a busy professional (${methodBadge}). Provide 2-3 concise bullet points covering key numbers, totals/taxes, deadlines, risks, or required actions. ${langHint}`,
         },
         {
           role: 'user',
-          content: [
-            { type: 'text', text: `Analyze this email attachment (${att.filename}):` },
-            { type: 'image_url', image_url: { url: dataUri } },
-          ],
+          content: `Filename: ${att.filename}\n\nExtracted document content:\n${doc.text.slice(0, 14000)}`,
         },
       ],
-      { temperature: 0.2, maxTokens: 320, thinking: false, priority }
+      { temperature: 0.2, maxTokens: 380, thinking: false, priority }
     );
-  } else {
-    let extracted = '';
-    if (mime.includes('pdf') || lowerName.endsWith('.pdf')) {
-      extracted = extractPdfReadableText(buf);
-    } else if (
-      mime.startsWith('text/') ||
-      mime.includes('json') ||
-      mime.includes('xml') ||
-      mime.includes('csv') ||
-      /\.(txt|md|csv|json|ics|log|html?)$/i.test(lowerName)
-    ) {
-      extracted = buf.toString('utf8').slice(0, 10000);
-    }
-
-    if (!extracted || extracted.length < 10) {
-      summary = `Attachment "${att.filename}" (${Math.round(att.size / 1024)} KB) — binary file ready for download.`;
-    } else {
-      summary = await callAi(
-        [
-          {
-            role: 'system',
-            content: `You are a Personal AI email assistant summarizing a document attachment for a busy professional. Provide 2-3 concise bullet points covering key numbers, amounts, deadlines, risks, or required actions. ${langHint}`,
-          },
-          {
-            role: 'user',
-            content: `Filename: ${att.filename}\n\nDocument excerpt:\n${extracted}`,
-          },
-        ],
-        { temperature: 0.2, maxTokens: 350, thinking: false, priority }
-      );
-    }
   }
 
   const finalSummary = summary.trim();
@@ -2203,11 +2209,239 @@ export async function analyzeAttachment(
   return finalSummary;
 }
 
+export interface ContractRedFlagReport {
+  attachmentId: string;
+  filename: string;
+  documentType: string;
+  overallRisk: 'high' | 'medium' | 'low';
+  parseMethod: string;
+  executiveSummary: string;
+  keyTerms: Array<{ label: string; value: string }>;
+  redFlags: Array<{
+    severity: 'high' | 'medium' | 'low';
+    clause: string;
+    excerpt: string;
+    risk: string;
+    suggestion: string;
+  }>;
+  analyzedAt: string;
+}
+
+export async function analyzeContractRedFlags(
+  attachmentId: string,
+  forceRefresh = false
+): Promise<ContractRedFlagReport> {
+  const att = db
+    .prepare('SELECT * FROM attachments WHERE id = ?')
+    .get(attachmentId) as unknown as (AttachmentRow & { red_flags_json?: string | null }) | undefined;
+  if (!att) throw new Error('Attachment not found');
+  if (!fs.existsSync(att.storage_path)) throw new Error('Attachment file is missing on disk.');
+
+  if (att.red_flags_json && !forceRefresh) {
+    const cached = safeJsonParse<ContractRedFlagReport | null>(att.red_flags_json, null);
+    if (cached && cached.attachmentId === att.id) return cached;
+  }
+
+  const doc = await readAttachmentTextForAi(att, 0);
+  if (!doc.text || doc.text.length < 25) {
+    throw new Error('Could not extract enough readable text from this file for red-flag review.');
+  }
+
+  const profile = getProfileRow();
+  const langHint =
+    profile.summary_language === 'zh'
+      ? 'Write executiveSummary, keyTerms, risk, and suggestion in concise Chinese.'
+      : profile.summary_language === 'en'
+        ? 'Write executiveSummary, keyTerms, risk, and suggestion in concise English.'
+        : 'Respond in the SAME language as the document.';
+
+  const raw = await callAi(
+    [
+      {
+        role: 'system',
+        content: `You are a sharp commercial counsel & deal-desk reviewer running 100% locally. Inspect contracts (NDA, MSA, SOW, Retainer) and pricing quotes for commercial red flags: auto-renewal traps, automatic price escalators, uncapped/asymmetric liability or indemnity, unfavorable payment terms (Net 60/90, upfront non-refundable), broad IP assignment, exclusivity/non-compete, hidden fees, or short termination windows. ${langHint} Return ONLY strict valid JSON.`,
+      },
+      {
+        role: 'user',
+        content: `Filename: ${att.filename}
+Document text:
+${doc.text.slice(0, 16000)}
+
+Return ONLY valid JSON:
+{
+  "documentType": "e.g. Enterprise Retainer / MSA / NDA / Pricing Quote",
+  "overallRisk": "high" | "medium" | "low",
+  "executiveSummary": "1-2 crisp sentences summarizing commercial posture & headline risk",
+  "keyTerms": [
+    {"label": "Total Value", "value": "..."},
+    {"label": "Payment Terms", "value": "..."},
+    {"label": "Term & Renewal", "value": "..."},
+    {"label": "Liability Cap", "value": "..."}
+  ],
+  "redFlags": [
+    {
+      "severity": "high" | "medium" | "low",
+      "clause": "Short clause name (e.g. Section 4 — Auto-Renewal & 10% Escalator)",
+      "excerpt": "Short verbatim excerpt <= 120 chars from the document",
+      "risk": "Why this hurts the signer in 1 clear sentence",
+      "suggestion": "Concrete counter-language or redline to ask for"
+    }
+  ]
+}`,
+      },
+    ],
+    { temperature: 0.15, maxTokens: 2400, thinking: false, priority: 0 }
+  );
+
+  const parsed = parseJsonLoose<Partial<ContractRedFlagReport>>(raw, {});
+  const validRisk = (v: unknown): 'high' | 'medium' | 'low' =>
+    v === 'high' || v === 'medium' || v === 'low' ? v : 'medium';
+
+  const report: ContractRedFlagReport = {
+    attachmentId: att.id,
+    filename: att.filename,
+    documentType: String(parsed.documentType || 'Commercial Document').trim().slice(0, 80),
+    overallRisk: validRisk(parsed.overallRisk),
+    parseMethod: doc.ocrEngine ? `${doc.parseMethod} (${doc.ocrEngine})` : doc.parseMethod,
+    executiveSummary: String(
+      parsed.executiveSummary || 'Reviewed key commercial terms and obligations.'
+    )
+      .trim()
+      .slice(0, 320),
+    keyTerms: Array.isArray(parsed.keyTerms)
+      ? parsed.keyTerms
+          .slice(0, 6)
+          .filter((k) => k && k.label && k.value)
+          .map((k) => ({ label: String(k.label).slice(0, 40), value: String(k.value).slice(0, 120) }))
+      : [],
+    redFlags: Array.isArray(parsed.redFlags)
+      ? parsed.redFlags.slice(0, 8).map((rf) => ({
+          severity: validRisk(rf.severity),
+          clause: String(rf.clause || 'Clause').slice(0, 90),
+          excerpt: String(rf.excerpt || '').slice(0, 160),
+          risk: String(rf.risk || '').slice(0, 220),
+          suggestion: String(rf.suggestion || '').slice(0, 220),
+        }))
+      : [],
+    analyzedAt: new Date().toISOString(),
+  };
+
+  db.prepare('UPDATE attachments SET red_flags_json = ? WHERE id = ?').run(JSON.stringify(report), att.id);
+  return report;
+}
+
+export interface AttachmentDiffReport {
+  baseAttachmentId: string;
+  baseFilename: string;
+  compareAttachmentId: string;
+  compareFilename: string;
+  overallImpact: 'favorable' | 'neutral' | 'riskier';
+  summary: string;
+  changes: Array<{
+    section: string;
+    severity: 'high' | 'medium' | 'low';
+    before: string;
+    after: string;
+    impact: string;
+  }>;
+}
+
+export async function diffAttachmentsWithAi(
+  baseAttachmentId: string,
+  compareAttachmentId: string
+): Promise<AttachmentDiffReport> {
+  const baseAtt = db.prepare('SELECT * FROM attachments WHERE id = ?').get(baseAttachmentId) as unknown as
+    | AttachmentRow
+    | undefined;
+  const cmpAtt = db.prepare('SELECT * FROM attachments WHERE id = ?').get(compareAttachmentId) as unknown as
+    | AttachmentRow
+    | undefined;
+  if (!baseAtt || !cmpAtt) throw new Error('Both attachments must exist to compare.');
+  if (!fs.existsSync(baseAtt.storage_path) || !fs.existsSync(cmpAtt.storage_path)) {
+    throw new Error('One of the attachment files is missing on disk.');
+  }
+
+  const [baseDoc, cmpDoc] = await Promise.all([
+    readAttachmentTextForAi(baseAtt, 0),
+    readAttachmentTextForAi(cmpAtt, 0),
+  ]);
+
+  const profile = getProfileRow();
+  const langHint =
+    profile.summary_language === 'zh'
+      ? 'Respond in concise Chinese.'
+      : profile.summary_language === 'en'
+        ? 'Respond in concise English.'
+        : 'Respond in the SAME language as the documents.';
+
+  const raw = await callAi(
+    [
+      {
+        role: 'system',
+        content: `You are a meticulous contract & pricing quote version-diff reviewer. Compare Document A (earlier/base) vs Document B (revised/comparison) and pinpoint EVERY material difference in pricing, quantities, payment terms, dates, liability caps, renewal clauses, or obligations. ${langHint} Return ONLY strict valid JSON.`,
+      },
+      {
+        role: 'user',
+        content: `Document A (Base — ${baseAtt.filename}):
+${baseDoc.text.slice(0, 9000)}
+
+---
+
+Document B (Revised — ${cmpAtt.filename}):
+${cmpDoc.text.slice(0, 9000)}
+
+Return ONLY valid JSON:
+{
+  "overallImpact": "favorable" | "neutral" | "riskier",
+  "summary": "1-2 sentences summarizing the net commercial/legal changes",
+  "changes": [
+    {
+      "section": "Clause or line item name",
+      "severity": "high" | "medium" | "low",
+      "before": "Value or wording in Document A",
+      "after": "Value or wording in Document B",
+      "impact": "Plain-English explanation of what this change means"
+    }
+  ]
+}`,
+      },
+    ],
+    { temperature: 0.1, maxTokens: 2400, thinking: false, priority: 0 }
+  );
+
+  const parsed = parseJsonLoose<Partial<AttachmentDiffReport>>(raw, {});
+  const validImpact = (v: unknown): 'favorable' | 'neutral' | 'riskier' =>
+    v === 'favorable' || v === 'neutral' || v === 'riskier' ? v : 'neutral';
+  const validSev = (v: unknown): 'high' | 'medium' | 'low' =>
+    v === 'high' || v === 'medium' || v === 'low' ? v : 'medium';
+
+  return {
+    baseAttachmentId: baseAtt.id,
+    baseFilename: baseAtt.filename,
+    compareAttachmentId: cmpAtt.id,
+    compareFilename: cmpAtt.filename,
+    overallImpact: validImpact(parsed.overallImpact),
+    summary: String(parsed.summary || 'Compared both versions.').trim().slice(0, 320),
+    changes: Array.isArray(parsed.changes)
+      ? parsed.changes.slice(0, 12).map((c) => ({
+          section: String(c.section || 'Change').slice(0, 90),
+          severity: validSev(c.severity),
+          before: String(c.before || '—').slice(0, 200),
+          after: String(c.after || '—').slice(0, 200),
+          impact: String(c.impact || '').slice(0, 220),
+        }))
+      : [],
+  };
+}
+
 export interface StructuredExpenseExtraction {
   isReimbursable: boolean;
   merchant: string;
   category: 'Flight' | 'Hotel' | 'Transit' | 'Software / SaaS' | 'Dining' | 'Other';
   amount: number;
+  netAmount: number;
+  taxAmount: number;
+  taxRate: string | null;
   currency: string;
   expenseDate: string;
   invoiceNumber: string | null;
@@ -2224,14 +2458,17 @@ export async function extractStructuredExpenseWithAi(params: {
   attachmentSummary?: string | null;
   priority?: AiRequestPriority;
 }): Promise<StructuredExpenseExtraction | null> {
-  const prompt = `Extract structured business expense / reimbursement details from this email and its analyzed attachment.
+  const prompt = `Extract structured business expense & international Tax/VAT details from this email and its analyzed attachment.
 Return ONLY valid JSON:
 {
   "isReimbursable": true or false (false if this is a promotional offer, marketing coupon, or newsletter rather than a real paid receipt/invoice),
   "merchant": "clean vendor name",
   "category": "Flight" | "Hotel" | "Transit" | "Software / SaaS" | "Dining" | "Other",
-  "amount": number (exact total paid, e.g. 2180.00),
-  "currency": "CNY" | "USD" | "EUR" | "GBP" | "HKD" | "JPY",
+  "amount": number (exact grand total paid including tax/VAT, e.g. 2180.00),
+  "netAmount": number (pre-tax subtotal; if tax is 0 or not listed, equal to amount),
+  "taxAmount": number (explicit VAT / Sales Tax / GST / IVA / 税额 amount, or 0 if not listed),
+  "taxRate": "string like 'VAT 20%' or 'Sales Tax 8.875%' or 'GST 10%' or null",
+  "currency": "USD" | "EUR" | "GBP" | "CAD" | "AUD" | "CHF" | "CNY" | "HKD" | "JPY" | "SGD",
   "expenseDate": "YYYY-MM-DD",
   "invoiceNumber": "string or null",
   "notes": "short 6-14 word summary of trip/item (same language as email/receipt, plain text)"
@@ -2250,11 +2487,11 @@ ${params.attachmentFilename ? `\nAttachment (${params.attachmentFilename}) AI Ex
         {
           role: 'system',
           content:
-            'You are a meticulous Finance & Reimbursement AI assistant. Extract exact invoice totals, currencies, dates, and invoice numbers with zero hallucination. Reject promotional coupons as isReimbursable: false. Return ONLY valid JSON.',
+            'You are a meticulous international Finance & Tax/VAT AI assistant. Extract exact invoice totals, pre-tax subtotals, VAT/Sales Tax/GST splits, currencies, dates, and invoice numbers with zero hallucination. Reject promotional coupons as isReimbursable: false. Return ONLY valid JSON.',
         },
         { role: 'user', content: prompt },
       ],
-      { temperature: 0.1, maxTokens: 320, thinking: false, priority: params.priority ?? 0 }
+      { temperature: 0.1, maxTokens: 380, thinking: false, priority: params.priority ?? 0 }
     );
     const parsed = parseJsonLoose<Partial<StructuredExpenseExtraction>>(raw, {});
     if (parsed.isReimbursable === false) {
@@ -2263,6 +2500,9 @@ ${params.attachmentFilename ? `\nAttachment (${params.attachmentFilename}) AI Ex
         merchant: '',
         category: 'Other',
         amount: 0,
+        netAmount: 0,
+        taxAmount: 0,
+        taxRate: null,
         currency: 'USD',
         expenseDate: params.sentAt.slice(0, 10),
         invoiceNumber: null,
@@ -2275,11 +2515,22 @@ ${params.attachmentFilename ? `\nAttachment (${params.attachmentFilename}) AI Ex
       : 'Other';
     const amt = Number(parsed.amount);
     if (!Number.isFinite(amt) || amt <= 0) return null;
+    const roundedTotal = Math.round(amt * 100) / 100;
+    const rawTax = Number(parsed.taxAmount);
+    const taxAmount = Number.isFinite(rawTax) && rawTax >= 0 && rawTax < roundedTotal ? Math.round(rawTax * 100) / 100 : 0;
+    const rawNet = Number(parsed.netAmount);
+    const netAmount =
+      Number.isFinite(rawNet) && rawNet > 0 && rawNet <= roundedTotal
+        ? Math.round(rawNet * 100) / 100
+        : Math.round((roundedTotal - taxAmount) * 100) / 100;
     return {
       isReimbursable: true,
       merchant: String(parsed.merchant || params.fromName || 'Vendor').trim(),
       category: cat,
-      amount: Math.round(amt * 100) / 100,
+      amount: roundedTotal,
+      netAmount,
+      taxAmount,
+      taxRate: parsed.taxRate ? String(parsed.taxRate).trim().slice(0, 32) : null,
       currency: String(parsed.currency || 'USD').toUpperCase().slice(0, 6),
       expenseDate:
         parsed.expenseDate && /^\d{4}-\d{2}-\d{2}$/.test(parsed.expenseDate)

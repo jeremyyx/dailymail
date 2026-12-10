@@ -48,8 +48,10 @@ import {
 } from './mailService.ts';
 import {
   analyzeAttachment,
+  analyzeContractRedFlags,
   askInbox,
   composeNewEmailWithAi,
+  diffAttachmentsWithAi,
   generateCommitmentFollowUpDraft,
   generateDraftForThread,
   getOrGenerateBriefing,
@@ -1193,6 +1195,31 @@ app.post('/api/attachments/:id/analyze', async (req, res) => {
   }
 });
 
+app.post('/api/attachments/:id/red-flags', async (req, res) => {
+  try {
+    const force = Boolean(req.body?.force);
+    const report = await analyzeContractRedFlags(req.params.id, force);
+    const att = db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id) as unknown as AttachmentRow;
+    res.json({ ok: true, report, attachment: serializeAttachment(att) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Contract red-flag check failed' });
+  }
+});
+
+app.post('/api/attachments/diff', async (req, res) => {
+  try {
+    const { baseAttachmentId, compareAttachmentId } = req.body || {};
+    if (!baseAttachmentId || !compareAttachmentId) {
+      res.status(400).json({ error: 'baseAttachmentId and compareAttachmentId are required' });
+      return;
+    }
+    const diff = await diffAttachmentsWithAi(String(baseAttachmentId), String(compareAttachmentId));
+    res.json({ ok: true, diff });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Document diff failed' });
+  }
+});
+
 // Send email immediately OR queue for Undo Send / Schedule Send
 app.post('/api/messages/send', async (req, res) => {
   try {
@@ -2202,11 +2229,15 @@ app.delete('/api/expenses/:id', (req, res) => {
 app.get('/api/expenses/export.csv', (req, res) => {
   const accountId = String(req.query.accountId || 'all');
   const month = req.query.month ? String(req.query.month) : undefined;
+  const rawFmt = String(req.query.format || 'standard').toLowerCase();
+  const format: 'standard' | 'quickbooks' | 'xero' =
+    rawFmt === 'quickbooks' || rawFmt === 'xero' ? rawFmt : 'standard';
   const expenses = listExpenses(accountId, month);
-  const csv = buildExpensesCsv(expenses);
+  const csv = buildExpensesCsv(expenses, format);
   const tag = month || 'all';
+  const suffix = format === 'standard' ? '' : `-${format}`;
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="daily-expenses-${tag}.csv"`);
+  res.setHeader('Content-Disposition', `attachment; filename="daily-expenses-${tag}${suffix}.csv"`);
   res.send(csv);
 });
 

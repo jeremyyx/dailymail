@@ -90,6 +90,40 @@ export interface MatchedRule {
   action: string;
 }
 
+export interface ContractRedFlagReport {
+  attachmentId: string;
+  filename: string;
+  documentType: string;
+  overallRisk: 'high' | 'medium' | 'low';
+  parseMethod: string;
+  executiveSummary: string;
+  keyTerms: Array<{ label: string; value: string }>;
+  redFlags: Array<{
+    severity: 'high' | 'medium' | 'low';
+    clause: string;
+    excerpt: string;
+    risk: string;
+    suggestion: string;
+  }>;
+  analyzedAt: string;
+}
+
+export interface AttachmentDiffReport {
+  baseAttachmentId: string;
+  baseFilename: string;
+  compareAttachmentId: string;
+  compareFilename: string;
+  overallImpact: 'favorable' | 'neutral' | 'riskier';
+  summary: string;
+  changes: Array<{
+    section: string;
+    severity: 'high' | 'medium' | 'low';
+    before: string;
+    after: string;
+    impact: string;
+  }>;
+}
+
 export interface MailAttachment {
   id: string;
   messageId: string | null;
@@ -100,6 +134,7 @@ export interface MailAttachment {
   contentId: string | null;
   isInline: boolean;
   aiSummary: string | null;
+  redFlags?: ContractRedFlagReport | null;
   downloadUrl: string | null;
 }
 
@@ -339,6 +374,9 @@ export interface ExpenseItem {
   merchant: string;
   category: string;
   amount: number;
+  netAmount?: number;
+  taxAmount?: number;
+  taxRate?: string | null;
   currency: string;
   expenseDate: string;
   invoiceNumber: string | null;
