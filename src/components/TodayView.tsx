@@ -1,8 +1,23 @@
 import React, { useMemo } from 'react';
-import { Archive, ArrowRight, ArrowUpRight, Calendar, Layers, RefreshCw, Search } from 'lucide-react';
+import { Archive, ArrowRight, ArrowUpRight, Calendar, Check, Layers, RefreshCw, Search, X } from 'lucide-react';
 import type { BriefingData, CommitmentItem, CommitmentRadarData, OrganizeStatus } from '../types';
+import type { OnboardingFocusId } from './FirstSyncOnboarding';
 import { CommitmentRadar } from './CommitmentRadar';
 import { renderInlineMarkdown } from './MarkdownText';
+
+export interface WelcomeAhaConfig {
+  open: boolean;
+  totalCount: number;
+  priorityCount: number;
+  digestCount: number;
+  expenseCount: number;
+  commitmentCount: number;
+  hasImChannel: boolean;
+  focus: OnboardingFocusId[];
+  onDismiss: () => void;
+  onOpenExpenses: () => void;
+  onOpenImSetup: () => void;
+}
 
 interface Props {
   briefing: BriefingData | null;
@@ -13,6 +28,7 @@ interface Props {
   archivingDigests: boolean;
   organizeStatus: OrganizeStatus | null;
   untriagedCount: number;
+  welcomeAha?: WelcomeAhaConfig | null;
   onSync: () => void;
   onRefreshBriefing: () => void;
   onRunOrganize: (forceAll?: boolean) => void;
@@ -78,6 +94,7 @@ export const TodayView: React.FC<Props> = ({
   archivingDigests,
   organizeStatus,
   untriagedCount,
+  welcomeAha,
   onSync,
   onRunOrganize,
   onOpenThread,
@@ -241,6 +258,166 @@ export const TodayView: React.FC<Props> = ({
             </div>
           )}
         </header>
+
+        {/* First-Run Aha Result Banner — immediate tangible payoff + 1-click action */}
+        {welcomeAha?.open && welcomeAha.totalCount > 0 && (() => {
+          const digestIds = briefing?.digestThreadIds || [];
+          const actionableDigestCount = digestIds.length || welcomeAha.digestCount;
+          const summaryParts: string[] = [];
+          if (welcomeAha.priorityCount > 0) summaryParts.push(`${welcomeAha.priorityCount} priority`);
+          if (welcomeAha.digestCount > 0) {
+            summaryParts.push(`${welcomeAha.digestCount} ${welcomeAha.digestCount === 1 ? 'digest' : 'digests'} folded`);
+          }
+          if (welcomeAha.expenseCount > 0) {
+            summaryParts.push(`${welcomeAha.expenseCount} ${welcomeAha.expenseCount === 1 ? 'invoice' : 'invoices'} detected`);
+          }
+          if (welcomeAha.commitmentCount > 0) {
+            summaryParts.push(
+              `${welcomeAha.commitmentCount} ${welcomeAha.commitmentCount === 1 ? 'follow-up' : 'follow-ups'} tracked`
+            );
+          }
+
+          const preferExpensesFirst =
+            welcomeAha.focus.includes('expenses') &&
+            !welcomeAha.focus.includes('noise') &&
+            welcomeAha.expenseCount > 0;
+
+          return (
+            <section
+              aria-label="Initial inbox summary"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 14,
+                flexWrap: 'wrap',
+                padding: '12px 15px',
+                borderRadius: 'var(--radius-10)',
+                background: 'var(--fill-bg)',
+                border: '1px solid var(--border-default)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: '1 1 260px' }}>
+                <span
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: 99,
+                    background: 'var(--green-10)',
+                    color: 'var(--state-success)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <Check size={12.5} strokeWidth={2.5} />
+                </span>
+                <div style={{ fontSize: 13, lineHeight: '18.5px', color: 'var(--text-primary)' }}>
+                  <strong style={{ fontWeight: 600 }} className="tabular-nums">
+                    Sorted {welcomeAha.totalCount} conversations locally
+                  </strong>
+                  {summaryParts.length > 0 && (
+                    <span style={{ color: 'var(--text-secondary)' }} className="tabular-nums">
+                      {' — '}
+                      {summaryParts.join(', ')}.
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
+                {preferExpensesFirst ? (
+                  <button
+                    type="button"
+                    className="btn btn-solid btn-xs"
+                    style={{ height: 28, padding: '0 11px' }}
+                    onClick={() => {
+                      welcomeAha.onDismiss();
+                      welcomeAha.onOpenExpenses();
+                    }}
+                  >
+                    <span>Review {welcomeAha.expenseCount} invoices</span>
+                    <ArrowRight size={12} />
+                  </button>
+                ) : digestIds.length > 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn-solid btn-xs"
+                    style={{ height: 28, padding: '0 11px' }}
+                    disabled={archivingDigests}
+                    onClick={() => {
+                      onArchiveDigests(digestIds);
+                      welcomeAha.onDismiss();
+                    }}
+                  >
+                    <Archive size={12} />
+                    <span>Archive {actionableDigestCount} digests</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-solid btn-xs"
+                    style={{ height: 28, padding: '0 11px' }}
+                    onClick={() => {
+                      welcomeAha.onDismiss();
+                      onOpenAsk();
+                    }}
+                  >
+                    <span>Try ⌘K local agent</span>
+                    <ArrowRight size={12} />
+                  </button>
+                )}
+
+                {welcomeAha.focus.includes('im') && !welcomeAha.hasImChannel ? (
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-xs"
+                    style={{ height: 28, padding: '0 10px' }}
+                    onClick={() => {
+                      welcomeAha.onDismiss();
+                      welcomeAha.onOpenImSetup();
+                    }}
+                  >
+                    <span>Connect Slack / Feishu</span>
+                  </button>
+                ) : !preferExpensesFirst && welcomeAha.expenseCount > 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-xs"
+                    style={{ height: 28, padding: '0 10px' }}
+                    onClick={() => {
+                      welcomeAha.onDismiss();
+                      welcomeAha.onOpenExpenses();
+                    }}
+                  >
+                    <span>{welcomeAha.expenseCount} invoices</span>
+                  </button>
+                ) : digestIds.length > 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-xs"
+                    style={{ height: 28, padding: '0 10px' }}
+                    onClick={onOpenAsk}
+                  >
+                    <span>Try ⌘K Agent</span>
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 26, height: 26 }}
+                  onClick={welcomeAha.onDismiss}
+                  title="Dismiss"
+                  aria-label="Dismiss welcome summary"
+                >
+                  <X size={13.5} />
+                </button>
+              </div>
+            </section>
+          );
+        })()}
 
         {/* Compact Upcoming Strip — only shown when real upcoming meetings/milestones exist */}
         {curatedDates.length > 0 && (

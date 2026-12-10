@@ -4,6 +4,7 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
+  Compass,
   FileSearch,
   Globe,
   KeyRound,
@@ -42,6 +43,7 @@ interface Props {
   onProfileUpdated: (p: PersonalProfile) => void;
   onAccountsChanged: () => void;
   onOpenConnect: (provider?: string, oauthSetup?: boolean) => void;
+  onReplayOnboarding?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -51,6 +53,7 @@ export const SettingsView: React.FC<Props> = ({
   onProfileUpdated,
   onAccountsChanged,
   onOpenConnect,
+  onReplayOnboarding,
   onToast,
 }) => {
   const [form, setForm] = useState<PersonalProfile | null>(profile);
@@ -1171,9 +1174,9 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         </section>
 
-        {/* Appearance */}
+        {/* Appearance & First-Run Setup */}
         <section>
-          <div className="setting-group-title">Appearance</div>
+          <div className="setting-group-title">Appearance &amp; onboarding</div>
           <div className="setting-list">
             <div className="setting-row">
               <div className="setting-row-left">
@@ -1199,6 +1202,29 @@ export const SettingsView: React.FC<Props> = ({
                 ))}
               </div>
             </div>
+
+            {onReplayOnboarding && (
+              <div className="setting-row">
+                <div className="setting-row-left">
+                  <span className="setting-row-icon">
+                    <Compass size={17} />
+                  </span>
+                  <div>
+                    <div style={{ font: 'var(--Body2)' }}>First-run setup &amp; inbox scan</div>
+                    <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
+                      Replay the live initial sync screen, workflow preferences, and contextual tips
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-xs"
+                  onClick={onReplayOnboarding}
+                >
+                  Replay setup
+                </button>
+              </div>
+            )}
           </div>
         </section>
       </div>

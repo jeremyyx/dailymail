@@ -166,6 +166,8 @@ const SPLIT_TITLE: Record<InboxSplit, string> = {
   spam: 'Spam',
 };
 
+const PEEK_HINT_STORAGE_KEY = 'dailymail.hint.inbox_peek.v1';
+
 export const InboxView: React.FC<Props> = ({
   mode,
   split,
@@ -218,8 +220,30 @@ export const InboxView: React.FC<Props> = ({
   const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
   const [foldersOpen, setFoldersOpen] = useState(false);
   const [readerExpanded, setReaderExpanded] = useState(false);
+  const [peekHintDismissed, setPeekHintDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(PEEK_HINT_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const foldersMenuRef = useRef<HTMLDivElement>(null);
   const listContainerRef = useRef<HTMLDivElement>(null);
+
+  const dismissPeekHint = () => {
+    setPeekHintDismissed(true);
+    try {
+      localStorage.setItem(PEEK_HINT_STORAGE_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  useEffect(() => {
+    const onResetHints = () => setPeekHintDismissed(false);
+    window.addEventListener('dailymail:reset-hints', onResetHints);
+    return () => window.removeEventListener('dailymail:reset-hints', onResetHints);
+  }, []);
 
   const activeLabelObj = activeLabelId ? labels.find((l) => l.id === activeLabelId) || null : null;
 
@@ -344,7 +368,10 @@ export const InboxView: React.FC<Props> = ({
       backLabel={backLabel}
       onBack={onCloseThread}
       isFullscreen={fullscreen}
-      onToggleFullscreen={() => setReaderExpanded((v) => !v)}
+      onToggleFullscreen={() => {
+        if (!peekHintDismissed) dismissPeekHint();
+        setReaderExpanded((v) => !v);
+      }}
       positionIndex={currentIdx >= 0 ? currentIdx + 1 : null}
       totalCount={threads.length}
       onPrevThread={currentIdx > 0 ? () => onSelectThread(threads[currentIdx - 1].id) : undefined}
@@ -1178,7 +1205,45 @@ export const InboxView: React.FC<Props> = ({
         )}
       </div>
 
-      {isPeekOpen && <div className="inbox-peek-drawer">{renderReader(false)}</div>}
+      {isPeekOpen && (
+        <div className="inbox-peek-drawer">
+          {!peekHintDismissed && (
+            <div
+              className="peek-only-desktop"
+              style={{
+                minHeight: 31,
+                padding: '4px 16px 4px 20px',
+                background: 'var(--fill-bg)',
+                borderBottom: '1px solid var(--border-subtle)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                fontSize: 12,
+                color: 'var(--text-secondary)',
+                flexShrink: 0,
+              }}
+            >
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                Click any row on the left to switch instantly · <strong style={{ fontWeight: 600, color: 'var(--text-primary)' }}>E</strong> archive ·{' '}
+                <strong style={{ fontWeight: 600, color: 'var(--text-primary)' }}>\</strong> full width ·{' '}
+                <strong style={{ fontWeight: 600, color: 'var(--text-primary)' }}>⌘K</strong> local agent
+              </span>
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 22, height: 22 }}
+                onClick={dismissPeekHint}
+                title="Dismiss tip"
+                aria-label="Dismiss tip"
+              >
+                <X size={12.5} />
+              </button>
+            </div>
+          )}
+          {renderReader(false)}
+        </div>
+      )}
       </div>
     </div>
   );

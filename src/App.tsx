@@ -20,6 +20,7 @@ import type {
 } from './types';
 import { Sidebar } from './components/Sidebar';
 import { BrandMark } from './components/BrandMark';
+import { FirstSyncOnboarding, type OnboardingFocusId } from './components/FirstSyncOnboarding';
 import { TodayView } from './components/TodayView';
 import { InboxView } from './components/InboxView';
 import { ScheduledView } from './components/ScheduledView';
@@ -107,6 +108,26 @@ function buildRouteHash(route: AppRoute): string {
   return `#${route.nav}`;
 }
 
+const ONBOARDED_STORAGE_KEY = 'dailymail.onboarded.v1';
+const ONBOARDING_FOCUS_KEY = 'dailymail.onboarding.focus.v1';
+const WELCOME_AHA_DISMISSED_KEY = 'dailymail.welcome_aha_dismissed.v1';
+
+function readStoredFocus(): OnboardingFocusId[] {
+  try {
+    const raw = localStorage.getItem(ONBOARDING_FOCUS_KEY);
+    if (!raw) return ['noise', 'commitments'];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed.filter((x): x is OnboardingFocusId =>
+        x === 'noise' || x === 'commitments' || x === 'expenses' || x === 'im'
+      );
+    }
+  } catch {
+    // ignore
+  }
+  return ['noise', 'commitments'];
+}
+
 export function App() {
   const initialRouteRef = useRef<AppRoute>(
     typeof window !== 'undefined'
@@ -167,6 +188,11 @@ export function App() {
   const [connectOAuthSetup, setConnectOAuthSetup] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [onboardingFocus, setOnboardingFocus] = useState<OnboardingFocusId[]>(() => readStoredFocus());
+  const [welcomeAhaOpen, setWelcomeAhaOpen] = useState<boolean>(false);
+  const [expenseCount, setExpenseCount] = useState<number>(0);
+  const [hasImChannel, setHasImChannel] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const seenThreadIdsRef = useRef<Set<string>>(new Set());
@@ -267,7 +293,7 @@ export function App() {
           window.history.replaceState(initialRouteRef.current, '', `${window.location.pathname}${window.location.search}${initHash}`);
         }
 
-        const [profRes, oauthRes] = await Promise.all([
+        const [profRes, oauthRes, loadedAccs] = await Promise.all([
           api.getProfile(),
           api.getOAuthConfig().catch(() => null),
           loadAccounts(oauthConnected || undefined),
@@ -275,6 +301,18 @@ export function App() {
         ]);
         setProfile(profRes.profile);
         setOauthCaps(oauthRes);
+
+        try {
+          const alreadyOnboarded = localStorage.getItem(ONBOARDED_STORAGE_KEY) === '1';
+          if (oauthConnected && !alreadyOnboarded) {
+            setOnboardingOpen(true);
+          } else if (loadedAccs.length > 0 && !alreadyOnboarded) {
+            // Existing already-connected mailbox: mark onboarded silently without interrupting daily work
+            localStorage.setItem(ONBOARDED_STORAGE_KEY, '1');
+          }
+        } catch {
+          // ignore storage errors
+        }
       } finally {
         setInitializing(false);
       }
@@ -598,6 +636,28 @@ export function App() {
     if (!activeAccountId) return;
     void loadLabels(activeAccountId);
   }, [activeAccountId, loadLabels]);
+
+  // Keep auxiliary invoice & IM channel counts fresh for onboarding & Today First-Aha banner
+  const refreshAuxCounts = useCallback(async (accId: string) => {
+    const [expRes, chRes] = await Promise.all([
+      api.getExpenses(accId).catch(() => ({ expenses: [] })),
+      api.getNotificationChannels().catch(() => ({ channels: [] })),
+    ]);
+    setExpenseCount(expRes.expenses.length);
+    setHasImChannel(chRes.channels.some((c) => c.enabled));
+  }, []);
+
+  useEffect(() => {
+    if (!activeAccountId) return;
+    void refreshAuxCounts(activeAccountId);
+    if (!onboardingOpen) return;
+    const interval = setInterval(() => {
+      void refreshAuxCounts(activeAccountId);
+      void loadCommitments(activeAccountId);
+      void loadThreads(activeAccountId, 'all', '', { silent: true });
+    }, 2400);
+    return () => clearInterval(interval);
+  }, [activeAccountId, onboardingOpen, refreshAuxCounts, loadCommitments, loadThreads]);
 
   useEffect(() => {
     if (!activeAccountId) return;
@@ -1621,7 +1681,7 @@ export function App() {
               }}
             >
               <ShieldCheck size={14} style={{ color: 'var(--state-success)' }} />
-              <span>Encrypted locally · Read-only sync by default · Never sends without your click</span>
+              <span>100% local on Tiiny · Read-only sync by default · Never sends without your click</span>
             </div>
           </div>
         </div>
@@ -1635,6 +1695,7 @@ export function App() {
             void api.getOAuthConfig().then(setOauthCaps).catch(() => {});
           }}
           onConnected={(acc) => {
+            setOnboardingOpen(true);
             void loadAccounts(acc.id);
             setActiveNav('today');
           }}
@@ -1642,6 +1703,67 @@ export function App() {
         />
         <ToastStack toasts={toasts} onDismiss={dismissToast} />
       </div>
+    );
+  }
+
+  // Stage 2 Cold-Start Onboarding — Live Local First-Sync & 2-Click Personalization
+  if (onboardingOpen && activeAccount) {
+    const finalizeOnboarding = () => {
+      try {
+        localStorage.setItem(ONBOARDED_STORAGE_KEY, '1');
+        localStorage.removeItem(WELCOME_AHA_DISMISSED_KEY);
+      } catch {
+        // ignore
+      }
+      setWelcomeAhaOpen(true);
+      setOnboardingOpen(false);
+      setActiveNav('today');
+      if (activeAccountId) {
+        void loadBriefing(activeAccountId, true);
+        void loadCommitments(activeAccountId);
+        void refreshAuxCounts(activeAccountId);
+      }
+    };
+
+    return (
+      <>
+        <FirstSyncOnboarding
+          account={activeAccount}
+          profile={profile}
+          counts={counts}
+          syncing={syncing}
+          organizeStatus={organizeStatus}
+          expenseCount={expenseCount}
+          commitmentCount={commitments?.totalOpen || 0}
+          initialFocus={onboardingFocus}
+          onFinish={async ({ summaryLanguage, focus }) => {
+            setOnboardingFocus(focus);
+            try {
+              localStorage.setItem(ONBOARDING_FOCUS_KEY, JSON.stringify(focus));
+            } catch {
+              // ignore
+            }
+            const patch: Partial<PersonalProfile> = {};
+            if (profile && summaryLanguage !== profile.summaryLanguage) {
+              patch.summaryLanguage = summaryLanguage;
+            }
+            if (profile && focus.includes('expenses') && !profile.autoCollectExpenses) {
+              patch.autoCollectExpenses = true;
+            }
+            if (Object.keys(patch).length > 0) {
+              try {
+                const updated = await api.updateProfile(patch);
+                setProfile(updated.profile);
+              } catch {
+                // non-blocking
+              }
+            }
+            finalizeOnboarding();
+          }}
+          onSkip={finalizeOnboarding}
+        />
+        <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      </>
     );
   }
 
@@ -1714,6 +1836,26 @@ export function App() {
             archivingDigests={archivingBulk}
             organizeStatus={organizeStatus}
             untriagedCount={counts.untriaged}
+            welcomeAha={{
+              open: welcomeAhaOpen,
+              totalCount: counts.all,
+              priorityCount: counts.priority,
+              digestCount: counts.digest,
+              expenseCount,
+              commitmentCount: commitments?.totalOpen || 0,
+              hasImChannel,
+              focus: onboardingFocus,
+              onDismiss: () => {
+                setWelcomeAhaOpen(false);
+                try {
+                  localStorage.setItem(WELCOME_AHA_DISMISSED_KEY, '1');
+                } catch {
+                  // ignore
+                }
+              },
+              onOpenExpenses: () => setActiveNav('expenses'),
+              onOpenImSetup: () => setActiveNav('settings'),
+            }}
             onSync={handleSync}
             onRefreshBriefing={() => {
               if (activeAccountId) {
@@ -1873,6 +2015,16 @@ export function App() {
             onProfileUpdated={setProfile}
             onAccountsChanged={() => void loadAccounts()}
             onOpenConnect={(prov, oauthSetup) => openConnectFor(prov || null, Boolean(oauthSetup))}
+            onReplayOnboarding={() => {
+              try {
+                localStorage.removeItem('dailymail.hint.inbox_peek.v1');
+                localStorage.removeItem(WELCOME_AHA_DISMISSED_KEY);
+                window.dispatchEvent(new Event('dailymail:reset-hints'));
+              } catch {
+                // ignore
+              }
+              setOnboardingOpen(true);
+            }}
             onToast={pushToast}
           />
         )}
