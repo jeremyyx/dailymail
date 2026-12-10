@@ -207,8 +207,8 @@ export const InboxView: React.FC<Props> = ({
       >
         {mode === 'drafts' ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <h1 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>AI-ready drafts</h1>
-            <span className="pill pill-green">{threads.length} ready to review</span>
+            <h1 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>Drafts</h1>
+            <span className="pill pill-neutral">{threads.length} saved</span>
           </div>
         ) : mode === 'snoozed' ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>

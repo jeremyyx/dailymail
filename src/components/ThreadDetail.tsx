@@ -266,7 +266,7 @@ export const ThreadDetail: React.FC<Props> = ({
     try {
       const res = await api.triageThread(thread.id);
       onUpdateThread(res.thread);
-      onToast('Updated AI summary & draft');
+      onToast('Updated AI summary');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Could not analyze thread');
     } finally {

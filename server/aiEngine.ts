@@ -521,7 +521,7 @@ interface TriageResult {
   } | null;
 }
 
-export async function triageThread(threadId: string, generateProactiveDraft = true): Promise<ThreadRow> {
+export async function triageThread(threadId: string): Promise<ThreadRow> {
   const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(threadId) as ThreadRow | undefined;
   if (!thread) throw new Error('Thread not found');
 
@@ -826,11 +826,6 @@ Return JSON with these exact keys:
     threadId
   );
 
-  // Proactively pre-generate a ready-to-review personal draft for threads that need a reply
-  if (generateProactiveDraft && profile.auto_draft_enabled && needsReply && !thread.ai_draft && !shouldSpam && !shouldArchive) {
-    await generateDraftForThread(threadId);
-  }
-
   // Run secondary proactive enrichment (key attachments + receipt auto-collection) asynchronously
   // in the background so core triage & Organize progress never block on PDF/Vision calls.
   if (!shouldSpam) {
@@ -1117,7 +1112,7 @@ export async function organizeAccountThreads(accountId: string, forceAll = false
       await Promise.all(
         batch.map(async (item) => {
           try {
-            await triageThread(item.id, true);
+            await triageThread(item.id);
           } catch (err) {
             failureCount += 1;
             lastErrorMsg = err instanceof Error ? err.message : String(err);

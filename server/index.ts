@@ -1356,7 +1356,7 @@ app.post('/api/scheduled/flush', async (_req, res) => {
 // AI actions on individual threads
 app.post('/api/threads/:id/triage', async (req, res) => {
   try {
-    const updated = await triageThread(req.params.id, true);
+    const updated = await triageThread(req.params.id);
     refreshRuleMatchCounts();
     db.prepare('DELETE FROM briefings WHERE account_id = ?').run(updated.account_id);
     res.json({ thread: serializeThread(updated) });

@@ -190,7 +190,7 @@ db.exec(`
     sign_off TEXT NOT NULL DEFAULT 'Best,',
     custom_facts TEXT NOT NULL DEFAULT '',
     learn_from_sent INTEGER NOT NULL DEFAULT 1,
-    auto_draft_enabled INTEGER NOT NULL DEFAULT 1,
+    auto_draft_enabled INTEGER NOT NULL DEFAULT 0,
     auto_triage_enabled INTEGER NOT NULL DEFAULT 1,
     summary_language TEXT NOT NULL DEFAULT 'auto',
     undo_send_seconds INTEGER NOT NULL DEFAULT 8,
@@ -558,7 +558,7 @@ export function ensureDefaults(): void {
         id, display_name, role_bio, writing_style, sign_off, custom_facts,
         learn_from_sent, auto_draft_enabled, auto_triage_enabled,
         summary_language, undo_send_seconds, auto_sync_interval_sec, theme
-      ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, 'auto', 8, 90, 'light')
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, 1, 'auto', 8, 90, 'light')
     `).run('default', 'Me', '', 'concise', 'Best,', '');
   }
 

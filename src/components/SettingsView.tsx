@@ -9,7 +9,6 @@ import {
   KeyRound,
   Mail,
   Moon,
-  PenLine,
   Plus,
   Receipt,
   RefreshCw,
@@ -324,28 +323,6 @@ export const SettingsView: React.FC<Props> = ({
         <section>
           <div className="setting-group-title">Personal AI</div>
           <div className="setting-list">
-            <div className="setting-row">
-              <div className="setting-row-left">
-                <span className="setting-row-icon">
-                  <PenLine size={17} />
-                </span>
-                <div>
-                  <div style={{ font: 'var(--Body2)' }}>Proactive reply drafts</div>
-                  <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
-                    Automatically prepare editable replies for emails that need a response
-                  </div>
-                </div>
-              </div>
-              <button
-                className={`tiiny-switch ${form.autoDraftEnabled ? 'on' : ''}`}
-                onClick={() => saveProfile({ autoDraftEnabled: !form.autoDraftEnabled }, true)}
-                role="switch"
-                aria-checked={form.autoDraftEnabled}
-              >
-                <span className="tiiny-switch-thumb" />
-              </button>
-            </div>
-
             <div className="setting-row">
               <div className="setting-row-left">
                 <span className="setting-row-icon">
