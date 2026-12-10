@@ -39,6 +39,16 @@ import {
 } from './db.ts';
 import { detectProviderByEmail, getProviderPresets } from './providers.ts';
 import {
+  createNotificationChannel,
+  deleteNotificationChannel,
+  detectTelegramChatId,
+  listNotificationChannels,
+  listNotificationLogs,
+  sendBriefNowToChannel,
+  sendTestNotification,
+  updateNotificationChannel,
+} from './notificationService.ts';
+import {
   respondToCalendarInvite,
   saveAttachmentBuffer,
   sendEmailMessage,
@@ -2852,6 +2862,88 @@ app.delete('/api/demo/seed-expenses', (_req, res) => {
   db.prepare("DELETE FROM accounts WHERE id = 'acc-demo-expenses'").run();
   db.prepare("DELETE FROM briefings WHERE account_id = 'acc-demo-expenses'").run();
   res.json({ ok: true });
+});
+
+// ============================================================================
+// Autopilot IM Notification Channels (Slack, Teams, Telegram, Feishu)
+// ============================================================================
+
+app.get('/api/notifications/channels', (_req, res) => {
+  res.json({
+    channels: listNotificationChannels(),
+    logs: listNotificationLogs(25),
+  });
+});
+
+app.get('/api/notifications/logs', (req, res) => {
+  const limit = Number(req.query.limit || 30);
+  res.json({ logs: listNotificationLogs(limit) });
+});
+
+app.post('/api/notifications/channels', (req, res) => {
+  try {
+    const originHeader = req.get('origin') || '';
+    const hostHeader = req.get('host') || '';
+    const inferredOrigin = originHeader || (hostHeader ? `${req.protocol}://${hostHeader}` : null);
+    const channel = createNotificationChannel({
+      ...req.body,
+      appUrl: req.body?.appUrl !== undefined ? req.body.appUrl : inferredOrigin,
+    });
+    res.status(201).json({ channel });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create notification channel' });
+  }
+});
+
+app.patch('/api/notifications/channels/:id', (req, res) => {
+  try {
+    const channel = updateNotificationChannel(req.params.id, req.body || {});
+    res.json({ channel });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update notification channel' });
+  }
+});
+
+app.delete('/api/notifications/channels/:id', (req, res) => {
+  deleteNotificationChannel(req.params.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/notifications/channels/:id/test', async (req, res) => {
+  try {
+    const result = await sendTestNotification(req.params.id);
+    if (!result.ok) {
+      res.status(502).json({ ok: false, error: result.error || 'Delivery failed' });
+      return;
+    }
+    res.json({ ok: true, channels: listNotificationChannels(), logs: listNotificationLogs(25) });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Test failed' });
+  }
+});
+
+app.post('/api/notifications/channels/:id/send-brief', async (req, res) => {
+  try {
+    const kind = req.body?.kind === 'evening' ? 'evening' : 'morning';
+    const result = await sendBriefNowToChannel(req.params.id, kind);
+    if (!result.ok) {
+      res.status(502).json({ ok: false, error: result.error || 'Brief delivery failed' });
+      return;
+    }
+    res.json({ ok: true, channels: listNotificationChannels(), logs: listNotificationLogs(25) });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Brief failed' });
+  }
+});
+
+app.post('/api/notifications/telegram/detect-chat', async (req, res) => {
+  try {
+    const botToken = String(req.body?.botToken || '').trim();
+    const detected = await detectTelegramChatId(botToken);
+    res.json(detected);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not detect Telegram chat ID' });
+  }
 });
 
 // Serve built frontend in production

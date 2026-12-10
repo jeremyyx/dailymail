@@ -307,6 +307,50 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_commitments_account_status ON commitments(account_id, status, direction);
   CREATE INDEX IF NOT EXISTS idx_commitments_thread ON commitments(thread_id);
+
+  CREATE TABLE IF NOT EXISTS notification_channels (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    encrypted_config TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    schedule_morning_enabled INTEGER NOT NULL DEFAULT 1,
+    schedule_morning_time TEXT NOT NULL DEFAULT '08:30',
+    schedule_evening_enabled INTEGER NOT NULL DEFAULT 0,
+    schedule_evening_time TEXT NOT NULL DEFAULT '18:00',
+    schedule_weekdays_only INTEGER NOT NULL DEFAULT 1,
+    schedule_monthly_expense_enabled INTEGER NOT NULL DEFAULT 1,
+    alert_vip_urgent INTEGER NOT NULL DEFAULT 1,
+    alert_2fa_codes INTEGER NOT NULL DEFAULT 1,
+    alert_red_flags INTEGER NOT NULL DEFAULT 1,
+    include_commitments INTEGER NOT NULL DEFAULT 1,
+    include_calendar INTEGER NOT NULL DEFAULT 1,
+    include_expenses INTEGER NOT NULL DEFAULT 1,
+    app_url TEXT,
+    last_morning_sent_date TEXT,
+    last_evening_sent_date TEXT,
+    last_monthly_sent_month TEXT,
+    last_sent_at TEXT,
+    last_status TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS notification_logs (
+    id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    dedupe_key TEXT,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (channel_id) REFERENCES notification_channels(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_notif_logs_channel_time ON notification_logs(channel_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_notif_logs_dedupe ON notification_logs(channel_id, dedupe_key);
 `);
 
 // Safe idempotent column migrations for pre-existing local databases
@@ -1110,6 +1154,60 @@ export function serializeExpense(row: ExpenseRow) {
     taxAmount: Math.round(Number(row.tax_amount || 0) * 100) / 100,
     taxRate: row.tax_rate || null,
     status: row.status,
+    createdAt: row.created_at,
+  };
+}
+
+export interface NotificationChannelRow {
+  id: string;
+  name: string;
+  provider: 'slack' | 'teams' | 'telegram' | 'feishu';
+  encrypted_config: string;
+  enabled: number;
+  schedule_morning_enabled: number;
+  schedule_morning_time: string;
+  schedule_evening_enabled: number;
+  schedule_evening_time: string;
+  schedule_weekdays_only: number;
+  schedule_monthly_expense_enabled: number;
+  alert_vip_urgent: number;
+  alert_2fa_codes: number;
+  alert_red_flags: number;
+  include_commitments: number;
+  include_calendar: number;
+  include_expenses: number;
+  app_url: string | null;
+  last_morning_sent_date: string | null;
+  last_evening_sent_date: string | null;
+  last_monthly_sent_month: string | null;
+  last_sent_at: string | null;
+  last_status: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NotificationLogRow {
+  id: string;
+  channel_id: string;
+  event_type: string;
+  dedupe_key: string | null;
+  title: string;
+  status: string;
+  error: string | null;
+  created_at: string;
+}
+
+export function serializeNotificationLog(row: NotificationLogRow, channelName?: string, provider?: string) {
+  return {
+    id: row.id,
+    channelId: row.channel_id,
+    channelName: channelName || '',
+    provider: provider || '',
+    eventType: row.event_type,
+    title: row.title,
+    status: row.status as 'sent' | 'failed',
+    error: row.error,
     createdAt: row.created_at,
   };
 }

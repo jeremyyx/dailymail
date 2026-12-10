@@ -22,6 +22,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { api } from '../api';
+import { AutopilotChannelsSection } from './AutopilotChannelsSection';
 import { CalendarQuickConnect } from './CalendarQuickConnect';
 import type {
   AiModelInfo,
@@ -598,6 +599,9 @@ export const SettingsView: React.FC<Props> = ({
             </div>
           </div>
         </section>
+
+        {/* Autopilot Push & Scheduled Briefs (Slack, Teams, Telegram, Feishu) */}
+        <AutopilotChannelsSection onToast={onToast} />
 
         {/* Calendar & Real Availability */}
         <section>

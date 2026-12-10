@@ -18,6 +18,9 @@ import type {
   MailAttachment,
   MailMessage,
   MailThread,
+  NotificationChannel,
+  NotificationLogItem,
+  NotificationProvider,
   OAuthCapabilities,
   OrganizeStatus,
   PersonalProfile,
@@ -575,4 +578,88 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ accountId, rescan }),
     }),
+
+  // Autopilot IM Notification Channels (Slack, Teams, Telegram, Feishu)
+  getNotificationChannels: () =>
+    request<{ channels: NotificationChannel[]; logs: NotificationLogItem[] }>('/api/notifications/channels'),
+
+  createNotificationChannel: (payload: {
+    name?: string;
+    provider: NotificationProvider;
+    enabled?: boolean;
+    webhookUrl?: string;
+    signingSecret?: string;
+    botToken?: string;
+    chatId?: string;
+    allowCommands?: boolean;
+    scheduleMorningEnabled?: boolean;
+    scheduleMorningTime?: string;
+    scheduleEveningEnabled?: boolean;
+    scheduleEveningTime?: string;
+    scheduleWeekdaysOnly?: boolean;
+    scheduleMonthlyExpenseEnabled?: boolean;
+    alertVipUrgent?: boolean;
+    alert2faCodes?: boolean;
+    alertRedFlags?: boolean;
+    includeCommitments?: boolean;
+    includeCalendar?: boolean;
+    includeExpenses?: boolean;
+    appUrl?: string | null;
+  }) =>
+    request<{ channel: NotificationChannel }>('/api/notifications/channels', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateNotificationChannel: (
+    id: string,
+    patch: Partial<{
+      name: string;
+      provider: NotificationProvider;
+      enabled: boolean;
+      webhookUrl: string;
+      signingSecret: string;
+      botToken: string;
+      chatId: string;
+      allowCommands: boolean;
+      scheduleMorningEnabled: boolean;
+      scheduleMorningTime: string;
+      scheduleEveningEnabled: boolean;
+      scheduleEveningTime: string;
+      scheduleWeekdaysOnly: boolean;
+      scheduleMonthlyExpenseEnabled: boolean;
+      alertVipUrgent: boolean;
+      alert2faCodes: boolean;
+      alertRedFlags: boolean;
+      includeCommitments: boolean;
+      includeCalendar: boolean;
+      includeExpenses: boolean;
+      appUrl: string | null;
+    }>
+  ) =>
+    request<{ channel: NotificationChannel }>(`/api/notifications/channels/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteNotificationChannel: (id: string) =>
+    request<{ ok: boolean }>(`/api/notifications/channels/${id}`, { method: 'DELETE' }),
+
+  testNotificationChannel: (id: string) =>
+    request<{ ok: boolean; channels?: NotificationChannel[]; logs?: NotificationLogItem[]; error?: string }>(
+      `/api/notifications/channels/${id}/test`,
+      { method: 'POST' }
+    ),
+
+  sendBriefNow: (id: string, kind: 'morning' | 'evening' = 'morning') =>
+    request<{ ok: boolean; channels?: NotificationChannel[]; logs?: NotificationLogItem[]; error?: string }>(
+      `/api/notifications/channels/${id}/send-brief`,
+      { method: 'POST', body: JSON.stringify({ kind }) }
+    ),
+
+  detectTelegramChat: (botToken: string) =>
+    request<{ botUsername?: string; chats: Array<{ chatId: string; title: string; type: string }> }>(
+      '/api/notifications/telegram/detect-chat',
+      { method: 'POST', body: JSON.stringify({ botToken }) }
+    ),
 };

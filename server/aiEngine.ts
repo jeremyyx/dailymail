@@ -18,6 +18,7 @@ import {
 import type { ParsedCalendarInvite } from './icsParser.ts';
 import { computeFreeSlots } from './calendarService.ts';
 import { tryAutoCollectThreadExpense } from './expenseService.ts';
+import { notifyRealtimeContractRedFlag, notifyRealtimeVipOrUrgentThread } from './notificationService.ts';
 
 interface StoredAiConfigRow {
   id: string;
@@ -1081,6 +1082,9 @@ Return JSON with these exact keys:
   // Run secondary proactive enrichment (key attachments + receipt auto-collection) asynchronously
   // in the background so core triage & Organize progress never block on PDF/Vision calls.
   if (!shouldSpam) {
+    if (!shouldArchive) {
+      void notifyRealtimeVipOrUrgentThread(threadId);
+    }
     scheduleBackgroundEnrichment({
       threadId,
       subject: thread.subject,
@@ -2327,6 +2331,26 @@ Return ONLY valid JSON:
   };
 
   db.prepare('UPDATE attachments SET red_flags_json = ? WHERE id = ?').run(JSON.stringify(report), att.id);
+
+  if (report.overallRisk === 'high') {
+    const tRow = att.thread_id
+      ? (db.prepare('SELECT subject FROM threads WHERE id = ?').get(att.thread_id) as { subject: string } | undefined)
+      : undefined;
+    void notifyRealtimeContractRedFlag({
+      attachmentId: att.id,
+      filename: att.filename,
+      threadSubject: tRow?.subject || att.filename,
+      docType: report.documentType,
+      overallRisk: report.overallRisk,
+      summary: report.executiveSummary,
+      flags: report.redFlags.map((rf) => ({
+        severity: rf.severity,
+        title: rf.clause,
+        recommendation: rf.suggestion,
+      })),
+    });
+  }
+
   return report;
 }
 

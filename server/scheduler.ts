@@ -1,6 +1,11 @@
 import { db, safeJsonParse, type AccountRow, type ProfileRow, type ScheduledSendRow } from './db.ts';
 import { sendEmailMessage, syncMailAccount } from './mailService.ts';
 import { organizeAccountThreads, processPendingProactiveAi } from './aiEngine.ts';
+import {
+  notifyRealtimeOtpForNewThreads,
+  pollTelegramBotCommands,
+  processScheduledNotifications,
+} from './notificationService.ts';
 
 let dispatchBusy = false;
 let autoSyncBusy = false;
@@ -122,8 +127,11 @@ async function runBackgroundAutoSync(): Promise<void> {
     for (const acc of accounts) {
       try {
         const res = await syncMailAccount(acc.id);
-        if (res.newThreads.length > 0 && profile?.auto_triage_enabled) {
-          void organizeAccountThreads(acc.id, false, { proactive: true });
+        if (res.newThreads.length > 0) {
+          void notifyRealtimeOtpForNewThreads(res.newThreads);
+          if (profile?.auto_triage_enabled) {
+            void organizeAccountThreads(acc.id, false, { proactive: true });
+          }
         }
       } catch (err) {
         console.warn(`[Auto-sync skipped for ${acc.email}]`, err instanceof Error ? err.message : err);
@@ -158,8 +166,14 @@ export function startBackgroundSchedulers(): void {
     void runBackgroundAutoSync();
   }, 15000);
 
-  // 30s tick for periodic retry of deferred priority=2 proactive AI tasks
+  // 30s tick for periodic retry of deferred priority=2 proactive AI tasks + scheduled IM briefs
   setInterval(() => {
     void runProactiveAiRetry();
+    void processScheduledNotifications();
   }, 30000);
+
+  // 4s tick for Telegram interactive bot commands & inline buttons (no-ops unless an interactive Telegram channel is active)
+  setInterval(() => {
+    void pollTelegramBotCommands();
+  }, 4000);
 }

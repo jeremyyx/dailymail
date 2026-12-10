@@ -500,3 +500,49 @@ export interface AiModelInfo {
   supports_vision?: boolean;
   context_window?: number;
 }
+
+export type NotificationProvider = 'slack' | 'teams' | 'telegram' | 'feishu';
+
+export interface NotificationChannel {
+  id: string;
+  name: string;
+  provider: NotificationProvider;
+  enabled: boolean;
+  configPreview: {
+    webhookPreview?: string;
+    hasSigningSecret?: boolean;
+    botTokenPreview?: string;
+    chatId?: string;
+    allowCommands?: boolean;
+  };
+  scheduleMorningEnabled: boolean;
+  scheduleMorningTime: string;
+  scheduleEveningEnabled: boolean;
+  scheduleEveningTime: string;
+  scheduleWeekdaysOnly: boolean;
+  scheduleMonthlyExpenseEnabled: boolean;
+  alertVipUrgent: boolean;
+  alert2faCodes: boolean;
+  alertRedFlags: boolean;
+  includeCommitments: boolean;
+  includeCalendar: boolean;
+  includeExpenses: boolean;
+  appUrl: string | null;
+  lastSentAt: string | null;
+  lastStatus: 'ok' | 'error' | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NotificationLogItem {
+  id: string;
+  channelId: string;
+  channelName: string;
+  provider: string;
+  eventType: string;
+  title: string;
+  status: 'sent' | 'failed';
+  error: string | null;
+  createdAt: string;
+}
