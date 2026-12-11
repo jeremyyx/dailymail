@@ -5,6 +5,7 @@ import { decryptSecret, encryptSecret } from './crypto.ts';
 import { extractAttachmentDocumentText } from './documentParser.ts';
 import {
   db,
+  extractOtpCode,
   safeJsonParse,
   type AttachmentRow,
   type CommitmentRow,
@@ -175,7 +176,18 @@ export async function listAiModels(
   return { baseUrl, models: models.filter((m): m is AiModelInfo => Boolean(m)) };
 }
 
+let cachedDiscoveredModel: { cacheKey: string; model: string; expiresAt: number } | null = null;
+
+export function invalidateDiscoveredModelCache(): void {
+  cachedDiscoveredModel = null;
+}
+
 async function discoverChatModel(baseUrl: string, apiKey: string): Promise<string> {
+  const cacheKey = `${baseUrl}|${apiKey}`;
+  if (cachedDiscoveredModel && cachedDiscoveredModel.cacheKey === cacheKey && Date.now() < cachedDiscoveredModel.expiresAt) {
+    return cachedDiscoveredModel.model;
+  }
+
   // Keep per-request discovery cheap: read /models only, and inspect /capabilities
   // for at most the entries whose chat support is not advertised.
   const res = await fetch(`${baseUrl}/models`, {
@@ -196,24 +208,42 @@ async function discoverChatModel(baseUrl: string, apiKey: string): Promise<strin
     }))
     .filter((entry) => entry.id);
 
+  let chosen = '';
   const defaultEntry = entries.find((m) => m.aliases.includes('default') && m.supports_chat !== false);
-  if (defaultEntry) return defaultEntry.id;
-
-  const explicit = entries.find((m) => m.supports_chat === true);
-  if (explicit) return explicit.id;
-
-  for (const entry of entries) {
-    if (entry.supports_chat === false) continue;
-    const capability = await fetchChatCapability(baseUrl, apiKey, entry.id);
-    if (capability.supports_chat === true) return entry.id;
+  if (defaultEntry) {
+    chosen = defaultEntry.id;
+  } else {
+    const explicit = entries.find((m) => m.supports_chat === true);
+    if (explicit) {
+      chosen = explicit.id;
+    } else {
+      for (const entry of entries) {
+        if (entry.supports_chat === false) continue;
+        const capability = await fetchChatCapability(baseUrl, apiKey, entry.id);
+        if (capability.supports_chat === true) {
+          chosen = entry.id;
+          break;
+        }
+      }
+      if (!chosen) {
+        const unknown = entries.find((m) => m.supports_chat === undefined);
+        if (unknown) chosen = unknown.id;
+      }
+    }
   }
 
-  const unknown = entries.find((m) => m.supports_chat === undefined);
-  if (unknown) return unknown.id;
+  if (!chosen) {
+    throw new Error(
+      `No running chat model was discovered at ${baseUrl}. Load a chat model in Tiiny, then refresh the model list.`
+    );
+  }
 
-  throw new Error(
-    `No running chat model was discovered at ${baseUrl}. Load a chat model in Tiiny, then refresh the model list.`
-  );
+  cachedDiscoveredModel = {
+    cacheKey,
+    model: chosen,
+    expiresAt: Date.now() + 30_000,
+  };
+  return chosen;
 }
 
 /** Resolve the effective endpoint/model. An unset model means "use the live catalogue". */
@@ -283,12 +313,14 @@ export async function saveRuntimeAiConfig(input: { baseUrl: string; apiKey?: str
       model = excluded.model,
       updated_at = excluded.updated_at
   `).run(normalizedUrl, nextApiKey ? encryptSecret({ apiKey: nextApiKey }) : null, nextModel, now);
+  invalidateDiscoveredModelCache();
 
   return getPublicAiConfig();
 }
 
 export async function resetRuntimeAiConfig() {
   db.prepare('DELETE FROM ai_config WHERE id = ?').run('default');
+  invalidateDiscoveredModelCache();
   return getPublicAiConfig();
 }
 
@@ -513,6 +545,7 @@ export async function runAiChat(
         res.status === 404 && /model_not_found|is not loaded|does not exist|not found/i.test(errText);
 
       if (isStaleModel) {
+        invalidateDiscoveredModelCache();
         try {
           const { models } = await listAiModels({ baseUrl: aiCfg.baseUrl, apiKey: aiCfg.apiKey });
           const liveModel = models.find((m) => m.supports_chat !== false)?.id || models[0]?.id || '';
@@ -779,110 +812,221 @@ function persistThreadCommitments(
   return savedCount;
 }
 
-export async function triageThread(
-  threadId: string,
-  options: { priority?: AiRequestPriority } = {}
-): Promise<ThreadRow> {
-  const priority = options.priority ?? 0;
-  const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(threadId) as ThreadRow | undefined;
-  if (!thread) throw new Error('Thread not found');
+function stripQuotedReplyHistory(raw: string, maxChars = 1100): string {
+  if (!raw) return '';
+  let text = raw.replace(/\r\n/g, '\n');
+  const cutPatterns = [
+    /\n-{3,}\s*Original Message\s*-{3,}[\s\S]*$/i,
+    /\n_{4,}[\s\S]*$/,
+    /\nOn\s+[^\n]{6,120}\s+wrote:\s*\n[\s\S]*$/i,
+    /\n在\s*20\d{2}[^\n]{4,80}(?:写道|写到)[:：]\s*\n[\s\S]*$/,
+    /\n发件人[:：]\s*[^\n]+\n发送时间[:：][\s\S]*$/,
+    /\nFrom:\s*[^\n]+\nSent:\s*[^\n]+\nTo:\s*[\s\S]*$/i,
+  ];
+  for (const re of cutPatterns) {
+    const idx = text.search(re);
+    if (idx > 24) {
+      text = text.slice(0, idx);
+    }
+  }
+  text = text
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('>'))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return (text || raw.trim()).slice(0, maxChars);
+}
 
-  const messages = db
-    .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC')
-    .all(threadId) as unknown as MessageRow[];
-
-  const activeRules = db
-    .prepare('SELECT * FROM rules WHERE enabled = 1 ORDER BY created_at ASC')
-    .all() as unknown as RuleRow[];
-
-  const profile = getProfileRow();
-  const lastMsg = messages[messages.length - 1];
-  const lastIsFromMe = Boolean(lastMsg?.is_from_me);
-
-  // Check deterministic sender preferences (exact email first, then @domain)
-  const senderEmail = (lastMsg?.from_email || '').toLowerCase();
-  const senderDomain = senderEmail.includes('@') ? senderEmail.split('@')[1] : '';
-  const senderPref = (
-    senderEmail
-      ? db
-          .prepare('SELECT * FROM sender_preferences WHERE email_or_domain = ? OR email_or_domain = ? ORDER BY match_type DESC LIMIT 1')
-          .get(senderEmail, senderDomain)
-      : undefined
-  ) as unknown as SenderPreferenceRow | undefined;
-
-  const langRule =
-    profile.summary_language === 'zh'
-      ? 'Write oneLineSummary, brief, actionItems, and intentChips in concise Chinese.'
-      : profile.summary_language === 'en'
-        ? 'Write oneLineSummary, brief, actionItems, and intentChips in concise English.'
-        : 'Write oneLineSummary, brief, actionItems, and intentChips in the SAME language as the email (Chinese for Chinese emails, English for English emails).';
-
-  const threadText = messages
+function buildCompactThreadDigest(messages: MessageRow[], maxTotalChars = 1200): string {
+  if (messages.length === 0) return '';
+  if (messages.length === 1) {
+    const m = messages[0];
+    return `From: ${m.from_name || m.from_email} <${m.from_email}>${m.is_from_me ? ' (USER)' : ''}\nDate: ${m.sent_at}\n${stripQuotedReplyHistory(m.body_text, maxTotalChars)}`;
+  }
+  const latest = messages[messages.length - 1];
+  const earlier = messages.slice(Math.max(0, messages.length - 4), -1);
+  const latestBudget = Math.floor(maxTotalChars * 0.68);
+  const perEarlierBudget = Math.max(140, Math.floor((maxTotalChars - latestBudget) / earlier.length));
+  const earlierText = earlier
     .map(
       (m) =>
-        `From: ${m.from_name} <${m.from_email}> ${m.is_from_me ? '(USER)' : ''}\nDate: ${m.sent_at}\n${m.body_text.slice(0, 1800)}`
+        `[Earlier] ${m.from_name || m.from_email}${m.is_from_me ? ' (USER)' : ''} (${m.sent_at.slice(0, 10)}): ${stripQuotedReplyHistory(m.body_text, perEarlierBudget).replace(/\s+/g, ' ')}`
     )
-    .join('\n\n---\n\n');
+    .join('\n');
+  const latestText = `[Latest] From: ${latest.from_name || latest.from_email} <${latest.from_email}>${latest.is_from_me ? ' (USER)' : ''}\nDate: ${latest.sent_at}\n${stripQuotedReplyHistory(latest.body_text, latestBudget)}`;
+  return `${earlierText}\n${latestText}`;
+}
 
-  const rulesBlock =
-    activeRules.length > 0
-      ? activeRules.map((r) => `- id="${r.id}" | name="${r.name}" | instruction="${r.instruction}"`).join('\n')
-      : '(none)';
+interface CompactBatchTriageItem {
+  i?: number;
+  id?: string;
+  cat?: TriageResult['category'];
+  category?: TriageResult['category'];
+  urg?: TriageResult['urgency'];
+  urgency?: TriageResult['urgency'];
+  reply?: boolean;
+  needsReply?: boolean;
+  sum?: string;
+  oneLineSummary?: string;
+  brief?: string[];
+  actions?: Array<{ text?: string; dueDate?: string }>;
+  actionItems?: Array<{ text?: string; dueDate?: string }>;
+  dates?: Array<{ label?: string; date?: string; type?: string }>;
+  tags?: string[];
+  intentChips?: string[];
+  rules?: string[];
+  matchedRuleIds?: string[];
+  event?: TriageResult['suggestedEvent'];
+  suggestedEvent?: TriageResult['suggestedEvent'];
+  cmts?: Array<{
+    dir?: 'made_by_me' | 'waiting_on_them' | 'me' | 'them';
+    direction?: 'made_by_me' | 'waiting_on_them';
+    sum?: string;
+    summary?: string;
+    quote?: string;
+    due?: string | null;
+    dueDate?: string | null;
+    dueLabel?: string | null;
+    counterpartyName?: string;
+    counterpartyEmail?: string;
+  }>;
+  commitments?: ExtractedCommitment[];
+}
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+function normalizeCompactTriageItem(raw: CompactBatchTriageItem): Partial<TriageResult> {
+  const rawCmts = Array.isArray(raw.commitments)
+    ? raw.commitments
+    : Array.isArray(raw.cmts)
+      ? raw.cmts.map((c) => ({
+          direction:
+            c.direction ||
+            (c.dir === 'me' || c.dir === 'made_by_me'
+              ? 'made_by_me'
+              : c.dir === 'them' || c.dir === 'waiting_on_them'
+                ? 'waiting_on_them'
+                : ('waiting_on_them' as const)),
+          summary: String(c.summary || c.sum || '').trim(),
+          quote: String(c.quote || '').trim(),
+          dueDate: (c.dueDate ?? c.due ?? null) || null,
+          dueLabel: c.dueLabel || null,
+          counterpartyName: c.counterpartyName,
+          counterpartyEmail: c.counterpartyEmail,
+        }))
+      : undefined;
 
-  const prompt = `Today is ${todayStr}. Analyze this personal email thread and return ONLY a valid JSON object matching the exact schema below.
-${langRule}
+  return {
+    category: raw.category || raw.cat,
+    urgency: raw.urgency || raw.urg,
+    needsReply: raw.needsReply ?? raw.reply,
+    oneLineSummary: raw.oneLineSummary || raw.sum,
+    brief: raw.brief,
+    actionItems: (raw.actionItems || raw.actions) as TriageResult['actionItems'],
+    dates: raw.dates as TriageResult['dates'],
+    tags: raw.tags,
+    intentChips: raw.intentChips,
+    matchedRuleIds: raw.matchedRuleIds || raw.rules,
+    suggestedEvent: raw.suggestedEvent ?? raw.event ?? null,
+    commitments: rawCmts,
+  };
+}
 
-Subject: ${thread.subject}
-Latest message sent by user: ${lastIsFromMe ? 'YES' : 'NO'}
+function resolveSenderPreference(lastMsg: MessageRow | undefined): SenderPreferenceRow | undefined {
+  const senderEmail = (lastMsg?.from_email || '').toLowerCase();
+  const senderDomain = senderEmail.includes('@') ? senderEmail.split('@')[1] : '';
+  if (!senderEmail) return undefined;
+  return db
+    .prepare(
+      'SELECT * FROM sender_preferences WHERE email_or_domain = ? OR email_or_domain = ? ORDER BY match_type DESC LIMIT 1'
+    )
+    .get(senderEmail, senderDomain) as unknown as SenderPreferenceRow | undefined;
+}
 
-Thread:
-${threadText}
+function tryDeterministicFastTriage(
+  thread: ThreadRow,
+  messages: MessageRow[],
+  activeRules: RuleRow[],
+  senderPref: SenderPreferenceRow | undefined
+): Partial<TriageResult> | null {
+  if (messages.length !== 1) return null;
+  if (senderPref?.is_vip) return null;
+  // Never bypass LLM if the user defined custom non-preset rules that might match arbitrary conditions
+  const hasCustomRules = activeRules.some((r) => !r.is_preset);
+  if (hasCustomRules) return null;
 
-Active User Rules:
-${rulesBlock}
+  const msg = messages[0];
+  if (!msg || msg.is_from_me) return null;
+  const cleanBody = stripQuotedReplyHistory(msg.body_text, 600).replace(/\s+/g, ' ').trim();
+  const hasCjk = /[\u4e00-\u9fff]/.test(`${thread.subject} ${cleanBody.slice(0, 120)}`);
 
-Category rules:
-- "priority": Real human email directed to the user requiring attention, reply, or decision (clients, landlord, CPA, friends, opportunities).
-- "waiting": The latest message was sent BY THE USER and is awaiting a response from the other person.
-- "fyi": Informational updates, shipping notices, flight confirmations, account security alerts that need no reply.
-- "digest": Newsletters, receipts, utility bills, marketing promotions, automated digests.
+  // 1. Short single-purpose 2FA / OTP verification emails
+  const otpCode = extractOtpCode(thread.subject, cleanBody || thread.snippet);
+  if (otpCode && cleanBody.length < 750) {
+    return {
+      category: 'fyi',
+      urgency: 'normal',
+      needsReply: false,
+      oneLineSummary: hasCjk
+        ? `验证码 ${otpCode} — ${msg.from_name || msg.from_email}`
+        : `Verification code ${otpCode} from ${msg.from_name || msg.from_email}`,
+      brief: [],
+      actionItems: [],
+      dates: [],
+      matchedRuleIds: [],
+    };
+  }
 
-Return JSON with these exact keys:
-{
-  "category": "priority" | "waiting" | "fyi" | "digest",
-  "urgency": "high" | "normal" | "low",
-  "needsReply": boolean,
-  "oneLineSummary": "One crisp sentence under 105 chars summarizing what matters or what they want",
-  "brief": ["2 to 3 concise bullet points capturing key facts/numbers"],
-  "actionItems": [{"text": "Concrete action item", "dueDate": "optional short date like Dec 11"}],
-  "dates": [{"label": "Short event/deadline/bill label", "date": "e.g. Dec 11, 5:00 PM or Dec 18", "type": "deadline" | "event" | "bill" | "travel"}],
-  "tags": ["1 or 2 short lowercase tags like client, housing, tax, personal, travel, receipt, newsletter, promo"],
-  "intentChips": ["If needsReply is true (or waiting), 3 short specific reply intents under 36 chars each; else []"],
-  "matchedRuleIds": ["array of matching rule ids from Active User Rules, or []"],
-  "suggestedEvent": "If the email proposes scheduling a meeting/call/coffee/demo/sync, return {\"title\": \"Short clear meeting title\", \"durationMin\": 30, \"preferredTimeHint\": \"optional hint like Thu 2pm\", \"location\": \"optional Zoom/Meet/office\"}; otherwise null",
-  "commitments": "Extract ONLY concrete, STILL-UNFULFILLED promises/commitments in human emails (never newsletters/promos/automated alerts). Return array (usually [] or 1-2 items) of {\"direction\": \"made_by_me\" (when USER promised to send/review/do something) | \"waiting_on_them\" (when the other person promised to send/sign/confirm something OR USER asked a direct question awaiting their deliverable), \"summary\": \"Crisp 5-14 word deliverable (same language as email)\", \"quote\": \"Short verbatim excerpt <= 85 chars\", \"dueDate\": \"YYYY-MM-DD resolved from Today=${todayStr}, or null\", \"dueLabel\": \"e.g. Thu, Dec 10 / By Friday / null\", \"counterpartyName\": \"Other person's name\", \"counterpartyEmail\": \"Other person's email\"}. If a later message in the thread already delivered or resolved the promise, omit it."
-}`;
+  // 2. Obvious bulk marketing / automated newsletters (via List-Unsubscribe header or explicit unsubscribe footer)
+  const senderSignal = `${msg.from_email} ${msg.from_name}`.toLowerCase();
+  const hasUnsubscribeSignal =
+    Boolean(msg.list_unsubscribe) ||
+    /\b(?:unsubscribe|manage\s+(?:your\s+)?(?:email\s+)?preferences|update\s+subscription\s+preferences|opt[ -]?out)\b|取消订阅|退订/i.test(
+      msg.body_text || ''
+    );
+  const isAutomatedNewsletterSender =
+    hasUnsubscribeSignal &&
+    /(?:noreply|no-reply|newsletter|smartbrief|digest|marketing|promotions|updates@|news@|substack|beehiiv|mailchimp|edm)/i.test(
+      senderSignal
+    );
+  const looksTransactionalOrFinancial =
+    /(?:invoice|receipt|bill|statement|contract|nda|msa|offer|interview|security|password|alert|发票|账单|报销|合同|面试|告警)/i.test(
+      `${thread.subject} ${cleanBody.slice(0, 300)}`
+    );
 
-  const raw = await callAi(
-    [
-      {
-        role: 'system',
-        content:
-          'You are an accurate email triage engine for a personal email client. Output strict valid JSON only, no markdown fences or commentary.',
-      },
-      { role: 'user', content: prompt },
-    ],
-    { temperature: 0.15, maxTokens: 1600, thinking: false, priority }
-  );
+  if (isAutomatedNewsletterSender && !looksTransactionalOrFinancial) {
+    const promoRule = activeRules.find((r) => r.id === 'rule-promo-archive');
+    return {
+      category: 'digest',
+      urgency: 'low',
+      needsReply: false,
+      oneLineSummary: (cleanBody || thread.snippet || thread.subject).slice(0, 105),
+      brief: [],
+      actionItems: [],
+      dates: [],
+      matchedRuleIds: promoRule ? [promoRule.id] : [],
+    };
+  }
+
+  return null;
+}
+
+function persistTriageResult(
+  thread: ThreadRow,
+  messages: MessageRow[],
+  activeRules: RuleRow[],
+  profile: ProfileRow,
+  senderPref: SenderPreferenceRow | undefined,
+  parsed: Partial<TriageResult>
+): ThreadRow {
+  const lastMsg = messages[messages.length - 1];
+  const lastIsFromMe = Boolean(lastMsg?.is_from_me);
 
   const fallback: TriageResult = {
     category: lastIsFromMe ? 'waiting' : 'priority',
     urgency: 'normal',
     needsReply: !lastIsFromMe,
-    oneLineSummary: thread.snippet.slice(0, 100),
-    brief: [thread.snippet.slice(0, 140)],
+    oneLineSummary: (stripQuotedReplyHistory(lastMsg?.body_text || '', 120) || thread.snippet).replace(/\s+/g, ' ').slice(0, 100),
+    brief: [],
     actionItems: [],
     dates: [],
     tags: [],
@@ -891,8 +1035,6 @@ Return JSON with these exact keys:
       : ['Reply & confirm', 'Ask for more details', 'Decline politely'],
     matchedRuleIds: [],
   };
-
-  const parsed = parseJsonLoose<Partial<TriageResult>>(raw, fallback);
 
   let category: TriageResult['category'] =
     parsed.category && ['priority', 'waiting', 'fyi', 'digest'].includes(parsed.category)
@@ -992,7 +1134,7 @@ Return JSON with these exact keys:
       : ['Reply & confirm', 'Ask for more details', 'Politely decline'];
   }
 
-  const oneLineSummary = String(parsed.oneLineSummary || fallback.oneLineSummary).trim().slice(0, 150);
+  const oneLineSummary = String(parsed.oneLineSummary || brief[0] || fallback.oneLineSummary).trim().slice(0, 150);
 
   // Build Instant Event suggestion when scheduling/meeting intent is present (and no .ics invite already exists)
   const existingSuggested = safeJsonParse<SuggestedEvent | null>(thread.ai_suggested_event_json, null);
@@ -1088,18 +1230,15 @@ Return JSON with these exact keys:
     shouldStar ? 1 : 0,
     shouldArchive ? 1 : 0,
     shouldSpam ? 1 : 0,
-    threadId
+    thread.id
   );
 
-  // Persist bidirectional commitments (Promises I made / Waiting on them) for real human threads
   if (!shouldSpam && !shouldArchive && category !== 'digest') {
     persistThreadCommitments(thread, messages, parsed.commitments);
   } else {
-    db.prepare('UPDATE threads SET commitments_scanned = 1 WHERE id = ?').run(threadId);
+    db.prepare('UPDATE threads SET commitments_scanned = 1 WHERE id = ?').run(thread.id);
   }
 
-  // Run secondary proactive enrichment (key attachments + receipt auto-collection) asynchronously
-  // in the background so core triage & Organize progress never block on PDF/Vision calls.
   if (!shouldSpam) {
     if (!shouldArchive) {
       void (async () => {
@@ -1109,15 +1248,15 @@ Return JSON with these exact keys:
             ruleId: nRule.id,
             ruleName: nRule.name,
             notifyChannelId: nRule.notify_channel_id || null,
-            threadId,
+            threadId: thread.id,
           });
           for (const id of ids) alreadyNotified.add(id);
         }
-        await notifyRealtimeVipOrUrgentThread(threadId, alreadyNotified);
+        await notifyRealtimeVipOrUrgentThread(thread.id, alreadyNotified);
       })();
     }
     scheduleBackgroundEnrichment({
-      threadId,
+      threadId: thread.id,
       subject: thread.subject,
       category,
       shouldArchive,
@@ -1126,7 +1265,227 @@ Return JSON with these exact keys:
     });
   }
 
-  return db.prepare('SELECT * FROM threads WHERE id = ?').get(threadId) as unknown as ThreadRow;
+  return db.prepare('SELECT * FROM threads WHERE id = ?').get(thread.id) as unknown as ThreadRow;
+}
+
+export async function triageThread(
+  threadId: string,
+  options: { priority?: AiRequestPriority; allowFastPath?: boolean } = {}
+): Promise<ThreadRow> {
+  const priority = options.priority ?? 0;
+  const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(threadId) as ThreadRow | undefined;
+  if (!thread) throw new Error('Thread not found');
+
+  const messages = db
+    .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC')
+    .all(threadId) as unknown as MessageRow[];
+
+  const activeRules = db
+    .prepare('SELECT * FROM rules WHERE enabled = 1 ORDER BY created_at ASC')
+    .all() as unknown as RuleRow[];
+
+  const profile = getProfileRow();
+  const lastMsg = messages[messages.length - 1];
+  const lastIsFromMe = Boolean(lastMsg?.is_from_me);
+  const senderPref = resolveSenderPreference(lastMsg);
+
+  if (options.allowFastPath) {
+    const fast = tryDeterministicFastTriage(thread, messages, activeRules, senderPref);
+    if (fast) {
+      return persistTriageResult(thread, messages, activeRules, profile, senderPref, fast);
+    }
+  }
+
+  const langRule =
+    profile.summary_language === 'zh'
+      ? 'Write sum, brief, and actions in concise Chinese.'
+      : profile.summary_language === 'en'
+        ? 'Write sum, brief, and actions in concise English.'
+        : 'Write sum, brief, and actions in the SAME language as the email (Chinese for Chinese, English for English).';
+
+  const threadText = buildCompactThreadDigest(messages, 1800);
+  const rulesBlock =
+    activeRules.length > 0
+      ? activeRules.map((r) => `- id="${r.id}" | "${r.instruction}"`).join('\n')
+      : '(none)';
+  const todayStr = new Date().toISOString().slice(0, 10);
+
+  const prompt = `Today=${todayStr}. Triage this email thread into compact JSON. ${langRule}
+Subject: ${thread.subject}
+LatestByUser: ${lastIsFromMe ? 'YES' : 'NO'}
+Thread:
+${threadText}
+
+ActiveRules:
+${rulesBlock}
+
+Categories:
+- "priority": Real person email needing attention, reply, or decision.
+- "waiting": Latest message sent by USER awaiting reply.
+- "fyi": Informational notice/update/alert needing no reply.
+- "digest": Newsletters, receipts, bills, promos, automated digests.
+
+Return ONLY valid JSON (OMIT optional keys brief/actions/dates/rules/event/cmts when empty!):
+{"cat":"priority"|"waiting"|"fyi"|"digest","urg":"high"|"normal"|"low","reply":true|false,"sum":"1 crisp sentence <=100 chars","brief":["optional 2 short bullets if multi-message or detailed"],"actions":[{"text":"task","dueDate":"Dec 12"}],"dates":[{"label":"milestone","date":"Dec 12","type":"deadline"|"event"|"bill"}],"rules":["matching rule id"],"event":{"title":"meeting title","durationMin":30,"preferredTimeHint":"Thu 2pm"},"cmts":[{"dir":"made_by_me"|"waiting_on_them","sum":"5-12 word unfulfilled promise","quote":"<=70 chars","due":"YYYY-MM-DD"}]}`;
+
+  const raw = await callAi(
+    [
+      {
+        role: 'system',
+        content: 'Email triage engine. Output strict compact JSON only. Omit empty arrays and null fields.',
+      },
+      { role: 'user', content: prompt },
+    ],
+    { temperature: 0.12, maxTokens: 650, thinking: false, priority }
+  );
+
+  const rawObj = parseJsonLoose<CompactBatchTriageItem>(raw, {});
+  return persistTriageResult(thread, messages, activeRules, profile, senderPref, normalizeCompactTriageItem(rawObj));
+}
+
+async function triageThreadsMicroBatch(
+  threadIds: string[],
+  options: { priority: AiRequestPriority; onEachCompleted?: () => void }
+): Promise<void> {
+  if (threadIds.length === 0) return;
+  if (threadIds.length === 1) {
+    await triageThread(threadIds[0], { priority: options.priority, allowFastPath: true });
+    options.onEachCompleted?.();
+    return;
+  }
+
+  const activeRules = db
+    .prepare('SELECT * FROM rules WHERE enabled = 1 ORDER BY created_at ASC')
+    .all() as unknown as RuleRow[];
+  const profile = getProfileRow();
+
+  const prepared: Array<{
+    thread: ThreadRow;
+    messages: MessageRow[];
+    senderPref: SenderPreferenceRow | undefined;
+    lastIsFromMe: boolean;
+    digestText: string;
+  }> = [];
+
+  for (const tid of threadIds) {
+    const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(tid) as ThreadRow | undefined;
+    if (!thread) {
+      options.onEachCompleted?.();
+      continue;
+    }
+    const messages = db
+      .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC')
+      .all(tid) as unknown as MessageRow[];
+    const lastMsg = messages[messages.length - 1];
+    const senderPref = resolveSenderPreference(lastMsg);
+
+    const fast = tryDeterministicFastTriage(thread, messages, activeRules, senderPref);
+    if (fast) {
+      persistTriageResult(thread, messages, activeRules, profile, senderPref, fast);
+      options.onEachCompleted?.();
+      continue;
+    }
+
+    prepared.push({
+      thread,
+      messages,
+      senderPref,
+      lastIsFromMe: Boolean(lastMsg?.is_from_me),
+      digestText: buildCompactThreadDigest(messages, prepared.length >= 6 ? 680 : 880),
+    });
+  }
+
+  if (prepared.length === 0) return;
+  if (prepared.length === 1) {
+    await triageThread(prepared[0].thread.id, { priority: options.priority });
+    options.onEachCompleted?.();
+    return;
+  }
+
+  const langRule =
+    profile.summary_language === 'zh'
+      ? 'Write sum, brief, actions in Chinese.'
+      : profile.summary_language === 'en'
+        ? 'Write sum, brief, actions in English.'
+        : 'Match each email language (Chinese for Chinese, English for English).';
+
+  const rulesBlock =
+    activeRules.length > 0
+      ? activeRules.map((r) => `- id="${r.id}" | "${r.instruction}"`).join('\n')
+      : '(none)';
+  const todayStr = new Date().toISOString().slice(0, 10);
+
+  const itemsBlock = prepared
+    .map(
+      (item, idx) =>
+        `=== EMAIL i=${idx} ===\nSubject: ${item.thread.subject}\nLatestByUser: ${item.lastIsFromMe ? 'YES' : 'NO'}\n${item.digestText}`
+    )
+    .join('\n\n');
+
+  const prompt = `Today=${todayStr}. Triage ALL ${prepared.length} emails below and return ONLY a JSON array of ${prepared.length} objects (i=0..${prepared.length - 1}). ${langRule}
+
+ActiveRules:
+${rulesBlock}
+
+Categories: "priority" (human mail needing attention/reply), "waiting" (latest sent by USER awaiting reply), "fyi" (info/notice needing no reply), "digest" (newsletters, receipts, bills, promos).
+
+Schema per item (OMIT brief, actions, dates, rules, event, cmts whenever empty/null to stay fast!):
+{"i":0,"cat":"priority"|"waiting"|"fyi"|"digest","urg":"high"|"normal"|"low","reply":true|false,"sum":"1 crisp sentence <=95 chars","brief":["optional max 2 short bullets ONLY for complex/multi-message threads"],"actions":[{"text":"task","dueDate":"Dec 12"}],"dates":[{"label":"event/deadline","date":"Dec 12","type":"deadline"|"event"|"bill"}],"rules":["matching rule id"],"event":{"title":"meeting title","durationMin":30},"cmts":[{"dir":"made_by_me"|"waiting_on_them","sum":"unfulfilled human promise","due":"YYYY-MM-DD"}]}
+
+${itemsBlock}`;
+
+  const raw = await callAi(
+    [
+      {
+        role: 'system',
+        content:
+          'Fast multi-email triage engine. Output strict valid JSON array `[...]` only. Omit empty optional keys.',
+      },
+      { role: 'user', content: prompt },
+    ],
+    {
+      temperature: 0.1,
+      maxTokens: Math.min(1800, 260 * prepared.length),
+      thinking: false,
+      priority: options.priority,
+    }
+  );
+
+  const parsedArr = parseJsonLoose<CompactBatchTriageItem[] | { items?: CompactBatchTriageItem[] }>(raw, []);
+  const list: CompactBatchTriageItem[] = Array.isArray(parsedArr)
+    ? parsedArr
+    : Array.isArray(parsedArr?.items)
+      ? parsedArr.items
+      : [];
+
+  const byIndex = new Map<number, CompactBatchTriageItem>();
+  list.forEach((entry, pos) => {
+    if (!entry || typeof entry !== 'object') return;
+    const idx = typeof entry.i === 'number' && entry.i >= 0 && entry.i < prepared.length ? entry.i : pos;
+    if (!byIndex.has(idx) && idx < prepared.length) {
+      byIndex.set(idx, entry);
+    }
+  });
+
+  for (let idx = 0; idx < prepared.length; idx++) {
+    const item = prepared[idx];
+    const matched = byIndex.get(idx);
+    if (matched && (matched.cat || matched.category || matched.sum || matched.oneLineSummary)) {
+      persistTriageResult(
+        item.thread,
+        item.messages,
+        activeRules,
+        profile,
+        item.senderPref,
+        normalizeCompactTriageItem(matched)
+      );
+      options.onEachCompleted?.();
+    } else {
+      // Seamless single-thread fallback if batch omitted an item
+      await triageThread(item.thread.id, { priority: options.priority });
+      options.onEachCompleted?.();
+    }
+  }
 }
 
 const enrichmentQueue: Array<{
@@ -1420,41 +1779,93 @@ export async function organizeAccountThreads(
     return state;
   }
 
-  // Proactive background triage runs gently at priority=2 (concurrency 1) so it never competes with foreground user chats;
-  // explicit user-triggered Organize runs faster at concurrency 2.
-  const concurrency = isProactive ? 1 : 2;
-  const priority: AiRequestPriority = isProactive ? 2 : 0;
+  // Pass 0 (0ms): Instantly classify obvious 2FA codes & automated newsletters before touching the GPU,
+  // so progress ticks immediately and 100% of LLM batch slots go to real human threads.
+  const activeRulesForFastPass = db
+    .prepare('SELECT * FROM rules WHERE enabled = 1 ORDER BY created_at ASC')
+    .all() as unknown as RuleRow[];
+  const profileForFastPass = getProfileRow();
+  const llmTargets: Array<{ id: string; subject: string }> = [];
+
+  for (const t of targets) {
+    const threadRow = db.prepare('SELECT * FROM threads WHERE id = ?').get(t.id) as ThreadRow | undefined;
+    if (!threadRow) {
+      state.completed = Math.min(state.total, state.completed + 1);
+      continue;
+    }
+    const msgs = db
+      .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC')
+      .all(t.id) as unknown as MessageRow[];
+    const senderPref = resolveSenderPreference(msgs[msgs.length - 1]);
+    const fast = tryDeterministicFastTriage(threadRow, msgs, activeRulesForFastPass, senderPref);
+    if (fast) {
+      persistTriageResult(threadRow, msgs, activeRulesForFastPass, profileForFastPass, senderPref, fast);
+      state.completed = Math.min(state.total, state.completed + 1);
+    } else {
+      llmTargets.push(t);
+    }
+  }
+
+  if (llmTargets.length === 0) {
+    refreshRuleMatchCounts();
+    db.prepare('DELETE FROM briefings WHERE account_id = ?').run(accountId);
+    state.running = false;
+    state.currentSubject = '';
+    return state;
+  }
+
+  // Serial edge-optimized batching:
+  // The local Tiiny engine executes requests strictly one-by-one serially with ~13s base overhead per call.
+  // - Chunk 0 packs 4 newest human emails (~16s) so Onboarding reaches "Ready to dive in" after 1 serial call.
+  // - Subsequent chunks pack 6 emails per serial call (~19s each): amortizes per-call overhead 6x while keeping
+  //   each call short enough to yield quickly if the user triggers an interactive ⌘K / Draft request.
+  const chunks: Array<Array<{ id: string; subject: string }>> = [];
+  if (llmTargets.length <= 4) {
+    chunks.push(llmTargets);
+  } else {
+    chunks.push(llmTargets.slice(0, 4));
+    for (let offset = 4; offset < llmTargets.length; offset += 6) {
+      chunks.push(llmTargets.slice(offset, offset + 6));
+    }
+  }
+
   let failureCount = 0;
   let deferredByBusy = false;
   let lastErrorMsg = '';
   try {
-    for (let i = 0; i < targets.length; i += concurrency) {
-      if (isProactive && isProactiveAiPaused()) {
+    for (let idx = 0; idx < chunks.length; idx++) {
+      const group = chunks[idx];
+      // Once the newest batch is ready (or in proactive mode), yield the serial edge engine immediately
+      // whenever an interactive user request (⌘K / Draft / Agent) is waiting.
+      const runAsBackground = isProactive || (!forceAll && idx > 0 && state.completed >= 8);
+      if ((runAsBackground && isProactiveAiPaused()) || (idx > 0 && activeInteractiveCalls > 0)) {
         deferredByBusy = true;
         break;
       }
-      const batch = targets.slice(i, i + concurrency);
-      state.currentSubject = batch[0]?.subject || '';
-      await Promise.all(
-        batch.map(async (item) => {
-          try {
-            await triageThread(item.id, { priority });
-          } catch (err) {
-            if (err instanceof AiBusyError) {
-              deferredByBusy = true;
-              return;
-            }
-            failureCount += 1;
-            lastErrorMsg = err instanceof Error ? err.message : String(err);
-            console.error(`[AI triage error for ${item.id}]`, lastErrorMsg);
-          } finally {
-            if (!deferredByBusy) state.completed += 1;
+      const chunkPriority: AiRequestPriority = runAsBackground ? 2 : 0;
+      state.currentSubject = group[0]?.subject || '';
+      try {
+        await triageThreadsMicroBatch(
+          group.map((g) => g.id),
+          {
+            priority: chunkPriority,
+            onEachCompleted: () => {
+              state.completed = Math.min(state.total, state.completed + 1);
+            },
           }
-        })
-      );
-      if (deferredByBusy) break;
+        );
+      } catch (err) {
+        if (err instanceof AiBusyError) {
+          deferredByBusy = true;
+          break;
+        }
+        failureCount += group.length;
+        lastErrorMsg = err instanceof Error ? err.message : String(err);
+        console.error(`[AI micro-batch triage error]`, lastErrorMsg);
+        state.completed = Math.min(state.total, state.completed + group.length);
+      }
     }
-    if (!deferredByBusy && failureCount > 0 && failureCount === targets.length) {
+    if (!deferredByBusy && failureCount > 0 && failureCount >= llmTargets.length) {
       state.error = lastErrorMsg.includes('DEVICE_NOT_SELECTED')
         ? 'Personal AI device is not connected. Reconnect your device and click Organize again.'
         : `Personal AI is temporarily unavailable (${lastErrorMsg.slice(0, 90)})`;

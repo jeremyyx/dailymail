@@ -611,6 +611,8 @@ export function App() {
     currentViewParam,
     searchQuery,
     selectedThreadId,
+    untriagedCount: counts.untriaged,
+    syncing,
     loadThreads,
     loadBriefing,
     loadRules,
@@ -621,6 +623,8 @@ export function App() {
     currentViewParam,
     searchQuery,
     selectedThreadId,
+    untriagedCount: counts.untriaged,
+    syncing,
     loadThreads,
     loadBriefing,
     loadRules,
@@ -655,7 +659,11 @@ export function App() {
       void refreshAuxCounts(activeAccountId);
       void loadCommitments(activeAccountId);
       void loadThreads(activeAccountId, 'all', '', { silent: true });
-    }, 2400);
+      void api
+        .getOrganizeStatus(activeAccountId)
+        .then(({ status }) => setOrganizeStatus(status))
+        .catch(() => {});
+    }, 1500);
     return () => clearInterval(interval);
   }, [activeAccountId, onboardingOpen, refreshAuxCounts, loadCommitments, loadThreads]);
 
@@ -761,6 +769,9 @@ export function App() {
           } else {
             q.pushToast('Inbox organized by Personal AI');
           }
+        } else if (q.syncing || q.untriagedCount > 0) {
+          // Keep watching while initial IMAP sync is finishing or untriaged threads remain queued
+          timer = setTimeout(poll, 2000);
         }
       } catch {
         // ignore

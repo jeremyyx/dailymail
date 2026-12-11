@@ -455,7 +455,7 @@ app.post('/api/accounts', async (req, res) => {
 
     if (!skipInitialSync) {
       void syncMailAccount(id)
-        .then(() => organizeAccountThreads(id, false))
+        .then(() => organizeAccountThreads(id, false, { proactive: false }))
         .catch((err) => console.error('[Initial sync error]', err));
     }
 
@@ -630,7 +630,7 @@ app.get('/api/oauth/:provider/callback', async (req, res) => {
     `).run(result.name, `Best,\n${result.name.split(' ')[0]}`);
 
     void syncMailAccount(id)
-      .then(() => organizeAccountThreads(id, false))
+      .then(() => organizeAccountThreads(id, false, { proactive: false }))
       .catch((err) => console.error('[OAuth initial sync error]', err));
 
     // Auto-link & sync Google / Outlook Calendar alongside OAuth sign-in (zero extra setup)

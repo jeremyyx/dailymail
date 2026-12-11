@@ -102,12 +102,15 @@ export const FirstSyncOnboarding: React.FC<Props> = ({
     return () => clearTimeout(t);
   }, []);
 
-  // Trigger fast local heuristic invoice scan once threads arrive so the user immediately sees detected receipts
+  // Trigger fast local heuristic invoice scan & interactive micro-batch triage if untriaged threads remain idle
   useEffect(() => {
     if (counts.all > 0 && expenseCount === 0) {
       void api.scanExpenses(account.id, false).catch(() => {});
     }
-  }, [account.id, counts.all, expenseCount]);
+    if (counts.untriaged > 0 && !syncing && !organizeStatus?.running && !organizeStatus?.error) {
+      void api.organizeAccount(account.id, false).catch(() => {});
+    }
+  }, [account.id, counts.all, counts.untriaged, expenseCount, syncing, organizeStatus?.running, organizeStatus?.error]);
 
   const toggleFocus = (id: OnboardingFocusId) => {
     setSelectedFocus((prev) =>
@@ -123,22 +126,20 @@ export const FirstSyncOnboarding: React.FC<Props> = ({
   const triagedThreads = Math.max(0, totalThreads - counts.untriaged);
   const isOrganizing = Boolean(organizeStatus?.running);
 
-  const progressRatio =
-    isOrganizing && organizeStatus && organizeStatus.total > 0
-      ? Math.min(1, organizeStatus.completed / organizeStatus.total)
-      : totalThreads > 0
-        ? Math.min(1, triagedThreads / totalThreads)
-        : syncing
-          ? 0.18
-          : 1;
+  // Count how many threads are sorted overall (accurate even across batches)
+  const displayRatio =
+    totalThreads > 0
+      ? Math.min(1, triagedThreads / totalThreads)
+      : syncing
+        ? 0.15
+        : 1;
 
-  const enoughReady =
-    (totalThreads > 0 && (triagedThreads >= Math.min(10, totalThreads) || !isOrganizing)) ||
-    (!syncing && !isOrganizing) ||
-    minWaitPassed;
+  const firstBatchReady = totalThreads > 0 && triagedThreads >= Math.min(8, totalThreads);
+  const enoughReady = firstBatchReady || (!syncing && !isOrganizing) || minWaitPassed;
 
   const syncDone = totalThreads > 0 || !syncing;
   const triageDone = totalThreads > 0 && counts.untriaged === 0 && !isOrganizing;
+  const activelySorting = !triageDone && (isOrganizing || syncing || counts.untriaged > 0);
 
   const handleContinue = async () => {
     if (submitting) return;
@@ -209,7 +210,9 @@ export const FirstSyncOnboarding: React.FC<Props> = ({
             >
               {triageDone
                 ? 'Your local inbox is ready'
-                : 'Organizing your inbox locally'}
+                : firstBatchReady
+                  ? 'Ready to dive in'
+                  : 'Organizing your inbox locally'}
             </h1>
             <p
               style={{
@@ -293,8 +296,8 @@ export const FirstSyncOnboarding: React.FC<Props> = ({
                       width: 20,
                       height: 20,
                       borderRadius: 99,
-                      background: triageDone ? 'var(--green-10)' : 'var(--blue-10)',
-                      color: triageDone ? 'var(--state-success)' : 'var(--blue)',
+                      background: triageDone || firstBatchReady ? 'var(--green-10)' : 'var(--blue-10)',
+                      color: triageDone || firstBatchReady ? 'var(--state-success)' : 'var(--blue)',
                       display: 'inline-flex',
                       alignItems: 'center',
                       justifyContent: 'center',
@@ -303,7 +306,7 @@ export const FirstSyncOnboarding: React.FC<Props> = ({
                   >
                     {triageDone ? (
                       <Check size={12} strokeWidth={2.5} />
-                    ) : isOrganizing || syncing ? (
+                    ) : activelySorting ? (
                       <RefreshCw size={11.5} className="spin" />
                     ) : (
                       <Layers size={11.5} />
@@ -312,10 +315,10 @@ export const FirstSyncOnboarding: React.FC<Props> = ({
                   <span style={{ fontSize: 13.5, fontWeight: 540, color: 'var(--text-primary)' }}>
                     {triageDone
                       ? 'Local categorization complete'
-                      : isOrganizing && organizeStatus
-                        ? `Sorting with local model (${organizeStatus.completed}/${organizeStatus.total})`
+                      : firstBatchReady && counts.untriaged > 0
+                        ? `Newest ${triagedThreads} ready — sorting older ${counts.untriaged} in background`
                         : totalThreads > 0
-                          ? `Sorted ${triagedThreads} of ${totalThreads} conversations`
+                          ? `Sorting newest conversations (${triagedThreads} / ${totalThreads})…`
                           : 'Waiting for first batch…'}
                   </span>
                 </div>
@@ -324,7 +327,7 @@ export const FirstSyncOnboarding: React.FC<Props> = ({
                     className="tabular-nums"
                     style={{ fontSize: 12, color: 'var(--text-tertiary)', flexShrink: 0 }}
                   >
-                    {Math.round(progressRatio * 100)}%
+                    {triagedThreads}/{totalThreads}
                   </span>
                 )}
               </div>
@@ -342,8 +345,8 @@ export const FirstSyncOnboarding: React.FC<Props> = ({
                 <div
                   style={{
                     height: '100%',
-                    width: `${Math.max(8, Math.round(progressRatio * 100))}%`,
-                    background: triageDone ? 'var(--state-success)' : 'var(--blue)',
+                    width: `${Math.max(8, Math.round(displayRatio * 100))}%`,
+                    background: triageDone || firstBatchReady ? 'var(--state-success)' : 'var(--blue)',
                     borderRadius: 99,
                     transition: 'width 280ms var(--ease-out), background-color 200ms ease',
                   }}
