@@ -838,11 +838,23 @@ function stripQuotedReplyHistory(raw: string, maxChars = 1100): string {
   return (text || raw.trim()).slice(0, maxChars);
 }
 
+function formatToHeader(m: MessageRow): string {
+  if (!m.is_from_me) return '';
+  const recipients = safeJsonParse<Array<{ name?: string; email?: string }>>(m.to_json, []);
+  if (recipients.length === 0) return '';
+  const label = recipients
+    .slice(0, 2)
+    .map((r) => (r.name ? `${r.name} <${r.email || ''}>` : r.email || ''))
+    .filter(Boolean)
+    .join(', ');
+  return label ? `\nTo: ${label}` : '';
+}
+
 function buildCompactThreadDigest(messages: MessageRow[], maxTotalChars = 1200): string {
   if (messages.length === 0) return '';
   if (messages.length === 1) {
     const m = messages[0];
-    return `From: ${m.from_name || m.from_email} <${m.from_email}>${m.is_from_me ? ' (USER)' : ''}\nDate: ${m.sent_at}\n${stripQuotedReplyHistory(m.body_text, maxTotalChars)}`;
+    return `From: ${m.from_name || m.from_email} <${m.from_email}>${m.is_from_me ? ' (USER)' : ''}${formatToHeader(m)}\nDate: ${m.sent_at}\n${stripQuotedReplyHistory(m.body_text, maxTotalChars)}`;
   }
   const latest = messages[messages.length - 1];
   const earlier = messages.slice(Math.max(0, messages.length - 4), -1);
@@ -854,7 +866,7 @@ function buildCompactThreadDigest(messages: MessageRow[], maxTotalChars = 1200):
         `[Earlier] ${m.from_name || m.from_email}${m.is_from_me ? ' (USER)' : ''} (${m.sent_at.slice(0, 10)}): ${stripQuotedReplyHistory(m.body_text, perEarlierBudget).replace(/\s+/g, ' ')}`
     )
     .join('\n');
-  const latestText = `[Latest] From: ${latest.from_name || latest.from_email} <${latest.from_email}>${latest.is_from_me ? ' (USER)' : ''}\nDate: ${latest.sent_at}\n${stripQuotedReplyHistory(latest.body_text, latestBudget)}`;
+  const latestText = `[Latest] From: ${latest.from_name || latest.from_email} <${latest.from_email}>${latest.is_from_me ? ' (USER)' : ''}${formatToHeader(latest)}\nDate: ${latest.sent_at}\n${stripQuotedReplyHistory(latest.body_text, latestBudget)}`;
   return `${earlierText}\n${latestText}`;
 }
 
@@ -1326,6 +1338,7 @@ Categories:
 - "digest": Newsletters, receipts, bills, promos, automated digests.
 
 Return ONLY valid JSON (OMIT optional keys brief/actions/dates/rules/event/cmts when empty!):
+- cmts: ALWAYS extract concrete unfulfilled promises in human emails (never newsletters/promos/OTPs): dir="made_by_me" when USER promised to send/deliver something, or dir="waiting_on_them" when the other person promised to send/sign/stamp/return something to USER (e.g. "will return signed NDA Monday" / "周五前盖章回传").
 {"cat":"priority"|"waiting"|"fyi"|"digest","urg":"high"|"normal"|"low","reply":true|false,"sum":"1 crisp sentence <=100 chars","brief":["optional 2 short bullets if multi-message or detailed"],"actions":[{"text":"task","dueDate":"Dec 12"}],"dates":[{"label":"milestone","date":"Dec 12","type":"deadline"|"event"|"bill"}],"rules":["matching rule id"],"event":{"title":"meeting title","durationMin":30,"preferredTimeHint":"Thu 2pm"},"cmts":[{"dir":"made_by_me"|"waiting_on_them","sum":"5-12 word unfulfilled promise","quote":"<=70 chars","due":"YYYY-MM-DD"}]}`;
 
   const raw = await callAi(
@@ -1428,6 +1441,7 @@ ActiveRules:
 ${rulesBlock}
 
 Categories: "priority" (human mail needing attention/reply), "waiting" (latest sent by USER awaiting reply), "fyi" (info/notice needing no reply), "digest" (newsletters, receipts, bills, promos).
+Commitment rule (cmts): ALWAYS extract concrete unfulfilled promises in human emails (never newsletters/promos/OTPs): use dir="made_by_me" when USER promised to send/do something, and dir="waiting_on_them" when the other person promised to send/sign/stamp/return something to USER (e.g. "will return signed NDA by Monday" / "周五前盖章回传").
 
 Schema per item (OMIT brief, actions, dates, rules, event, cmts whenever empty/null to stay fast!):
 {"i":0,"cat":"priority"|"waiting"|"fyi"|"digest","urg":"high"|"normal"|"low","reply":true|false,"sum":"1 crisp sentence <=95 chars","brief":["optional max 2 short bullets ONLY for complex/multi-message threads"],"actions":[{"text":"task","dueDate":"Dec 12"}],"dates":[{"label":"event/deadline","date":"Dec 12","type":"deadline"|"event"|"bill"}],"rules":["matching rule id"],"event":{"title":"meeting title","durationMin":30},"cmts":[{"dir":"made_by_me"|"waiting_on_them","sum":"unfulfilled human promise","due":"YYYY-MM-DD"}]}
