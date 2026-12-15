@@ -9,6 +9,7 @@ import {
   KeyRound,
   Lock,
   Mail,
+  RefreshCw,
   ShieldCheck,
   Upload,
   X,
@@ -28,7 +29,7 @@ interface Props {
 
 const PROVIDER_SUBTITLES: Record<string, string> = {
   gmail: 'Gmail only (20s) or Gmail + Calendar (OAuth)',
-  outlook: '1-Click Microsoft Graph OAuth',
+  outlook: '1-Click Microsoft Sign-In (Mail & Calendar)',
   icloud: 'App-Specific Password · Auto IMAP',
   fastmail: 'App Password · Auto IMAP/SMTP',
   yahoo: 'App Password · Auto IMAP/SMTP',
@@ -76,6 +77,19 @@ export const ConnectModal: React.FC<Props> = ({
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
+  // Tiiny Cloud Outlook popup + status polling state
+  const [cloudConnecting, setCloudConnecting] = useState<'mail' | 'calendar' | null>(null);
+  const [cloudNotice, setCloudNotice] = useState<string | null>(null);
+  const [connectedOutlookMail, setConnectedOutlookMail] = useState<MailAccount | null>(null);
+  const [calendarJustConnected, setCalendarJustConnected] = useState(false);
+  const cloudPollRef = useRef<AbortController | null>(null);
+
+  const stopCloudPolling = () => {
+    cloudPollRef.current?.abort();
+    cloudPollRef.current = null;
+    setCloudConnecting(null);
+  };
+
   const applyPreset = (
     p: ProviderPreset,
     oauthCaps?: OAuthCapabilities | null,
@@ -100,7 +114,8 @@ export const ConnectModal: React.FC<Props> = ({
         setGmailMode(caps?.gmail ? 'oauth' : 'app_password');
       }
     } else if (p.id === 'outlook') {
-      setShowOAuthSetup(!caps?.outlook || forceOAuthSetup);
+      const isCloud = caps?.details.outlook.mode === 'tiiny_cloud';
+      setShowOAuthSetup(isCloud ? false : !caps?.outlook || forceOAuthSetup);
     } else {
       setShowOAuthSetup(false);
     }
@@ -115,13 +130,23 @@ export const ConnectModal: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      stopCloudPolling();
+      return;
+    }
     setStep(initialProvider ? 'connect' : 'pick');
     setSelectedId(initialProvider || 'gmail');
     setOauthClientId('');
     setOauthClientSecret('');
     setTestResult(null);
+    setCloudNotice(null);
+    setConnectedOutlookMail(null);
+    setCalendarJustConnected(false);
+    stopCloudPolling();
     void refreshProviders(initialProvider || 'gmail', Boolean(initialOAuthSetup));
+    return () => {
+      stopCloudPolling();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialProvider, initialOAuthSetup]);
 
@@ -219,12 +244,115 @@ export const ConnectModal: React.FC<Props> = ({
     }
   };
 
+  const isOutlookCloudMode = selectedId === 'outlook' && oauth?.details.outlook.mode === 'tiiny_cloud';
+
   const handleStartOAuth = async (provider: 'gmail' | 'outlook') => {
+    if (provider === 'outlook' && oauth?.details.outlook.mode === 'tiiny_cloud') {
+      await handleStartOutlookCloud('mail');
+      return;
+    }
     try {
       const { url } = await api.startOAuth(provider);
       window.location.href = url;
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Could not start sign-in');
+    }
+  };
+
+  const handleStartOutlookCloud = async (surface: 'mail' | 'calendar') => {
+    stopCloudPolling();
+    setCloudConnecting(surface);
+    setCloudNotice(null);
+
+    // Open blank tab synchronously on user click so browsers never block the popup
+    const popup = window.open('about:blank', '_blank');
+    try {
+      const { url } = await api.getOutlookCloudAuthUrl(surface);
+      if (popup && !popup.closed) {
+        popup.location.href = url;
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    } catch (err) {
+      try {
+        popup?.close();
+      } catch {
+        // ignore
+      }
+      setCloudConnecting(null);
+      const msg = err instanceof Error ? err.message : 'Could not start Microsoft sign-in';
+      setCloudNotice(msg);
+      onToast(msg);
+      return;
+    }
+
+    const controller = new AbortController();
+    cloudPollRef.current = controller;
+    const deadline = Date.now() + 180_000;
+
+    const checkOnce = async (): Promise<boolean> => {
+      try {
+        const res = await api.getOutlookCloudStatus(surface);
+        if (controller.signal.aborted) return true;
+        if (surface === 'mail' && res.connected && res.account) {
+          stopCloudPolling();
+          setConnectedOutlookMail(res.account);
+          onConnected(res.account);
+          if (res.calendarConnected) {
+            setCalendarJustConnected(true);
+            onToast(`Connected ${res.account.email} (Mail + Calendar) — syncing…`);
+            onClose();
+          } else {
+            onToast(`Connected ${res.account.email} — syncing mail…`);
+          }
+          return true;
+        }
+        if (surface === 'calendar' && res.connected) {
+          stopCloudPolling();
+          setCalendarJustConnected(true);
+          onToast(
+            res.syncError
+              ? `Outlook Calendar connected (${res.syncError})`
+              : `Outlook Calendar connected · ${res.syncedCount || 0} upcoming event${res.syncedCount === 1 ? '' : 's'}`
+          );
+          onClose();
+          return true;
+        }
+      } catch {
+        // transient network error while polling -> continue until deadline
+      }
+      return false;
+    };
+
+    const onFocus = () => {
+      if (!controller.signal.aborted) void checkOnce();
+    };
+    window.addEventListener('focus', onFocus);
+
+    try {
+      while (!controller.signal.aborted && Date.now() < deadline) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 1500);
+          controller.signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+        if (controller.signal.aborted) break;
+        const done = await checkOnce();
+        if (done) break;
+      }
+      if (!controller.signal.aborted && Date.now() >= deadline) {
+        setCloudConnecting(null);
+        setCloudNotice('Sign-in is still pending. Finish approving in the Microsoft tab, then click “Check again”.');
+      }
+    } finally {
+      window.removeEventListener('focus', onFocus);
+      if (cloudPollRef.current === controller) cloudPollRef.current = null;
     }
   };
 
@@ -524,20 +652,141 @@ export const ConnectModal: React.FC<Props> = ({
                             <div style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>
                               {selectedId === 'gmail'
                                 ? 'Syncs Gmail & Google Calendar natively over HTTPS. No passwords stored.'
-                                : 'Syncs Outlook Mail & Calendar natively over HTTPS. No passwords stored.'}
+                                : isOutlookCloudMode
+                                  ? 'Zero Azure setup — connects Outlook Mail & Calendar via Tiiny Connectors.'
+                                  : 'Syncs Outlook Mail & Calendar natively over HTTPS. No passwords stored.'}
                             </div>
                           </div>
-                          <span className="pill pill-green">Ready</span>
+                          <span className="pill pill-green">
+                            {isOutlookCloudMode ? 'Tiiny Cloud' : 'Ready'}
+                          </span>
                         </div>
 
-                        <button
-                          type="button"
-                          className="btn btn-solid btn-lg"
-                          style={{ width: '100%' }}
-                          onClick={() => handleStartOAuth(selectedId as 'gmail' | 'outlook')}
-                        >
-                          Continue with {selectedId === 'gmail' ? 'Google' : 'Microsoft'}
-                        </button>
+                        {connectedOutlookMail && selectedId === 'outlook' ? (
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 10,
+                              padding: '12px 13px',
+                              borderRadius: 'var(--radius-12)',
+                              background: 'var(--fill-control-surface)',
+                              border: '1px solid var(--border-default)',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--state-success)', font: 'var(--Body2)', fontWeight: 600 }}>
+                              <CheckCircle2 size={15} />
+                              <span>Outlook Mail connected ({connectedOutlookMail.email})</span>
+                            </div>
+                            <div style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>
+                              {calendarJustConnected
+                                ? 'Outlook Calendar is also linked for AI scheduling.'
+                                : 'Want Personal AI to check your free time and create Outlook invites too?'}
+                            </div>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                              {!calendarJustConnected && (
+                                <button
+                                  type="button"
+                                  className="btn btn-solid btn-sm"
+                                  disabled={cloudConnecting === 'calendar'}
+                                  onClick={() => void handleStartOutlookCloud('calendar')}
+                                >
+                                  {cloudConnecting === 'calendar' ? (
+                                    <>
+                                      <RefreshCw size={13} className="spin" />
+                                      <span>Waiting for Calendar sign-in…</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Calendar size={13} />
+                                      <span>Also connect Outlook Calendar</span>
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                              <button type="button" className="btn btn-outline btn-sm" onClick={onClose}>
+                                Done — Go to Inbox
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-solid btn-lg"
+                              style={{ width: '100%' }}
+                              disabled={cloudConnecting !== null}
+                              onClick={() => void handleStartOAuth(selectedId as 'gmail' | 'outlook')}
+                            >
+                              {cloudConnecting === 'mail' ? (
+                                <>
+                                  <RefreshCw size={15} className="spin" />
+                                  <span>Waiting for Microsoft sign-in…</span>
+                                </>
+                              ) : (
+                                <span>Continue with {selectedId === 'gmail' ? 'Google' : 'Microsoft'}</span>
+                              )}
+                            </button>
+
+                            {cloudConnecting && (
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: 8,
+                                  padding: '8px 10px',
+                                  borderRadius: 'var(--radius-10)',
+                                  background: 'var(--blue-05)',
+                                  border: '1px solid var(--border-subtle)',
+                                  font: 'var(--Label-regular)',
+                                  color: 'var(--text-secondary)',
+                                }}
+                              >
+                                <span>Finish signing in from the opened Microsoft tab — Daily Mail detects it automatically.</span>
+                                <button type="button" className="btn btn-ghost btn-xs" onClick={stopCloudPolling}>
+                                  Cancel
+                                </button>
+                              </div>
+                            )}
+
+                            {cloudNotice && (
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: 8,
+                                  padding: '8px 10px',
+                                  borderRadius: 'var(--radius-10)',
+                                  background: 'var(--fill-control-surface)',
+                                  border: '1px solid var(--border-default)',
+                                  font: 'var(--Label-regular)',
+                                  color: 'var(--text-secondary)',
+                                }}
+                              >
+                                <span>{cloudNotice}</span>
+                                <button
+                                  type="button"
+                                  className="btn btn-outline btn-xs"
+                                  onClick={async () => {
+                                    const res = await api.getOutlookCloudStatus('mail');
+                                    if (res.connected && res.account) {
+                                      setConnectedOutlookMail(res.account);
+                                      onConnected(res.account);
+                                      setCloudNotice(null);
+                                      onToast(`Connected ${res.account.email} — syncing mail…`);
+                                    } else {
+                                      onToast('Not connected yet — complete sign-in in the Microsoft tab first.');
+                                    }
+                                  }}
+                                >
+                                  Check again
+                                </button>
+                              </div>
+                            )}
+                          </>
+                        )}
 
                         <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                           <button
@@ -545,17 +794,42 @@ export const ConnectModal: React.FC<Props> = ({
                             className="btn btn-ghost btn-xs"
                             onClick={() => setShowOAuthSetup((v) => !v)}
                           >
-                            {showOAuthSetup ? 'Hide OAuth credentials' : 'Update OAuth credentials'}
+                            {showOAuthSetup
+                              ? 'Hide custom OAuth credentials'
+                              : isOutlookCloudMode
+                                ? 'Advanced: custom Azure OAuth app'
+                                : 'Update OAuth credentials'}
                           </button>
                         </div>
                       </>
                     ) : (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <KeyRound size={15} style={{ color: 'var(--icon-emphasis)' }} />
-                        <span style={{ font: 'var(--Title2-Emphasized)' }}>
-                          Enable 1-click {selectedId === 'gmail' ? 'Google (Gmail & Calendar)' : 'Outlook (Mail & Calendar)'}
-                        </span>
-                      </div>
+                      <>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <KeyRound size={15} style={{ color: 'var(--icon-emphasis)' }} />
+                          <span style={{ font: 'var(--Title2-Emphasized)' }}>
+                            Enable 1-click {selectedId === 'gmail' ? 'Google (Gmail & Calendar)' : 'Outlook (Mail & Calendar)'}
+                          </span>
+                        </div>
+                        {selectedId === 'outlook' && (
+                          <div
+                            style={{
+                              padding: '9px 11px',
+                              borderRadius: 'var(--radius-10)',
+                              background: 'var(--blue-05)',
+                              border: '1px solid var(--border-subtle)',
+                              font: 'var(--Label-regular)',
+                              color: 'var(--text-secondary)',
+                              lineHeight: '17px',
+                            }}
+                          >
+                            <strong style={{ color: 'var(--text-primary)' }}>Zero-Azure shortcut:</strong> Start Daily Mail with{' '}
+                            <code style={{ fontFamily: 'var(--font-family-code)', fontSize: 11 }}>OUTLOOK_CLOUD_BASE_URL</code>{' '}
+                            &amp;{' '}
+                            <code style={{ fontFamily: 'var(--font-family-code)', fontSize: 11 }}>OUTLOOK_CLOUD_API_KEY</code>{' '}
+                            injected (pre-configured in Tiiny Box deployments), or configure a custom Azure app below.
+                          </div>
+                        )}
+                      </>
                     )}
 
                     {(!isOAuthReady || showOAuthSetup) && (
@@ -824,6 +1098,13 @@ export const ConnectModal: React.FC<Props> = ({
               <ProviderVisualGuide
                 providerId={selectedId}
                 gmailMode={gmailMode}
+                outlookMode={
+                  selectedId === 'outlook'
+                    ? showOAuthSetup
+                      ? 'custom_oauth'
+                      : oauth?.details.outlook.mode || 'none'
+                    : undefined
+                }
                 redirectUri={oauthDetail?.redirectUri}
               />
             </div>

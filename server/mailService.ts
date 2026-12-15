@@ -16,12 +16,21 @@ import {
 import { decryptSecret, encryptSecret } from './crypto.ts';
 import { buildIcsRsvpReply, parseIcsContent, type ParsedCalendarInvite } from './icsParser.ts';
 import { refreshOAuthAccessToken, type OAuthProvider } from './oauthService.ts';
+import {
+  archiveOutlookCloudMessage,
+  getOutlookCloudUserId,
+  listOutlookCloudMessages,
+  markOutlookCloudMessage,
+  sendOutlookCloudMessage,
+  trashOutlookCloudMessage,
+} from './outlookCloudService.ts';
 
 interface StoredSecret {
   password?: string;
   accessToken?: string;
   refreshToken?: string;
   expiresAt?: number;
+  cloudUserId?: string;
 }
 
 export interface ConnectionTestInput {
@@ -131,15 +140,21 @@ async function resolveAccountAuth(account: AccountRow): Promise<{
   user: string;
   pass?: string;
   accessToken?: string;
+  cloudUserId?: string;
 }> {
   if (account.provider === 'demo') {
     return { user: account.username || account.email, pass: '' };
   }
   const secret = decryptSecret<StoredSecret>(account.encrypted_secret);
+  const user = account.username || account.email;
+
+  if (account.auth_type === 'tiiny_cloud') {
+    return { user, cloudUserId: getOutlookCloudUserId(secret?.cloudUserId) };
+  }
+
   if (!secret) {
     throw new Error('Stored credentials could not be decrypted. Please reconnect this account.');
   }
-  const user = account.username || account.email;
 
   if (account.auth_type === 'oauth2') {
     let accessToken = secret.accessToken;
@@ -855,6 +870,169 @@ async function syncOutlookOAuthAccount(
   return { syncedCount, newThreads: Array.from(newThreadIds) };
 }
 
+function parseCloudAddress(raw: string): { name: string; email: string } {
+  const cleaned = (raw || '').trim();
+  const angle = cleaned.match(/^(.*?)\s*<([^>]+)>$/);
+  if (angle) {
+    const email = angle[2].trim().toLowerCase();
+    const name = angle[1].trim().replace(/^["']|["']$/g, '') || email.split('@')[0] || 'Unknown';
+    return { name, email };
+  }
+  const email = cleaned.toLowerCase() || 'unknown@unknown';
+  return { name: email.split('@')[0] || 'Unknown', email };
+}
+
+function parseCloudAddressList(raw?: string | string[] | null): Array<{ name: string; email: string }> {
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : String(raw).split(',');
+  return items
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map(parseCloudAddress);
+}
+
+async function syncOutlookCloudAccount(
+  account: AccountRow,
+  cloudUserId?: string
+): Promise<{ syncedCount: number; newThreads: string[] }> {
+  const days = account.sync_days || 30;
+  const limit = Math.max(10, Math.min(account.sync_limit || 50, 100));
+
+  const rawItems = await listOutlookCloudMessages({
+    limit,
+    sinceDays: days,
+    userId: cloudUserId,
+  });
+
+  const items = [...rawItems].reverse();
+  const newThreadIds = new Set<string>();
+  let syncedCount = 0;
+
+  for (const m of items) {
+    if (!m.id) continue;
+    const localMsgId = `mscloud-msg-${m.id}`;
+    const existingMsg = db.prepare('SELECT id FROM messages WHERE id = ?').get(localMsgId);
+    if (existingMsg) continue;
+
+    const convKey = m.thread_id || m.id;
+    const localThreadId = `mscloud-${account.id}-${crypto.createHash('sha1').update(convKey).digest('hex').slice(0, 16)}`;
+
+    const subject = (m.subject || '(No subject)').trim();
+    const sender = parseCloudAddress(m.from || 'unknown@unknown');
+    const toList = parseCloudAddressList(m.to);
+    if (toList.length === 0) {
+      toList.push({ name: account.name || account.email.split('@')[0], email: account.email.toLowerCase() });
+    }
+    const ccList = parseCloudAddressList(m.cc);
+
+    let bodyHtml: string | null = m.body_html || null;
+    let bodyText = (m.body_text || '').trim();
+    if (!bodyHtml && !bodyText && m.body) {
+      if (typeof m.body === 'string') {
+        if (/<[a-z][\s\S]*>/i.test(m.body)) {
+          bodyHtml = m.body;
+          bodyText = stripHtml(m.body);
+        } else {
+          bodyText = m.body.trim();
+        }
+      } else if (typeof m.body === 'object' && m.body.content) {
+        if (m.body.contentType?.toLowerCase() === 'html') {
+          bodyHtml = m.body.content;
+          bodyText = stripHtml(m.body.content);
+        } else {
+          bodyText = m.body.content.trim();
+        }
+      }
+    }
+    if (!bodyText && bodyHtml) {
+      bodyText = stripHtml(bodyHtml);
+    }
+    if (!bodyText) {
+      bodyText = (m.snippet || '').trim();
+    }
+
+    const parsedDate = m.received_at ? new Date(m.received_at) : new Date();
+    const sentAt = Number.isNaN(parsedDate.getTime()) ? new Date().toISOString() : parsedDate.toISOString();
+    const isFromMe = sender.email === account.email.toLowerCase();
+    const explicitRead = typeof m.is_read === 'boolean' ? m.is_read : typeof m.isRead === 'boolean' ? m.isRead : undefined;
+    const isUnread = explicitRead !== undefined ? !explicitRead : !isFromMe;
+    const isStarred = m.flagged === true;
+    const snippet = (m.snippet || bodyText).replace(/\s+/g, ' ').trim().slice(0, 140);
+
+    const existingThread = db.prepare('SELECT id FROM threads WHERE id = ?').get(localThreadId);
+    if (!existingThread) {
+      const participants = [sender, ...toList].filter(
+        (p, idx, arr) => arr.findIndex((x) => x.email === p.email) === idx
+      );
+      db.prepare(`
+        INSERT INTO threads (
+          id, account_id, subject, participants_json, snippet, last_message_at,
+          message_count, is_unread, is_starred, is_archived, is_sent_only,
+          ai_triaged, ai_category, ai_urgency, ai_needs_reply
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, 0, 'priority', 'normal', 0)
+      `).run(
+        localThreadId,
+        account.id,
+        subject,
+        JSON.stringify(participants),
+        snippet,
+        sentAt,
+        isUnread ? 1 : 0,
+        isStarred ? 1 : 0,
+        isFromMe ? 1 : 0
+      );
+    } else {
+      db.prepare(`
+        UPDATE threads
+        SET message_count = message_count + 1,
+            snippet = CASE WHEN ? > last_message_at THEN ? ELSE snippet END,
+            last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END,
+            is_unread = CASE WHEN ? = 1 THEN 1 ELSE is_unread END,
+            is_starred = CASE WHEN ? = 1 THEN 1 ELSE is_starred END,
+            ai_triaged = 0
+        WHERE id = ?
+      `).run(sentAt, snippet, sentAt, sentAt, isUnread ? 1 : 0, isStarred ? 1 : 0, localThreadId);
+    }
+
+    db.prepare(`
+      INSERT INTO messages (
+        id, thread_id, account_id, message_id_header,
+        from_name, from_email, to_json, cc_json, subject, body_text, body_html,
+        calendar_invite_json, sent_at, is_from_me, attachments_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, '[]')
+    `).run(
+      localMsgId,
+      localThreadId,
+      account.id,
+      m.id,
+      sender.name,
+      sender.email,
+      JSON.stringify(toList),
+      JSON.stringify(ccList),
+      subject,
+      bodyText.slice(0, 40000),
+      bodyHtml ? bodyHtml.slice(0, 400000) : null,
+      sentAt,
+      isFromMe ? 1 : 0
+    );
+
+    indexMessageFts({
+      id: localMsgId,
+      thread_id: localThreadId,
+      account_id: account.id,
+      subject,
+      from_name: sender.name,
+      from_email: sender.email,
+      body_text: bodyText.slice(0, 15000),
+    });
+
+    newThreadIds.add(localThreadId);
+    syncedCount++;
+  }
+
+  return { syncedCount, newThreads: Array.from(newThreadIds) };
+}
+
 const inFlightSyncs = new Map<string, Promise<{ syncedCount: number; newThreads: string[] }>>();
 
 export async function syncMailAccount(accountId: string): Promise<{ syncedCount: number; newThreads: string[] }> {
@@ -875,6 +1053,8 @@ export async function syncMailAccount(accountId: string): Promise<{ syncedCount:
 
       if (account.provider === 'demo') {
         result = { syncedCount: 0, newThreads: [] };
+      } else if (account.auth_type === 'tiiny_cloud' && account.provider === 'outlook') {
+        result = await syncOutlookCloudAccount(account, auth.cloudUserId);
       } else if (account.auth_type === 'oauth2' && account.provider === 'gmail' && auth.accessToken) {
         result = await syncGmailOAuthAccount(account, auth.accessToken);
       } else if (account.auth_type === 'oauth2' && account.provider === 'outlook' && auth.accessToken) {
@@ -893,7 +1073,7 @@ export async function syncMailAccount(accountId: string): Promise<{ syncedCount:
       );
       return result;
     } catch (err) {
-      const stage = account.auth_type === 'oauth2' ? 'API' : 'IMAP';
+      const stage = account.auth_type === 'oauth2' || account.auth_type === 'tiiny_cloud' ? 'API' : 'IMAP';
       const message = formatFriendlyError(err, stage);
       db.prepare('UPDATE accounts SET sync_status = ?, sync_error = ? WHERE id = ?').run('error', message, accountId);
       throw new Error(message);
@@ -1622,6 +1802,24 @@ export async function sendEmailMessage(params: {
     }
     const sentData = (await sendRes.json()) as { id?: string };
     if (sentData.id) messageIdHeader = sentData.id;
+  } else if (account.auth_type === 'tiiny_cloud' && account.provider === 'outlook') {
+    const cloudAttachments = attachmentRows.map((a) => ({
+      filename: a.filename,
+      mime_type: a.content_type || 'application/octet-stream',
+      content_base64: fs.readFileSync(a.storage_path).toString('base64'),
+    }));
+
+    const sent = await sendOutlookCloudMessage({
+      to: params.to.map((r) => r.email),
+      cc: params.cc?.map((r) => r.email),
+      bcc: params.bcc?.map((r) => r.email),
+      subject: params.subject,
+      bodyText: params.bodyText,
+      bodyHtml: params.bodyHtml || null,
+      attachments: cloudAttachments.length > 0 ? cloudAttachments : undefined,
+      userId: auth.cloudUserId,
+    });
+    if (sent.messageId) messageIdHeader = sent.messageId;
   } else if (account.auth_type === 'oauth2' && account.provider === 'outlook' && auth.accessToken) {
     const graphAttachments = attachmentRows.map((a) => ({
       '@odata.type': '#microsoft.graph.fileAttachment',
@@ -1886,6 +2084,32 @@ export async function syncThreadFlagToServerIfEnabled(
         },
         body: JSON.stringify({ addLabelIds, removeLabelIds }),
       });
+      return;
+    }
+
+    if (account.auth_type === 'tiiny_cloud' && account.provider === 'outlook') {
+      const msgs = db.prepare('SELECT id FROM messages WHERE thread_id = ?').all(threadId) as unknown as Array<{
+        id: string;
+      }>;
+      for (const m of msgs) {
+        if (!m.id.startsWith('mscloud-msg-')) continue;
+        const cloudMsgId = m.id.slice('mscloud-msg-'.length);
+        if (action.read !== undefined || action.starred !== undefined) {
+          await markOutlookCloudMessage(
+            cloudMsgId,
+            {
+              ...(action.read !== undefined ? { read: action.read } : {}),
+              ...(action.starred !== undefined ? { flagged: action.starred } : {}),
+            },
+            auth.cloudUserId
+          );
+        }
+        if (action.trashed === true) {
+          await trashOutlookCloudMessage(cloudMsgId, auth.cloudUserId);
+        } else if (action.archived === true) {
+          await archiveOutlookCloudMessage(cloudMsgId, auth.cloudUserId);
+        }
+      }
       return;
     }
 

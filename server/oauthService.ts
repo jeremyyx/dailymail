@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { config } from './config.ts';
 import { decryptSecret, encryptSecret } from './crypto.ts';
 import { db } from './db.ts';
+import { getOutlookCloudBaseUrl, isOutlookCloudConfigured } from './outlookCloudService.ts';
 
 export type OAuthProvider = 'gmail' | 'outlook';
 
@@ -86,9 +87,17 @@ export function getOAuthCapabilities(baseOrigin?: string) {
   const origin = (baseOrigin || `http://127.0.0.1:${config.port}`).replace(/\/+$/, '');
   const gmail = getOAuthCredentials('gmail');
   const outlook = getOAuthCredentials('outlook');
+  const outlookCloudConfigured = isOutlookCloudConfigured();
+  const outlookCustomConfigured = Boolean(outlook.clientId && outlook.clientSecret);
+  const outlookMode: 'tiiny_cloud' | 'custom_oauth' | 'none' = outlookCloudConfigured
+    ? 'tiiny_cloud'
+    : outlookCustomConfigured
+      ? 'custom_oauth'
+      : 'none';
+
   return {
     gmail: Boolean(gmail.clientId && gmail.clientSecret),
-    outlook: Boolean(outlook.clientId && outlook.clientSecret),
+    outlook: outlookCloudConfigured || outlookCustomConfigured,
     details: {
       gmail: {
         configured: Boolean(gmail.clientId && gmail.clientSecret),
@@ -97,9 +106,16 @@ export function getOAuthCapabilities(baseOrigin?: string) {
         redirectUri: `${origin}/api/oauth/gmail/callback`,
       },
       outlook: {
-        configured: Boolean(outlook.clientId && outlook.clientSecret),
-        source: outlook.source,
-        clientIdPreview: outlook.clientId ? `${outlook.clientId.slice(0, 12)}…` : '',
+        configured: outlookCloudConfigured || outlookCustomConfigured,
+        mode: outlookMode,
+        cloudConfigured: outlookCloudConfigured,
+        cloudBaseUrl: outlookCloudConfigured ? getOutlookCloudBaseUrl() : '',
+        source: outlookCloudConfigured ? ('tiiny_cloud' as const) : outlook.source,
+        clientIdPreview: outlookCloudConfigured
+          ? 'Tiiny Cloud Connectors'
+          : outlook.clientId
+            ? `${outlook.clientId.slice(0, 12)}…`
+            : '',
         redirectUri: `${origin}/api/oauth/outlook/callback`,
       },
     },

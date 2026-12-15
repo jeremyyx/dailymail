@@ -25,6 +25,7 @@ interface GuideStep {
 interface Props {
   providerId: string;
   gmailMode: 'oauth' | 'app_password';
+  outlookMode?: 'tiiny_cloud' | 'custom_oauth' | 'none';
   redirectUri?: string;
   onFocusPassword?: () => void;
 }
@@ -297,7 +298,12 @@ const HighlightBox: React.FC<{ children: React.ReactNode }> = ({ children }) => 
 const publicOrigin =
   typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:3001';
 
-function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', redirectUri?: string): GuideStep[] {
+function buildSteps(
+  providerId: string,
+  gmailMode: 'oauth' | 'app_password',
+  redirectUri?: string,
+  outlookMode?: 'tiiny_cloud' | 'custom_oauth' | 'none'
+): GuideStep[] {
   if (providerId === 'gmail' && gmailMode === 'app_password') {
     return [
       {
@@ -481,6 +487,46 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
                   Download JSON
                 </span>
               </HighlightBox>
+            </div>
+          </MiniWindow>
+        ),
+      },
+    ];
+  }
+
+  if (providerId === 'outlook' && outlookMode === 'tiiny_cloud') {
+    return [
+      {
+        title: 'Sign in with your Microsoft account',
+        description:
+          'Click "Continue with Microsoft" on the left. Daily Mail uses Tiiny Connectors so you never need to touch Azure Portal or configure tenants.',
+        tip: 'Works with personal @outlook.com / @hotmail.com and Microsoft 365 work accounts.',
+        renderVisual: () => (
+          <MiniWindow urlBar="login.microsoftonline.com · Sign in">
+            <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 6 }}>Microsoft Account Authorization</div>
+            <HighlightBox>
+              <div style={{ fontSize: 11, color: 'var(--text-primary)', fontWeight: 500 }}>
+                Zero Azure setup · 1-click sign-in via Tiiny Connectors
+              </div>
+              <Check size={14} style={{ color: 'var(--state-success)', flexShrink: 0 }} />
+            </HighlightBox>
+          </MiniWindow>
+        ),
+      },
+      {
+        title: 'Return to Daily Mail (auto-sync starts)',
+        description:
+          'Once you approve access in the Microsoft tab, Daily Mail detects the connection automatically and starts syncing Outlook Mail. You can also link Outlook Calendar in 1 click.',
+        renderVisual: () => (
+          <MiniWindow urlBar="Daily Mail · Outlook Connected">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <HighlightBox>
+                <span style={{ fontSize: 11, fontWeight: 500 }}>Outlook Mail · Connected &amp; syncing</span>
+                <Check size={13} style={{ color: 'var(--state-success)', flexShrink: 0 }} />
+              </HighlightBox>
+              <div style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
+                Optional: click “Connect Outlook Calendar” next to unlock AI free-slot scheduling.
+              </div>
             </div>
           </MiniWindow>
         ),
@@ -780,13 +826,13 @@ function buildSteps(providerId: string, gmailMode: 'oauth' | 'app_password', red
   ];
 }
 
-export const ProviderVisualGuide: React.FC<Props> = ({ providerId, gmailMode, redirectUri }) => {
-  const steps = buildSteps(providerId, gmailMode, redirectUri);
+export const ProviderVisualGuide: React.FC<Props> = ({ providerId, gmailMode, outlookMode, redirectUri }) => {
+  const steps = buildSteps(providerId, gmailMode, redirectUri, outlookMode);
   const [stepIdx, setStepIdx] = useState(0);
 
   useEffect(() => {
     setStepIdx(0);
-  }, [providerId, gmailMode]);
+  }, [providerId, gmailMode, outlookMode]);
 
   const current = steps[Math.min(stepIdx, steps.length - 1)];
 

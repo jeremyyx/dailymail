@@ -198,6 +198,7 @@ export const SettingsView: React.FC<Props> = ({
                         </span>
                         <span className="pill pill-neutral">{acc.provider}</span>
                         {acc.authType === 'oauth2' && <span className="pill pill-green">OAuth</span>}
+                        {acc.authType === 'tiiny_cloud' && <span className="pill pill-green">Tiiny Cloud</span>}
                       </div>
                       <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
                         Syncs last {acc.syncDays} days (up to {acc.syncLimit} emails) ·{' '}
@@ -309,8 +310,12 @@ export const SettingsView: React.FC<Props> = ({
                       </div>
                       <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
                         {info?.configured
-                          ? `Client ID: ${info.clientIdPreview} (${info.source})`
-                          : 'Configure once to allow 1-click sign-in without App Passwords'}
+                          ? info.source === 'tiiny_cloud'
+                            ? 'Zero-Azure 1-click sign-in via Tiiny Connectors (Mail & Calendar)'
+                            : `Client ID: ${info.clientIdPreview} (${info.source})`
+                          : prov === 'outlook'
+                            ? 'Inject OUTLOOK_CLOUD_BASE_URL & OUTLOOK_CLOUD_API_KEY at startup, or add custom Azure OAuth'
+                            : 'Configure once to allow 1-click sign-in without App Passwords'}
                       </div>
                     </div>
                   </div>

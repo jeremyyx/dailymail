@@ -14,7 +14,14 @@ import {
 import { decryptSecret } from './crypto.ts';
 import { buildIcsMeetingRequest, extractMeetingUrl, parseAllIcsEvents, type ParsedCalendarInvite } from './icsParser.ts';
 import { refreshOAuthAccessToken } from './oauthService.ts';
+import {
+  createOutlookCloudCalendarEvent,
+  getOutlookCloudUserId,
+  listOutlookCloudCalendarEvents,
+} from './outlookCloudService.ts';
 import { saveAttachmentBuffer } from './mailService.ts';
+
+export const TIINY_OUTLOOK_CLOUD_CALENDAR_MARKER = 'tiiny-cloud://outlook-calendar';
 
 export interface FreeSlot {
   startIso: string;
@@ -65,6 +72,32 @@ export function ensureOAuthCalendarSource(
     `INSERT INTO calendar_sources (id, name, provider, account_id, ics_url, is_enabled, created_at)
      VALUES (?, ?, ?, ?, NULL, 1, ?)`
   ).run(id, label, calProvider, accountId, now);
+  return id;
+}
+
+export function ensureOutlookCloudCalendarSource(
+  email?: string | null,
+  accountId?: string | null
+): string {
+  const existing = db
+    .prepare('SELECT id, account_id, name FROM calendar_sources WHERE ics_url = ? LIMIT 1')
+    .get(TIINY_OUTLOOK_CLOUD_CALENDAR_MARKER) as
+    | { id: string; account_id: string | null; name: string }
+    | undefined;
+  const label = email ? `Outlook Calendar (${email})` : 'Outlook Calendar (Tiiny Cloud)';
+  if (existing) {
+    db.prepare(
+      'UPDATE calendar_sources SET name = ?, account_id = COALESCE(?, account_id), is_enabled = 1 WHERE id = ?'
+    ).run(label, accountId ?? null, existing.id);
+    return existing.id;
+  }
+
+  const id = `cal-${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO calendar_sources (id, name, provider, account_id, ics_url, is_enabled, created_at)
+     VALUES (?, ?, 'outlook', ?, ?, 1, ?)`
+  ).run(id, label, accountId ?? null, TIINY_OUTLOOK_CLOUD_CALENDAR_MARKER, now);
   return id;
 }
 
@@ -222,6 +255,54 @@ export async function syncCalendarSource(sourceId: string): Promise<{ syncedCoun
           meetingUrl: item.hangoutLink || extractMeetingUrl(`${item.location || ''}\n${item.description || ''}`) || null,
           isAllDay: item.start?.date ? 1 : 0,
           status: item.status || 'confirmed',
+        });
+      }
+    } else if (
+      source.provider === 'outlook' &&
+      (source.ics_url === TIINY_OUTLOOK_CLOUD_CALENDAR_MARKER ||
+        (source.account_id &&
+          (
+            db.prepare('SELECT auth_type FROM accounts WHERE id = ?').get(source.account_id) as
+              | { auth_type?: string }
+              | undefined
+          )?.auth_type === 'tiiny_cloud'))
+    ) {
+      let cloudUserId: string | undefined;
+      if (source.account_id) {
+        const acc = db
+          .prepare('SELECT encrypted_secret FROM accounts WHERE id = ?')
+          .get(source.account_id) as { encrypted_secret?: string } | undefined;
+        const sec = acc?.encrypted_secret ? decryptSecret<{ cloudUserId?: string }>(acc.encrypted_secret) : null;
+        cloudUserId = sec?.cloudUserId;
+      }
+      const cloudEvents = await listOutlookCloudCalendarEvents({
+        timeMin,
+        timeMax,
+        limit: 100,
+        timeZone: 'UTC',
+        userId: getOutlookCloudUserId(cloudUserId),
+      });
+      for (const item of cloudEvents) {
+        const startRaw = item.start?.dateTime || item.start?.date;
+        const endRaw = item.end?.dateTime || item.end?.date;
+        if (!startRaw || !endRaw) continue;
+        const normalizeIso = (raw: string, tz?: string): string => {
+          if (/Z$|[+-]\d{2}:?\d{2}$/.test(raw)) return new Date(raw).toISOString();
+          if (raw.length === 10) return new Date(`${raw}T00:00:00Z`).toISOString();
+          return new Date(tz === 'UTC' || !tz ? `${raw}Z` : raw).toISOString();
+        };
+        const startIso = normalizeIso(startRaw, item.start?.timeZone);
+        const endIso = normalizeIso(endRaw, item.end?.timeZone);
+        if (Number.isNaN(Date.parse(startIso)) || Number.isNaN(Date.parse(endIso))) continue;
+        eventsToStore.push({
+          externalId: item.id || crypto.randomUUID(),
+          summary: item.summary || 'Busy',
+          startAt: startIso,
+          endAt: endIso,
+          location: item.location || null,
+          meetingUrl: extractMeetingUrl(`${item.location || ''}\n${item.description || ''}`) || null,
+          isAllDay: item.start?.date ? 1 : 0,
+          status: 'confirmed',
         });
       }
     } else if (source.provider === 'outlook' && source.account_id) {
@@ -534,6 +615,37 @@ export async function createInstantCalendarEvent(params: {
       }
     } catch {
       fallbackReason = 'Saved locally + .ics ready (Google Calendar unreachable)';
+    }
+  } else if (account.auth_type === 'tiiny_cloud' && account.provider === 'outlook') {
+    try {
+      const sec = decryptSecret<{ cloudUserId?: string }>(account.encrypted_secret);
+      const created = await createOutlookCloudCalendarEvent({
+        summary: title,
+        description: params.description || undefined,
+        startIso,
+        endIso,
+        attendees: attendees.map((a) => ({ email: a.email })),
+        timeZone: 'UTC',
+        userId: getOutlookCloudUserId(sec?.cloudUserId),
+      });
+      externalEventId = created.eventId || `mscal-${crypto.randomUUID().slice(0, 8)}`;
+      createdProvider = 'outlook';
+      const srcId = ensureOutlookCloudCalendarSource(account.email, account.id);
+      addLocalCalendarEvent({
+        summary: title,
+        startIso,
+        endIso,
+        location: params.location || undefined,
+        sourceId: srcId,
+      });
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 400 || status === 401 || status === 403 || status === 404) {
+        fallbackReason =
+          'Saved locally + .ics ready (connect Outlook Calendar in Settings for direct cloud calendar write)';
+      } else {
+        fallbackReason = 'Saved locally + .ics ready (Outlook Calendar temporarily unreachable)';
+      }
     }
   } else if (account.auth_type === 'oauth2' && account.provider === 'outlook') {
     try {

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Calendar, Check, ExternalLink, Link2, Plus, RefreshCw, X } from 'lucide-react';
 import { api } from '../api';
 import type { CalendarSource, MailAccount, OAuthCapabilities } from '../types';
@@ -112,9 +112,19 @@ export function CalendarQuickConnect({
   const [calUrl, setCalUrl] = useState('');
   const [connecting, setConnecting] = useState(false);
   const [startingOAuth, setStartingOAuth] = useState<'gmail' | 'outlook' | null>(null);
+  const [pollingOutlookCal, setPollingOutlookCal] = useState(false);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const outlookCalPollRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      outlookCalPollRef.current?.abort();
+    };
+  }, []);
 
   const activeGuide = FEED_GUIDES.find((g) => g.id === selectedGuide) || null;
+  const isOutlookCloudReady = Boolean(oauth?.details.outlook.cloudConfigured);
+  const hasOutlookCalendarSource = calendarSources.some((s) => s.provider === 'outlook');
 
   const oauthAccounts = accounts.filter(
     (a) => a.authType === 'oauth2' && (a.provider === 'gmail' || a.provider === 'outlook')
@@ -169,7 +179,68 @@ export function CalendarQuickConnect({
     }
   };
 
+  const handleOutlookCloudCalendarConnect = async () => {
+    outlookCalPollRef.current?.abort();
+    setPollingOutlookCal(true);
+    const popup = window.open('about:blank', '_blank');
+    try {
+      const { url } = await api.getOutlookCloudAuthUrl('calendar');
+      if (popup && !popup.closed) popup.location.href = url;
+      else window.open(url, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      try {
+        popup?.close();
+      } catch {
+        // ignore
+      }
+      setPollingOutlookCal(false);
+      onToast(err instanceof Error ? err.message : 'Could not start Outlook Calendar sign-in');
+      return;
+    }
+
+    const controller = new AbortController();
+    outlookCalPollRef.current = controller;
+    const deadline = Date.now() + 180_000;
+    try {
+      while (!controller.signal.aborted && Date.now() < deadline) {
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 1500);
+          controller.signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(t);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+        if (controller.signal.aborted) break;
+        try {
+          const status = await api.getOutlookCloudStatus('calendar');
+          if (status.connected) {
+            onCalendarUpdated();
+            onToast(
+              status.syncError
+                ? `Outlook Calendar connected (${status.syncError})`
+                : `Connected Outlook Calendar · ${status.syncedCount || 0} upcoming event${status.syncedCount === 1 ? '' : 's'}`
+            );
+            break;
+          }
+        } catch {
+          // keep polling
+        }
+      }
+    } finally {
+      setPollingOutlookCal(false);
+      if (outlookCalPollRef.current === controller) outlookCalPollRef.current = null;
+    }
+  };
+
   const handleOAuthCalendarConnect = async (provider: 'gmail' | 'outlook') => {
+    if (provider === 'outlook' && isOutlookCloudReady) {
+      await handleOutlookCloudCalendarConnect();
+      return;
+    }
     const configured = provider === 'gmail' ? Boolean(oauth?.gmail) : Boolean(oauth?.outlook);
     if (!configured) {
       onJumpToOAuthConfig(provider);
@@ -261,20 +332,24 @@ export function CalendarQuickConnect({
             </button>
           )}
 
-          {!oauthAccounts.some((a) => a.provider === 'outlook') && (
+          {!hasOutlookCalendarSource && !oauthAccounts.some((a) => a.provider === 'outlook') && (
             <button
               type="button"
-              className="btn btn-outline btn-xs"
-              disabled={startingOAuth === 'outlook'}
+              className={`btn btn-xs ${isOutlookCloudReady ? 'btn-solid' : 'btn-outline'}`}
+              disabled={startingOAuth === 'outlook' || pollingOutlookCal}
               onClick={() => void handleOAuthCalendarConnect('outlook')}
             >
-              <Calendar size={12} />
+              {pollingOutlookCal ? <RefreshCw size={12} className="spin" /> : <Calendar size={12} />}
               <span>
-                {oauth?.outlook
-                  ? startingOAuth === 'outlook'
-                    ? 'Redirecting…'
-                    : '1-Click Outlook Calendar (OAuth)'
-                  : 'Set up 1-Click Outlook OAuth'}
+                {pollingOutlookCal
+                  ? 'Waiting for Microsoft sign-in…'
+                  : isOutlookCloudReady
+                    ? '1-Click Outlook Calendar (Tiiny Cloud)'
+                    : oauth?.outlook
+                      ? startingOAuth === 'outlook'
+                        ? 'Redirecting…'
+                        : '1-Click Outlook Calendar (OAuth)'
+                      : 'Set up 1-Click Outlook OAuth'}
               </span>
             </button>
           )}

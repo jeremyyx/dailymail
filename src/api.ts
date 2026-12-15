@@ -132,6 +132,30 @@ export const api = {
 
   startOAuth: (provider: 'gmail' | 'outlook') => request<{ url: string }>(`/api/oauth/${provider}/start`),
 
+  getOutlookCloudAuthUrl: (surface: 'mail' | 'calendar') =>
+    request<{ url: string }>(`/api/connectors/outlook/${surface}/auth-url?prompt=select_account`),
+
+  getOutlookCloudStatus: (surface: 'mail' | 'calendar', opts?: { finalize?: boolean; sync?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.finalize === false) qs.set('finalize', '0');
+    if (opts?.sync === false) qs.set('sync', '0');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      configured: boolean;
+      connected: boolean;
+      emailAddress: string | null;
+      status?: string | null;
+      calendarConnected?: boolean;
+      account?: MailAccount;
+      source?: CalendarSource;
+      syncedCount?: number;
+      syncError?: string | null;
+    }>(`/api/connectors/outlook/${surface}/status${suffix}`);
+  },
+
+  disconnectOutlookCloud: (surface: 'mail' | 'calendar') =>
+    request<{ ok: boolean }>(`/api/connectors/outlook/${surface}/connection`, { method: 'DELETE' }),
+
   organizeAccount: (id: string, forceAll = false) =>
     request<{ status: OrganizeStatus }>(`/api/accounts/${id}/organize`, {
       method: 'POST',

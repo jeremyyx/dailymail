@@ -41,7 +41,10 @@ export interface OAuthCapabilities {
     };
     outlook: {
       configured: boolean;
-      source: 'database' | 'env' | 'none';
+      mode?: 'tiiny_cloud' | 'custom_oauth' | 'none';
+      cloudConfigured?: boolean;
+      cloudBaseUrl?: string;
+      source: 'tiiny_cloud' | 'database' | 'env' | 'none';
       clientIdPreview: string;
       redirectUri: string;
     };

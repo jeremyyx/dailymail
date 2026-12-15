@@ -102,10 +102,20 @@ import {
   computeFreeSlots,
   createInstantCalendarEvent,
   ensureOAuthCalendarSource,
+  ensureOutlookCloudCalendarSource,
   listCalendarSources,
   normalizeIcsFeedUrl,
   syncCalendarSource,
+  TIINY_OUTLOOK_CLOUD_CALENDAR_MARKER,
 } from './calendarService.ts';
+import {
+  disconnectOutlookCloud,
+  getOutlookCloudAuthUrl,
+  getOutlookCloudStatus,
+  getOutlookCloudUserId,
+  isOutlookCloudConfigured,
+  type OutlookCloudSurface,
+} from './outlookCloudService.ts';
 import {
   buildExpensesCsv,
   buildExpensesZip,
@@ -495,10 +505,23 @@ app.patch('/api/accounts/:id', (req, res) => {
 
 app.delete('/api/accounts/:id', (req, res) => {
   const { id } = req.params;
+  const existing = db.prepare('SELECT provider, auth_type FROM accounts WHERE id = ?').get(id) as
+    | { provider?: string; auth_type?: string }
+    | undefined;
   db.prepare('DELETE FROM messages_fts WHERE account_id = ?').run(id);
   db.prepare('DELETE FROM briefings WHERE account_id = ?').run(id);
   db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
   refreshRuleMatchCounts();
+  if (
+    existing?.provider === 'outlook' &&
+    existing?.auth_type === 'tiiny_cloud' &&
+    config.outlookCloud.userIdManagedByApp &&
+    isOutlookCloudConfigured()
+  ) {
+    void disconnectOutlookCloud('mail').catch((err) =>
+      console.warn('[Outlook Cloud disconnect warning]', err instanceof Error ? err.message : err)
+    );
+  }
   res.json({ ok: true });
 });
 
@@ -647,6 +670,189 @@ app.get('/api/oauth/:provider/callback', async (req, res) => {
     res.redirect(`${returnOrigin}/?oauth_error=${msg}`);
   }
 });
+
+// Tiiny Cloud Connectors routes for zero-Azure-config Outlook Mail & Calendar
+app.get(
+  '/api/connectors/outlook/:surface/auth-url',
+  asyncRoute(async (req, res) => {
+    const surface = req.params.surface as OutlookCloudSurface;
+    if (surface !== 'mail' && surface !== 'calendar') {
+      res.status(400).json({ error: 'Unsupported Outlook connector surface (expected mail or calendar)' });
+      return;
+    }
+    if (!isOutlookCloudConfigured()) {
+      res.status(400).json({
+        error:
+          'Tiiny Outlook Connector is not configured. Inject OUTLOOK_CLOUD_BASE_URL and OUTLOOK_CLOUD_API_KEY at startup.',
+      });
+      return;
+    }
+    const prompt = typeof req.query.prompt === 'string' && req.query.prompt.trim() ? req.query.prompt.trim() : 'select_account';
+    const url = await getOutlookCloudAuthUrl(surface, prompt);
+    res.json({ url });
+  })
+);
+
+app.get(
+  '/api/connectors/outlook/:surface/status',
+  asyncRoute(async (req, res) => {
+    const surface = req.params.surface as OutlookCloudSurface;
+    if (surface !== 'mail' && surface !== 'calendar') {
+      res.status(400).json({ error: 'Unsupported Outlook connector surface (expected mail or calendar)' });
+      return;
+    }
+    if (!isOutlookCloudConfigured()) {
+      res.json({ configured: false, connected: false, emailAddress: null });
+      return;
+    }
+
+    const status = await getOutlookCloudStatus(surface);
+    const shouldFinalize = req.query.finalize !== '0';
+
+    if (surface === 'mail') {
+      let accountRow: AccountRow | undefined;
+      let calendarConnected = false;
+
+      if (status.connected && shouldFinalize) {
+        const email = (status.emailAddress || `outlook-${getOutlookCloudUserId().slice(-8)}@outlook.com`).toLowerCase();
+        const displayName = email.split('@')[0] || 'Outlook';
+        const preset = getProviderPresets().find((p) => p.id === 'outlook');
+        const encrypted = encryptSecret({ cloudUserId: getOutlookCloudUserId() });
+
+        const existing = db
+          .prepare('SELECT * FROM accounts WHERE email = ? AND provider = ?')
+          .get(email, 'outlook') as unknown as AccountRow | undefined;
+
+        let id: string;
+        let isNewlyConnected = false;
+        if (existing) {
+          id = existing.id;
+          isNewlyConnected = existing.auth_type !== 'tiiny_cloud' || !existing.last_synced_at;
+          db.prepare(`
+            UPDATE accounts
+            SET auth_type = 'tiiny_cloud', encrypted_secret = ?, sync_status = CASE WHEN sync_status = 'error' THEN 'idle' ELSE sync_status END, sync_error = NULL, is_active = 1
+            WHERE id = ?
+          `).run(encrypted, id);
+        } else {
+          id = `acc-${crypto.randomUUID().slice(0, 12)}`;
+          isNewlyConnected = true;
+          const now = new Date().toISOString();
+          db.prepare(`
+            INSERT INTO accounts (
+              id, name, email, provider, auth_type,
+              imap_host, imap_port, imap_secure,
+              smtp_host, smtp_port, smtp_secure,
+              username, encrypted_secret,
+              sync_days, sync_limit, two_way_sync,
+              sync_status, is_active, created_at
+            ) VALUES (?, ?, ?, 'outlook', 'tiiny_cloud', ?, ?, ?, ?, ?, ?, ?, ?, 30, 50, 0, 'idle', 1, ?)
+          `).run(
+            id,
+            displayName,
+            email,
+            preset?.imapHost || 'outlook.office365.com',
+            preset?.imapPort || 993,
+            preset?.imapSecure === false ? 0 : 1,
+            preset?.smtpHost || 'smtp.office365.com',
+            preset?.smtpPort || 587,
+            preset?.smtpSecure ? 1 : 0,
+            email,
+            encrypted,
+            now
+          );
+        }
+
+        db.prepare(`
+          UPDATE profile
+          SET display_name = CASE WHEN display_name = 'Me' OR display_name = '' THEN ? ELSE display_name END,
+              sign_off = CASE WHEN sign_off = 'Best,' THEN ? ELSE sign_off END
+          WHERE id = 'default'
+        `).run(displayName, `Best,\n${displayName.split(' ')[0]}`);
+
+        if (isNewlyConnected) {
+          void syncMailAccount(id)
+            .then(() => organizeAccountThreads(id, false, { proactive: false }))
+            .catch((err) => console.error('[Outlook Cloud initial sync error]', err));
+        }
+
+        // If Outlook Calendar is already connected on the same cloud user, auto-link & sync it too
+        try {
+          const calStatus = await getOutlookCloudStatus('calendar');
+          if (calStatus.connected) {
+            calendarConnected = true;
+            const calSourceId = ensureOutlookCloudCalendarSource(calStatus.emailAddress || email, id);
+            void syncCalendarSource(calSourceId).catch((err) =>
+              console.warn('[Outlook Cloud auto-calendar sync warning]', err instanceof Error ? err.message : err)
+            );
+          }
+        } catch {
+          // non-blocking
+        }
+
+        accountRow = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as unknown as AccountRow;
+      }
+
+      res.json({
+        configured: true,
+        ...status,
+        calendarConnected,
+        ...(accountRow ? { account: serializeAccount(accountRow) } : {}),
+      });
+      return;
+    }
+
+    // surface === 'calendar'
+    let sourceRow: CalendarSourceRow | undefined;
+    let syncedCount = 0;
+    let syncError: string | null = null;
+    if (status.connected && shouldFinalize) {
+      const linkedAccount = db
+        .prepare("SELECT id, email FROM accounts WHERE provider = 'outlook' AND auth_type = 'tiiny_cloud' ORDER BY created_at DESC LIMIT 1")
+        .get() as { id: string; email: string } | undefined;
+      const sourceId = ensureOutlookCloudCalendarSource(
+        status.emailAddress || linkedAccount?.email || null,
+        linkedAccount?.id || null
+      );
+      if (req.query.sync !== '0') {
+        try {
+          const syncRes = await syncCalendarSource(sourceId);
+          syncedCount = syncRes.syncedCount;
+        } catch (err) {
+          syncError = err instanceof Error ? err.message : 'Calendar sync failed';
+        }
+      }
+      sourceRow = db.prepare('SELECT * FROM calendar_sources WHERE id = ?').get(sourceId) as unknown as CalendarSourceRow;
+    }
+
+    res.json({
+      configured: true,
+      ...status,
+      syncedCount,
+      syncError,
+      ...(sourceRow ? { source: serializeCalendarSource(sourceRow) } : {}),
+    });
+  })
+);
+
+app.delete(
+  '/api/connectors/outlook/:surface/connection',
+  asyncRoute(async (req, res) => {
+    const surface = req.params.surface as OutlookCloudSurface;
+    if (surface !== 'mail' && surface !== 'calendar') {
+      res.status(400).json({ error: 'Unsupported Outlook connector surface (expected mail or calendar)' });
+      return;
+    }
+    if (!isOutlookCloudConfigured()) {
+      res.status(400).json({ error: 'Tiiny Outlook Connector is not configured' });
+      return;
+    }
+    const success = await disconnectOutlookCloud(surface);
+    if (surface === 'calendar') {
+      db.prepare('DELETE FROM calendar_sources WHERE ics_url = ?').run(TIINY_OUTLOOK_CLOUD_CALENDAR_MARKER);
+    }
+    res.json({ ok: success });
+  })
+);
 
 // Organize inbox (explicit user click runs interactively; automatic background syncs default to proactive priority=2)
 app.post('/api/accounts/:id/organize', (req, res) => {
@@ -2012,7 +2218,19 @@ app.delete('/api/calendar/sources/:id', (req, res) => {
     res.status(400).json({ error: 'Default local calendar cannot be removed' });
     return;
   }
+  const existing = db.prepare('SELECT ics_url FROM calendar_sources WHERE id = ?').get(req.params.id) as
+    | { ics_url?: string | null }
+    | undefined;
   db.prepare('DELETE FROM calendar_sources WHERE id = ?').run(req.params.id);
+  if (
+    existing?.ics_url === TIINY_OUTLOOK_CLOUD_CALENDAR_MARKER &&
+    config.outlookCloud.userIdManagedByApp &&
+    isOutlookCloudConfigured()
+  ) {
+    void disconnectOutlookCloud('calendar').catch((err) =>
+      console.warn('[Outlook Cloud calendar disconnect warning]', err instanceof Error ? err.message : err)
+    );
+  }
   res.json({ ok: true });
 });
 

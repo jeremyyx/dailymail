@@ -835,6 +835,10 @@ export function App() {
   };
 
   const handleQuickOAuthOrModal = async (provider: 'gmail' | 'outlook') => {
+    if (provider === 'outlook' && oauthCaps?.details.outlook.mode === 'tiiny_cloud') {
+      openConnectFor('outlook');
+      return;
+    }
     const ready = provider === 'gmail' ? oauthCaps?.gmail : oauthCaps?.outlook;
     if (ready) {
       try {
