@@ -65,44 +65,56 @@ test('Outlook sync keeps ordinary folders and excludes Archive and Deleted Items
 
   assert.equal((await syncMailAccount('mailbox')).syncedCount, 1);
   assert.equal(fetchGraph.mock.callCount(), 4);
-  const visibility = () => db.prepare('SELECT is_outside_synced_outlook_folders FROM threads').get()?.is_outside_synced_outlook_folders;
-  assert.equal(visibility(), 0);
+  const flags = () => {
+    const row = db.prepare('SELECT is_archived, is_trashed FROM threads').get();
+    return [row?.is_archived, row?.is_trashed];
+  };
+  assert.deepEqual(flags(), [0, 0]);
   assert.equal(db.prepare('SELECT body_text FROM messages').get()?.body_text, message.body.content);
 
   onBodyPage = false;
   assert.equal((await syncMailAccount('mailbox')).syncedCount, 0);
   assert.equal(fetchGraph.mock.callCount(), 10);
-  assert.equal(visibility(), 0);
+  assert.deepEqual(flags(), [0, 0]);
 
   folder = 'archive-id';
   secondPageFails = true;
   await assert.rejects(syncMailAccount('mailbox'), /Microsoft Graph error.*503/);
-  assert.equal(visibility(), 0);
+  assert.deepEqual(flags(), [0, 0]);
 
   secondPageFails = false;
   nextLink = 'https://example.com/?$skiptoken=metadata2';
   const callsBeforeInvalidLink = fetchGraph.mock.callCount();
   await assert.rejects(syncMailAccount('mailbox'), /invalid message pagination link/);
   assert.equal(fetchGraph.mock.callCount(), callsBeforeInvalidLink + 5);
-  assert.equal(visibility(), 0);
+  assert.deepEqual(flags(), [0, 0]);
 
   nextLink = messagesUrl + '?$skiptoken=metadata2';
   assert.equal((await syncMailAccount('mailbox')).syncedCount, 0);
-  assert.equal(visibility(), 1);
+  assert.deepEqual(flags(), [1, 0]);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM messages').get()?.count, 1);
 
   folder = 'trash-id';
   assert.equal((await syncMailAccount('mailbox')).syncedCount, 0);
-  assert.equal(visibility(), 1);
+  assert.deepEqual(flags(), [0, 1]);
 
   folder = 'inbox-id';
   assert.equal((await syncMailAccount('mailbox')).syncedCount, 0);
-  assert.equal(visibility(), 0);
+  assert.deepEqual(flags(), [0, 0]);
 
   archiveMissing = true;
   folder = 'project-id';
   assert.equal((await syncMailAccount('mailbox')).syncedCount, 0);
-  assert.equal(visibility(), 0);
+  assert.deepEqual(flags(), [0, 0]);
+
+  // Moving out of Outlook's Deleted Items must leave a local Archive action in place.
+  db.prepare('UPDATE threads SET is_archived = 1').run();
+  folder = 'trash-id';
+  await syncMailAccount('mailbox');
+  assert.deepEqual(flags(), [1, 1]);
+  folder = 'project-id';
+  await syncMailAccount('mailbox');
+  assert.deepEqual(flags(), [1, 0]);
 
   t.mock.restoreAll();
   const move = t.mock.method(globalThis, 'fetch', async () => Response.json({}));

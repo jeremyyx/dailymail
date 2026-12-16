@@ -87,7 +87,7 @@ export function processDueSnoozesAndReminders(): { unsnoozed: number; reminders:
   // Escalate follow-up reminders when no reply arrived
   const dueReminders = db
     .prepare(
-      "SELECT id, account_id FROM threads WHERE remind_if_no_reply_at IS NOT NULL AND remind_if_no_reply_at <= ? AND is_archived = 0 AND is_outside_synced_outlook_folders = 0 AND is_trashed = 0 AND ai_category = 'waiting'"
+      "SELECT id, account_id FROM threads WHERE remind_if_no_reply_at IS NOT NULL AND remind_if_no_reply_at <= ? AND is_archived = 0 AND is_trashed = 0 AND ai_category = 'waiting'"
     )
     .all(nowIso) as unknown as Array<{ id: string; account_id: string }>;
 

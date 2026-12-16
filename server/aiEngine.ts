@@ -1774,8 +1774,8 @@ export async function organizeAccountThreads(
   }
 
   const query = forceAll
-    ? 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_outside_synced_outlook_folders = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL ORDER BY last_message_at DESC'
-    : 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_outside_synced_outlook_folders = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND ai_triaged = 0 ORDER BY last_message_at DESC';
+    ? 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL ORDER BY last_message_at DESC'
+    : 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND ai_triaged = 0 ORDER BY last_message_at DESC';
 
   const targets = db.prepare(query).all(accountId) as Array<{ id: string; subject: string }>;
 
@@ -1918,7 +1918,7 @@ export async function processPendingProactiveAi(): Promise<void> {
        WHERE a.is_active = 1
          AND a.provider != 'demo'
          AND t.ai_triaged = 0
-         AND t.is_archived = 0 AND t.is_outside_synced_outlook_folders = 0
+         AND t.is_archived = 0
          AND t.is_trashed = 0
          AND t.is_spam = 0
          AND t.snoozed_until IS NULL
@@ -1943,7 +1943,7 @@ export async function processPendingProactiveAi(): Promise<void> {
            AND t.ai_triaged = 1
            AND t.commitments_scanned = 0
            AND t.ai_category IN ('priority', 'waiting')
-           AND t.is_archived = 0 AND t.is_outside_synced_outlook_folders = 0
+           AND t.is_archived = 0
            AND t.is_trashed = 0
            AND t.is_spam = 0
          LIMIT 2`
@@ -2040,7 +2040,7 @@ export async function scanAccountCommitments(
   const whereScanned = rescan ? '' : 'AND commitments_scanned = 0';
   const sql = `
     SELECT id FROM threads
-    WHERE is_archived = 0 AND is_outside_synced_outlook_folders = 0 AND is_trashed = 0 AND is_spam = 0
+    WHERE is_archived = 0 AND is_trashed = 0 AND is_spam = 0
       AND ai_category IN ('priority', 'waiting')
       ${whereAccount}
       ${whereScanned}
@@ -2194,14 +2194,14 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
       ? db
           .prepare(
             `SELECT * FROM threads
-             WHERE is_archived = 0 AND is_outside_synced_outlook_folders = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL
+             WHERE is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL
              ORDER BY last_message_at DESC LIMIT 60`
           )
           .all()
       : db
           .prepare(
             `SELECT * FROM threads
-             WHERE account_id = ? AND is_archived = 0 AND is_outside_synced_outlook_folders = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL
+             WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL
              ORDER BY last_message_at DESC LIMIT 60`
           )
           .all(accountId)

@@ -669,6 +669,7 @@ async function syncGmailOAuthAccount(
 }
 
 const outlookFoldersExcludedFromSync = ['archive', 'deleteditems'] as const;
+type OutlookExcludedFolder = typeof outlookFoldersExcludedFromSync[number];
 
 async function syncOutlookOAuthAccount(
   account: AccountRow,
@@ -679,19 +680,19 @@ async function syncOutlookOAuthAccount(
   const sinceIso = new Date(Date.now() - days * 24 * 3600 * 1000).toISOString();
 
   const messagesUrl = 'https://graph.microsoft.com/v1.0/me/messages';
-  const excludedFolderIds = new Set(await Promise.all(
+  const excludedFoldersById = new Map(await Promise.all(
     outlookFoldersExcludedFromSync.map(async (folder) => {
       const url = new URL(`https://graph.microsoft.com/v1.0/me/mailFolders/${folder}?$select=id`);
       const response = await fetchOutlookSyncPage(url, accessToken);
-      if (response.status === 404 && folder === 'archive') return undefined;
+      if (response.status === 404 && folder === 'archive') return [undefined, folder] as const;
       const data = await readOutlookSyncResponse<{ id: string }>(response);
       if (!data.id) throw new Error(`Microsoft Graph did not return the ${folder} folder ID.`);
-      return data.id;
+      return [data.id, folder] as const;
     }),
   ));
-  const canImport = (message: OutlookMessageLocation) => {
+  const excludedFolderForMessage = (message: OutlookMessageLocation) => {
     if (!message.parentFolderId) throw new Error('Microsoft Graph did not return the message folder ID.');
-    return !excludedFolderIds.has(message.parentFolderId);
+    return excludedFoldersById.get(message.parentFolderId);
   };
 
   const url =
@@ -715,7 +716,7 @@ async function syncOutlookOAuthAccount(
   };
   const items: OutlookMessage[] = [];
   for await (const page of outlookMessagePages<OutlookMessage>(url, accessToken)) {
-    items.push(...page.filter(canImport).slice(0, limit - items.length));
+    items.push(...page.filter((message) => !excludedFolderForMessage(message)).slice(0, limit - items.length));
     if (items.length === limit) break;
   }
   items.reverse();
@@ -726,17 +727,25 @@ async function syncOutlookOAuthAccount(
   const threadIdForMessage = (message: { id: string; conversationId?: string }) =>
     threadPrefix + crypto.createHash('sha1').update(message.conversationId || message.id).digest('hex').slice(0, 16);
   const cachedThreads = db.prepare(
-    'SELECT id, is_outside_synced_outlook_folders FROM threads WHERE account_id = ? AND substr(id, 1, ?) = ?'
-  ).all(account.id, threadPrefix.length, threadPrefix) as Array<{ id: string; is_outside_synced_outlook_folders: number }>;
+    'SELECT id FROM threads WHERE account_id = ? AND substr(id, 1, ?) = ?'
+  ).all(account.id, threadPrefix.length, threadPrefix) as Array<{ id: string }>;
   const recentThreadIds = new Set(items.map(threadIdForMessage));
   const unseenThreadIds = new Set(cachedThreads.map(({ id }) => id).filter((id) => !recentThreadIds.has(id)));
+  const excludedFoldersByThread = new Map<string, OutlookExcludedFolder>();
   if (unseenThreadIds.size > 0) {
     // A conversation absent from the import window may still have mail in another folder.
     for await (const page of outlookMessagePages<OutlookMessageLocation>(
       `${messagesUrl}?$select=id,conversationId,parentFolderId&$top=500`, accessToken,
     )) {
-      for (const message of page.filter(canImport)) {
-        unseenThreadIds.delete(threadIdForMessage(message));
+      for (const message of page) {
+        const folder = excludedFolderForMessage(message);
+        const threadId = threadIdForMessage(message);
+        if (!unseenThreadIds.has(threadId)) continue;
+        if (!folder) {
+          unseenThreadIds.delete(threadId);
+        } else if (folder === 'archive' || !excludedFoldersByThread.has(threadId)) {
+          excludedFoldersByThread.set(threadId, folder);
+        }
       }
       if (unseenThreadIds.size === 0) break;
     }
@@ -897,29 +906,48 @@ async function syncOutlookOAuthAccount(
     syncedCount++;
   }
 
-  const result = { syncedCount, newThreads: Array.from(newThreadIds) };
-  const visibilityChanges = cachedThreads.flatMap((thread) => {
-    const isOutsideSyncedFolders = unseenThreadIds.has(thread.id) ? 1 : 0;
-    return thread.is_outside_synced_outlook_folders === isOutsideSyncedFolders
-      ? []
-      : [{ id: thread.id, isOutsideSyncedFolders }];
-  });
-  if (visibilityChanges.length === 0) return result;
+  const foldersByThread = new Map(cachedThreads.map(({ id }) => [
+    id,
+    // A conversation absent from the fully scanned mailbox has been removed from Outlook.
+    unseenThreadIds.has(id) ? excludedFoldersByThread.get(id) ?? 'deleteditems' : null,
+  ] as const));
+  reconcileOutlookFolders(account.id, foldersByThread);
+  return { syncedCount, newThreads: Array.from(newThreadIds) };
+}
 
-  const updateVisibility = db.prepare('UPDATE threads SET is_outside_synced_outlook_folders = ? WHERE id = ?');
+function reconcileOutlookFolders(accountId: string, foldersByThread: Map<string, OutlookExcludedFolder | null>): void {
+  const read = db.prepare('SELECT is_archived, is_trashed, outlook_sync_applied_flag FROM threads WHERE id = ?');
+  const update = db.prepare('UPDATE threads SET is_archived = ?, is_trashed = ?, outlook_sync_applied_flag = ? WHERE id = ?');
   db.exec('BEGIN');
   try {
-    for (const thread of visibilityChanges) {
-      updateVisibility.run(thread.isOutsideSyncedFolders, thread.id);
+    let changed = false;
+    for (const [threadId, folder] of foldersByThread) {
+      const current = read.get(threadId) as {
+        is_archived: number;
+        is_trashed: number;
+        outlook_sync_applied_flag: OutlookExcludedFolder | null;
+      } | undefined;
+      if (!current) continue;
+
+      const archivedLocally = current.is_archived === 1 && current.outlook_sync_applied_flag !== 'archive';
+      const trashedLocally = current.is_trashed === 1 && current.outlook_sync_applied_flag !== 'deleteditems';
+      const isArchived = archivedLocally || folder === 'archive' ? 1 : 0;
+      const isTrashed = trashedLocally || folder === 'deleteditems' ? 1 : 0;
+      const folderAlreadyAppliedLocally = (folder === 'archive' && archivedLocally) ||
+        (folder === 'deleteditems' && trashedLocally);
+      const syncAppliedFlag = folderAlreadyAppliedLocally ? null : folder;
+      if (current.is_archived === isArchived && current.is_trashed === isTrashed &&
+        current.outlook_sync_applied_flag === syncAppliedFlag) continue;
+
+      update.run(isArchived, isTrashed, syncAppliedFlag, threadId);
+      changed = true;
     }
-    db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(account.id);
+    if (changed) db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(accountId);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   }
-
-  return result;
 }
 
 type OutlookMessageLocation = { id: string; conversationId?: string; parentFolderId: string };
