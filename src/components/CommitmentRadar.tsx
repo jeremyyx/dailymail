@@ -159,7 +159,7 @@ export const CommitmentRadar: React.FC<Props> = ({
               onClick={() => onOpenThread(item.threadId)}
               role="button"
               tabIndex={0}
-              className="today-row"
+              className={`today-row${busy ? ' is-busy' : ''}`}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
@@ -170,9 +170,10 @@ export const CommitmentRadar: React.FC<Props> = ({
                 borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
                 display: 'flex',
                 alignItems: 'center',
-                gap: 10,
+                justifyContent: 'space-between',
+                gap: 12,
                 padding: '9px 10px',
-                flexWrap: 'wrap',
+                position: 'relative',
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: '1 1 200px', minWidth: 0 }}>
@@ -238,44 +239,71 @@ export const CommitmentRadar: React.FC<Props> = ({
                 </div>
               </div>
 
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+              <div
+                style={{
+                  position: 'relative',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'flex-end',
+                  flexShrink: 0,
+                  marginLeft: 'auto',
+                  minHeight: 22,
+                }}
+              >
                 {due && (
                   <span
-                    className="tabular-nums"
+                    className="tabular-nums today-row-hover-hide"
                     style={{
                       fontSize: 12,
                       fontWeight: due.overdue ? 560 : 450,
                       color: due.overdue ? 'var(--state-error)' : 'var(--text-tertiary)',
+                      whiteSpace: 'nowrap',
+                      textAlign: 'right',
                     }}
                   >
                     {due.text}
                   </span>
                 )}
 
-                <button
-                  type="button"
-                  className="btn btn-outline btn-xs today-row-hover-reveal"
-                  style={{ height: 22, padding: '0 8px', fontSize: 11.5 }}
-                  disabled={Boolean(nudgingId)}
-                  onClick={(e) => void handleNudgeClick(item, e)}
-                >
-                  {busy && <RefreshCw size={10.5} className="spin" aria-hidden="true" />}
-                  <span>{busy ? 'Drafting…' : ctaLabel}</span>
-                </button>
-
-                <button
-                  type="button"
-                  className="icon-btn today-row-hover-reveal"
-                  style={{ width: 20, height: 20 }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDismiss(item);
+                <div
+                  className="today-row-hover-reveal"
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingLeft: 18,
+                    background: 'linear-gradient(90deg, transparent 0%, var(--fill-hover) 18%)',
                   }}
-                  title="Dismiss"
-                  aria-label="Dismiss follow-up"
                 >
-                  <X size={11} />
-                </button>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-xs"
+                    style={{ height: 22, padding: '0 8px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+                    disabled={Boolean(nudgingId)}
+                    onClick={(e) => void handleNudgeClick(item, e)}
+                  >
+                    {busy && <RefreshCw size={10.5} className="spin" aria-hidden="true" />}
+                    <span>{busy ? 'Drafting…' : ctaLabel}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 20, height: 20 }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDismiss(item);
+                    }}
+                    title="Dismiss"
+                    aria-label="Dismiss follow-up"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
               </div>
             </div>
           );

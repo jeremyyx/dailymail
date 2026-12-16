@@ -1237,7 +1237,7 @@ body.is-resizing-composer iframe {
 }
 
 .today-row {
-  width: 100%;
+  width: calc(100% + 20px);
   text-align: left;
   background: transparent;
   border: none;
@@ -1254,12 +1254,55 @@ body.is-resizing-composer iframe {
 
 .today-row .today-row-hover-reveal {
   opacity: 0;
+  pointer-events: none;
   transition: opacity 140ms ease;
 }
 
 .today-row:hover .today-row-hover-reveal,
-.today-row:focus-within .today-row-hover-reveal {
+.today-row:focus-within .today-row-hover-reveal,
+.today-row.is-busy .today-row-hover-reveal {
   opacity: 1;
+  pointer-events: auto;
+}
+
+.today-row .today-row-hover-hide {
+  opacity: 1;
+  transition: opacity 140ms ease;
+}
+
+.today-row:hover .today-row-hover-hide,
+.today-row:focus-within .today-row-hover-hide,
+.today-row.is-busy .today-row-hover-hide {
+  opacity: 0;
+}
+
+.today-date-row {
+  border-radius: var(--radius-6);
+  padding: 4px 6px;
+  margin: 0 -6px;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+.today-date-row:hover {
+  background: var(--fill-hover);
+}
+.today-date-row .today-row-hover-reveal {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms ease;
+}
+.today-date-row:hover .today-row-hover-reveal,
+.today-date-row:focus-within .today-row-hover-reveal {
+  opacity: 1;
+  pointer-events: auto;
+}
+.today-date-row .today-row-hover-hide {
+  opacity: 1;
+  transition: opacity 140ms ease;
+}
+.today-date-row:hover .today-row-hover-hide,
+.today-date-row:focus-within .today-row-hover-hide {
+  opacity: 0;
 }
 
 .today-mail-row-grid {

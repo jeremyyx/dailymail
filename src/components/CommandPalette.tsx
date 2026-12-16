@@ -601,6 +601,17 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         },
       },
       {
+        id: 'go-sent',
+        section: 'Go to',
+        label: 'Go to Sent',
+        keywords: 'sent outbox emails I sent 已发送',
+        icon: <Send size={14} />,
+        run: () => {
+          onSelectNav('sent');
+          onClose();
+        },
+      },
+      {
         id: 'go-drafts',
         section: 'Go to',
         label: 'Go to Drafts',

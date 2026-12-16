@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { Archive, ArrowRight, ArrowUpRight, Calendar, Check, Layers, RefreshCw, Search, X } from 'lucide-react';
+import { Archive, ArrowDown, ArrowRight, ArrowUpRight, Calendar, Check, Layers, RefreshCw, Search, ShieldAlert, Trash2, X } from 'lucide-react';
 import type { BriefingData, CommitmentItem, CommitmentRadarData, OrganizeStatus } from '../types';
 import type { OnboardingFocusId } from './FirstSyncOnboarding';
 import { CommitmentRadar } from './CommitmentRadar';
@@ -41,6 +41,11 @@ interface Props {
   onMarkCommitmentDone: (item: CommitmentItem) => void;
   onDismissCommitment: (item: CommitmentItem) => void;
   onNudgeCommitment: (item: CommitmentItem) => Promise<void>;
+  onDismissDate?: (threadId: string) => void;
+  onArchiveThread?: (threadId: string) => void;
+  onDemoteThread?: (threadId: string) => void;
+  onSpamThread?: (threadId: string) => void;
+  onTrashThread?: (threadId: string) => void;
 }
 
 const SECTION_HEADING_STYLE: React.CSSProperties = {
@@ -106,6 +111,11 @@ export const TodayView: React.FC<Props> = ({
   onMarkCommitmentDone,
   onDismissCommitment,
   onNudgeCommitment,
+  onDismissDate,
+  onArchiveThread,
+  onDemoteThread,
+  onSpamThread,
+  onTrashThread,
 }) => {
   const isOrganizing = Boolean(organizeStatus?.running);
   const showActions = !(loading && !briefing);
@@ -129,12 +139,24 @@ export const TodayView: React.FC<Props> = ({
     [briefing?.digestThreadIds]
   );
 
-  // Deduplicate Priority items against Follow-ups so the exact same email doesn't appear twice back-to-back
+  const waitingItems = useMemo(
+    () => (briefing?.waitingItems || []).filter((w) => !commitmentThreadIds.has(w.threadId)),
+    [briefing?.waitingItems, commitmentThreadIds]
+  );
+
+  const waitingThreadIdSet = useMemo(
+    () => new Set(waitingItems.map((w) => w.threadId)),
+    [waitingItems]
+  );
+
+  // Deduplicate Priority items against Follow-ups and Awaiting reply so the same email never appears twice
   const attentionItems = useMemo(() => {
     const raw = briefing?.attentionItems || [];
-    const filtered = raw.filter((item) => !commitmentThreadIds.has(item.threadId));
-    return (filtered.length > 0 ? filtered : raw).slice(0, 6);
-  }, [briefing?.attentionItems, commitmentThreadIds]);
+    const filtered = raw.filter(
+      (item) => !commitmentThreadIds.has(item.threadId) && !waitingThreadIdSet.has(item.threadId)
+    );
+    return filtered.slice(0, 6);
+  }, [briefing?.attentionItems, commitmentThreadIds, waitingThreadIdSet]);
 
   // Curate Upcoming Dates: drop past dates, drop newsletter/digest spam dates, and collapse multiple milestones from the same email
   const curatedDates = useMemo(() => {
@@ -191,11 +213,6 @@ export const TodayView: React.FC<Props> = ({
     }
     return Array.from(groups.values());
   }, [briefing?.digestSummary]);
-
-  const waitingItems = useMemo(
-    () => (briefing?.waitingItems || []).filter((w) => !commitmentThreadIds.has(w.threadId)),
-    [briefing?.waitingItems, commitmentThreadIds]
-  );
 
   return (
     <div className="today-shell">
@@ -434,21 +451,25 @@ export const TodayView: React.FC<Props> = ({
             }}
           >
             {curatedDates.map((item) => (
-              <button
+              <div
                 key={item.threadId}
-                type="button"
+                role="button"
+                tabIndex={0}
+                className="today-date-row"
                 onClick={() => onOpenThread(item.threadId)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onOpenThread(item.threadId);
+                  }
+                }}
                 style={{
                   display: 'flex',
-                  alignItems: 'baseline',
+                  alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: 12,
-                  background: 'transparent',
-                  border: 'none',
-                  padding: '3px 0',
-                  cursor: 'pointer',
                   textAlign: 'left',
-                  width: '100%',
+                  width: 'calc(100% + 12px)',
                 }}
               >
                 <div
@@ -485,18 +506,51 @@ export const TodayView: React.FC<Props> = ({
                     {item.subject}
                   </span>
                 </div>
-                <span
-                  className="tabular-nums"
+                <div
                   style={{
-                    fontSize: 12,
-                    fontWeight: 540,
-                    color: 'var(--text-secondary)',
+                    position: 'relative',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'flex-end',
                     flexShrink: 0,
+                    minHeight: 22,
                   }}
                 >
-                  {item.milestones[0].date}
-                </span>
-              </button>
+                  <span
+                    className={`tabular-nums${onDismissDate ? ' today-row-hover-hide' : ''}`}
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 540,
+                      color: 'var(--text-secondary)',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {item.milestones[0].date}
+                  </span>
+                  {onDismissDate && (
+                    <button
+                      type="button"
+                      className="icon-btn today-row-hover-reveal"
+                      style={{
+                        position: 'absolute',
+                        right: 0,
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        width: 22,
+                        height: 22,
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDismissDate(item.threadId);
+                      }}
+                      title="Dismiss from Today"
+                      aria-label={`Dismiss "${item.subject}" from Today`}
+                    >
+                      <X size={12.5} />
+                    </button>
+                  )}
+                </div>
+              </div>
             ))}
           </section>
         )}
@@ -555,18 +609,27 @@ export const TodayView: React.FC<Props> = ({
             <div style={{ display: 'flex', flexDirection: 'column' }}>
               {attentionItems.map((item, idx) => {
                 const cleanSummary = stripRoboticBoilerplate(item.summary);
+                const hasQuickActions = Boolean(onArchiveThread || onDemoteThread || onSpamThread || onTrashThread);
                 return (
-                  <button
+                  <div
                     key={item.threadId}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     className="today-row"
                     onClick={() => onOpenThread(item.threadId)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onOpenThread(item.threadId);
+                      }
+                    }}
                     style={{
                       borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
                       padding: '11px 10px',
+                      position: 'relative',
                     }}
                   >
-                    <div className="today-mail-row-grid">
+                    <div className="today-mail-row-grid" style={{ alignItems: 'center' }}>
                       <span
                         className="today-mail-sender-col"
                         style={{
@@ -612,21 +675,104 @@ export const TodayView: React.FC<Props> = ({
                         )}
                       </div>
 
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                      <div
+                        style={{
+                          position: 'relative',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'flex-end',
+                          flexShrink: 0,
+                          minHeight: 24,
+                        }}
+                      >
                         {item.hasDraft && (
-                          <span style={{ fontSize: 11.5, fontWeight: 540, color: 'var(--state-success)' }}>
+                          <span
+                            className={hasQuickActions ? 'today-row-hover-hide' : undefined}
+                            style={{ fontSize: 11.5, fontWeight: 540, color: 'var(--state-success)' }}
+                          >
                             Draft
                           </span>
                         )}
-                        <ArrowUpRight
-                          size={13}
-                          className="today-row-hover-reveal"
-                          style={{ color: 'var(--text-tertiary)' }}
-                          aria-hidden="true"
-                        />
+                        {hasQuickActions && (
+                          <div
+                            className="today-row-hover-reveal"
+                            style={{
+                              position: 'absolute',
+                              right: 0,
+                              top: '50%',
+                              transform: 'translateY(-50%)',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 2,
+                              paddingLeft: 20,
+                              background: 'linear-gradient(90deg, transparent 0%, var(--fill-hover) 20%)',
+                            }}
+                          >
+                            {onArchiveThread && (
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 24, height: 24 }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onArchiveThread(item.threadId);
+                                }}
+                                title="Archive (Done)"
+                                aria-label="Archive"
+                              >
+                                <Archive size={13} />
+                              </button>
+                            )}
+                            {onDemoteThread && (
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 24, height: 24 }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDemoteThread(item.threadId);
+                                }}
+                                title="Not priority (move to FYI)"
+                                aria-label="Move to FYI"
+                              >
+                                <ArrowDown size={13} />
+                              </button>
+                            )}
+                            {onSpamThread && (
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 24, height: 24 }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onSpamThread(item.threadId);
+                                }}
+                                title="Report spam"
+                                aria-label="Report spam"
+                              >
+                                <ShieldAlert size={13} />
+                              </button>
+                            )}
+                            {onTrashThread && (
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 24, height: 24 }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onTrashThread(item.threadId);
+                                }}
+                                title="Move to Trash"
+                                aria-label="Move to Trash"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -652,28 +798,37 @@ export const TodayView: React.FC<Props> = ({
             </div>
             <div style={{ display: 'flex', flexDirection: 'column' }}>
               {waitingItems.slice(0, 4).map((w, idx) => (
-                <button
+                <div
                   key={w.threadId}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   className="today-row"
                   onClick={() => onOpenThread(w.threadId)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onOpenThread(w.threadId);
+                    }
+                  }}
                   style={{
                     borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
                     padding: '9px 10px',
+                    position: 'relative',
                   }}
                 >
-                  <div className="today-mail-row-grid">
+                  <div className="today-mail-row-grid" style={{ alignItems: 'center' }}>
                     <span
                       className="today-mail-sender-col"
                       style={{
                         fontSize: 13,
-                        color: 'var(--text-secondary)',
+                        fontWeight: 560,
+                        color: 'var(--text-primary)',
                         whiteSpace: 'nowrap',
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                       }}
                     >
-                      To {w.recipient}
+                      {w.recipient}
                     </span>
                     <span
                       style={{
@@ -686,11 +841,71 @@ export const TodayView: React.FC<Props> = ({
                     >
                       {w.subject}
                     </span>
-                    <span className="tabular-nums" style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>
-                      {w.waitingDays}d
-                    </span>
+                    <div
+                      style={{
+                        position: 'relative',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'flex-end',
+                        minHeight: 22,
+                      }}
+                    >
+                      <span
+                        className={`tabular-nums${onArchiveThread || onDemoteThread ? ' today-row-hover-hide' : ''}`}
+                        style={{ fontSize: 12, color: 'var(--text-tertiary)' }}
+                      >
+                        {w.waitingDays}d
+                      </span>
+                      {(onArchiveThread || onDemoteThread) && (
+                        <div
+                          className="today-row-hover-reveal"
+                          style={{
+                            position: 'absolute',
+                            right: 0,
+                            top: '50%',
+                            transform: 'translateY(-50%)',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 2,
+                            paddingLeft: 16,
+                            background: 'linear-gradient(90deg, transparent 0%, var(--fill-hover) 20%)',
+                          }}
+                        >
+                          {onArchiveThread && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 22, height: 22 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onArchiveThread(w.threadId);
+                              }}
+                              title="Archive"
+                              aria-label="Archive"
+                            >
+                              <Archive size={12.5} />
+                            </button>
+                          )}
+                          {onDemoteThread && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 22, height: 22 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDemoteThread(w.threadId);
+                              }}
+                              title="Dismiss from Awaiting reply"
+                              aria-label="Dismiss from Awaiting reply"
+                            >
+                              <X size={12.5} />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </button>
+                </div>
               ))}
             </div>
           </section>

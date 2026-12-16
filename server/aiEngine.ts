@@ -2221,8 +2221,22 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
   const greeting =
     hour < 12 ? `Good morning, ${firstName}` : hour < 18 ? `Good afternoon, ${firstName}` : `Good evening, ${firstName}`;
 
+  const latestMsgStmt = db.prepare(
+    'SELECT is_from_me, from_name, from_email FROM messages WHERE thread_id = ? ORDER BY sent_at DESC LIMIT 1'
+  );
+  const getLatestMsg = (threadId: string) =>
+    latestMsgStmt.get(threadId) as { is_from_me?: number; from_name?: string; from_email?: string } | undefined;
+
   const triagedThreads = threads.filter((t) => Boolean(t.ai_triaged));
   const priorityThreads = triagedThreads.filter((t) => t.ai_category === 'priority');
+  // "Awaiting reply" = emails awaiting YOUR reply (first shown when they arrive, and automatically
+  // removed the moment you reply — either from Daily Mail or synced from another mail client).
+  const awaitingMyReplyThreads = triagedThreads.filter((t) => {
+    if (!t.ai_needs_reply || t.ai_category === 'digest') return false;
+    const lastMsg = getLatestMsg(t.id);
+    if (lastMsg && lastMsg.is_from_me === 1) return false;
+    return true;
+  });
   const waitingThreads = triagedThreads.filter((t) => t.ai_category === 'waiting');
   const fyiThreads = triagedThreads.filter((t) => t.ai_category === 'fyi');
   const digestThreads = triagedThreads.filter((t) => t.ai_category === 'digest');
@@ -2316,18 +2330,27 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
     }
   }
 
-  const waitingItems = waitingThreads.map((t) => {
-    const participants = safeJsonParse<Array<{ name: string; email: string }>>(t.participants_json, []);
-    const recipient = participants.find((p) => !p.name.toLowerCase().includes(firstName.toLowerCase()))?.name || participants[0]?.email || 'Recipient';
-    const waitingDays = Math.max(1, Math.round((Date.now() - new Date(t.last_message_at).getTime()) / (24 * 3600 * 1000)));
-    return {
-      threadId: t.id,
-      subject: t.subject,
-      recipient,
-      waitingDays,
-      summary: t.ai_summary || t.snippet,
-    };
-  });
+  const waitingItems = awaitingMyReplyThreads
+    .sort((a, b) => b.last_message_at.localeCompare(a.last_message_at))
+    .slice(0, 6)
+    .map((t) => {
+      const lastMsg = getLatestMsg(t.id);
+      const participants = safeJsonParse<Array<{ name: string; email: string }>>(t.participants_json, []);
+      const sender =
+        lastMsg?.from_name ||
+        lastMsg?.from_email ||
+        participants[0]?.name ||
+        participants[0]?.email ||
+        'Sender';
+      const waitingDays = Math.max(1, Math.round((Date.now() - new Date(t.last_message_at).getTime()) / (24 * 3600 * 1000)));
+      return {
+        threadId: t.id,
+        subject: t.subject,
+        recipient: sender,
+        waitingDays,
+        summary: cleanAiSummaryText(t.ai_summary || t.snippet),
+      };
+    });
 
   const digestSummary = digestThreads.slice(0, 6).map((t) => {
     const participants = safeJsonParse<Array<{ name: string; email: string }>>(t.participants_json, []);

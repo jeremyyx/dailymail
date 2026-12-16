@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  CalendarClock,
   Clock,
   FileEdit,
   Inbox,
@@ -19,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import type { MailAccount, NavSection, OrganizeStatus, ThreadCounts, ThreadLabel } from '../types';
+import { getAccountColor } from '../utils/accountIdentity';
 import { BrandMark } from './BrandMark';
 
 const LABEL_COLORS = ['#0088FF', '#12B76A', '#FF8D28', '#A855F7', '#F04438', '#0EA5E9'];
@@ -92,6 +94,12 @@ export const Sidebar: React.FC<Props> = ({
       badge: counts.all > 0 ? counts.all : undefined,
     },
     {
+      id: 'sent',
+      label: 'Sent',
+      icon: <Send size={16} strokeWidth={1.85} />,
+      badge: counts.sent && counts.sent > 0 ? counts.sent : undefined,
+    },
+    {
       id: 'drafts',
       label: 'Drafts',
       icon: <FileEdit size={16} strokeWidth={1.85} />,
@@ -107,7 +115,7 @@ export const Sidebar: React.FC<Props> = ({
     {
       id: 'scheduled',
       label: 'Scheduled',
-      icon: <Send size={16} strokeWidth={1.85} />,
+      icon: <CalendarClock size={16} strokeWidth={1.85} />,
       badge: counts.scheduled > 0 ? counts.scheduled : undefined,
     },
     {
@@ -231,7 +239,7 @@ export const Sidebar: React.FC<Props> = ({
               key={item.id}
               className={`nav-row ${isSelected ? 'selected' : ''}`}
               onClick={() => {
-                if (item.id === 'inbox') onSelectLabel(null);
+                if (activeLabelId) onSelectLabel(null);
                 onSelectNav(item.id);
               }}
               title={collapsed ? item.label : undefined}
@@ -511,6 +519,7 @@ export const Sidebar: React.FC<Props> = ({
             {accounts.map((acc) => {
               const isSelected = acc.id === activeAccountId;
               const initial = (acc.name || acc.email).slice(0, 1).toUpperCase();
+              const accColor = getAccountColor(acc.id, accounts);
               return (
                 <button
                   key={acc.id}
@@ -532,6 +541,7 @@ export const Sidebar: React.FC<Props> = ({
                 >
                   <span
                     style={{
+                      position: 'relative',
                       width: 22,
                       height: 22,
                       borderRadius: 'var(--radius-full)',
@@ -546,6 +556,20 @@ export const Sidebar: React.FC<Props> = ({
                     }}
                   >
                     {initial}
+                    {accounts.length > 1 && (
+                      <span
+                        style={{
+                          position: 'absolute',
+                          right: -1,
+                          bottom: -1,
+                          width: 7,
+                          height: 7,
+                          borderRadius: 99,
+                          background: accColor,
+                          border: '1.5px solid var(--sidebar-bg, var(--fill-bg))',
+                        }}
+                      />
+                    )}
                   </span>
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div

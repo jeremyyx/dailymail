@@ -1101,6 +1101,16 @@ app.get('/api/threads', (req, res) => {
       .get(...accArgs) as { c: number }
   ).c;
 
+  const sentCount = (
+    db
+      .prepare(
+        `SELECT COUNT(DISTINCT t.id) as c FROM threads t
+         JOIN messages m ON m.thread_id = t.id
+         WHERE ${isAllAccounts ? '1=1' : 't.account_id = ?'} AND t.is_trashed = 0 AND m.is_from_me = 1`
+      )
+      .get(...accArgs) as { c: number }
+  ).c;
+
   const counts = {
     all: activeThreads.length,
     unread: activeThreads.filter((t) => t.is_unread).length,
@@ -1111,6 +1121,7 @@ app.get('/api/threads', (req, res) => {
     drafts: activeThreads.filter((t) => Boolean(t.ai_draft)).length,
     starred: activeThreads.filter((t) => t.is_starred).length,
     untriaged: activeThreads.filter((t) => !t.ai_triaged).length,
+    sent: sentCount,
     snoozed: snoozedCount,
     scheduled: scheduledCount,
     trash: trashCount,
@@ -1152,8 +1163,10 @@ app.patch('/api/threads/:id', async (req, res) => {
     isTrashed,
     isSpam,
     aiCategory,
+    aiNeedsReply,
     aiDraft,
     aiActionItems,
+    aiDates,
     snoozedUntil,
   } = req.body || {};
 
@@ -1165,10 +1178,12 @@ app.patch('/api/threads/:id', async (req, res) => {
         is_trashed = COALESCE(?, is_trashed),
         is_spam = COALESCE(?, is_spam),
         ai_category = COALESCE(?, ai_category),
+        ai_needs_reply = COALESCE(?, ai_needs_reply),
         ai_triaged = CASE WHEN ? IS NOT NULL THEN 1 ELSE ai_triaged END,
         ai_draft = CASE WHEN ? = 1 THEN ? ELSE ai_draft END,
         ai_draft_updated_at = CASE WHEN ? = 1 THEN ? ELSE ai_draft_updated_at END,
         ai_action_items_json = COALESCE(?, ai_action_items_json),
+        ai_dates_json = COALESCE(?, ai_dates_json),
         snoozed_until = CASE WHEN ? = 1 THEN ? ELSE snoozed_until END
     WHERE id = ?
   `).run(
@@ -1178,19 +1193,29 @@ app.patch('/api/threads/:id', async (req, res) => {
     isTrashed !== undefined ? (isTrashed ? 1 : 0) : null,
     isSpam !== undefined ? (isSpam ? 1 : 0) : null,
     aiCategory !== undefined ? String(aiCategory) : null,
+    aiNeedsReply !== undefined ? (aiNeedsReply ? 1 : 0) : null,
     aiCategory !== undefined ? String(aiCategory) : null,
     aiDraft !== undefined ? 1 : 0,
     aiDraft !== undefined ? aiDraft : null,
     aiDraft !== undefined ? 1 : 0,
     aiDraft !== undefined ? new Date().toISOString() : null,
     aiActionItems !== undefined ? JSON.stringify(aiActionItems) : null,
+    aiDates !== undefined ? JSON.stringify(aiDates) : null,
     snoozedUntil !== undefined ? 1 : 0,
     snoozedUntil !== undefined ? snoozedUntil : null,
     thread.id
   );
 
-  if (isArchived !== undefined || isTrashed !== undefined || isSpam !== undefined || aiCategory !== undefined || snoozedUntil !== undefined) {
-    db.prepare('DELETE FROM briefings WHERE account_id = ?').run(thread.account_id);
+  if (
+    isArchived !== undefined ||
+    isTrashed !== undefined ||
+    isSpam !== undefined ||
+    aiCategory !== undefined ||
+    aiNeedsReply !== undefined ||
+    aiDates !== undefined ||
+    snoozedUntil !== undefined
+  ) {
+    db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(thread.account_id);
   }
 
   if (isUnread !== undefined || isStarred !== undefined || isArchived !== undefined || isTrashed !== undefined) {

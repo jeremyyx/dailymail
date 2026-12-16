@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Bell,
   Calendar,
+  Check,
   CheckCircle2,
   Clock,
   Compass,
@@ -10,6 +11,7 @@ import {
   KeyRound,
   Mail,
   Moon,
+  Pencil,
   Plus,
   Receipt,
   RefreshCw,
@@ -21,6 +23,7 @@ import {
   Trash2,
   User,
   UserCheck,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
 import { AutopilotChannelsSection } from './AutopilotChannelsSection';
@@ -84,6 +87,42 @@ export const SettingsView: React.FC<Props> = ({
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
   );
   const [saving, setSaving] = useState(false);
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
+  const [editingAccountName, setEditingAccountName] = useState('');
+  const [savingAccountName, setSavingAccountName] = useState(false);
+
+  const startRenameAccount = (acc: MailAccount) => {
+    setEditingAccountId(acc.id);
+    setEditingAccountName(acc.name || acc.email.split('@')[0] || '');
+  };
+
+  const cancelRenameAccount = () => {
+    setEditingAccountId(null);
+    setEditingAccountName('');
+  };
+
+  const commitRenameAccount = async (acc: MailAccount) => {
+    const trimmed = editingAccountName.trim();
+    if (!trimmed) {
+      cancelRenameAccount();
+      return;
+    }
+    if (trimmed === acc.name) {
+      cancelRenameAccount();
+      return;
+    }
+    setSavingAccountName(true);
+    try {
+      await api.updateAccount(acc.id, { name: trimmed });
+      onAccountsChanged();
+      onToast(`Renamed mailbox to "${trimmed}"`);
+      cancelRenameAccount();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not rename mailbox');
+    } finally {
+      setSavingAccountName(false);
+    }
+  };
 
   useEffect(() => {
     setForm(profile);
@@ -191,15 +230,65 @@ export const SettingsView: React.FC<Props> = ({
                     <span className="setting-row-icon">
                       <Mail size={18} />
                     </span>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span style={{ font: 'var(--Body2)', fontWeight: 500, color: 'var(--text-primary)' }}>
-                          {acc.email}
-                        </span>
-                        <span className="pill pill-neutral">{acc.provider}</span>
-                        {acc.authType === 'oauth2' && <span className="pill pill-green">OAuth</span>}
-                        {acc.authType === 'tiiny_cloud' && <span className="pill pill-green">Tiiny Cloud</span>}
-                      </div>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      {editingAccountId === acc.id ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void commitRenameAccount(acc);
+                          }}
+                          style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 2 }}
+                        >
+                          <input
+                            className="input input-compact"
+                            style={{ height: 28, maxWidth: 220, fontSize: 13 }}
+                            value={editingAccountName}
+                            onChange={(e) => setEditingAccountName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                e.preventDefault();
+                                cancelRenameAccount();
+                              }
+                            }}
+                            placeholder="Mailbox name (e.g. Work, Personal)"
+                            autoFocus
+                            disabled={savingAccountName}
+                          />
+                          <button
+                            type="submit"
+                            className="btn btn-solid btn-xs"
+                            style={{ height: 26, padding: '0 8px' }}
+                            disabled={savingAccountName || !editingAccountName.trim()}
+                          >
+                            <Check size={12} />
+                            <span>Save</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 26, height: 26 }}
+                            onClick={cancelRenameAccount}
+                            title="Cancel"
+                            aria-label="Cancel rename"
+                          >
+                            <X size={13} />
+                          </button>
+                        </form>
+                      ) : (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span style={{ font: 'var(--Body2)', fontWeight: 600, color: 'var(--text-primary)' }}>
+                            {acc.name || acc.email}
+                          </span>
+                          {acc.name && acc.name.toLowerCase() !== acc.email.toLowerCase() && (
+                            <span style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>
+                              {acc.email}
+                            </span>
+                          )}
+                          <span className="pill pill-neutral">{acc.provider}</span>
+                          {acc.authType === 'oauth2' && <span className="pill pill-green">OAuth</span>}
+                          {acc.authType === 'tiiny_cloud' && <span className="pill pill-green">Tiiny Cloud</span>}
+                        </div>
+                      )}
                       <div style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)' }}>
                         Syncs last {acc.syncDays} days (up to {acc.syncLimit} emails) ·{' '}
                         {acc.twoWaySync ? 'Two-way sync' : 'Read-only sync'}
@@ -207,15 +296,28 @@ export const SettingsView: React.FC<Props> = ({
                     </div>
                   </div>
 
-                  <button
-                    className="icon-btn"
-                    style={{ flexShrink: 0 }}
-                    onClick={() => removeAccount(acc)}
-                    title="Remove mailbox"
-                    aria-label={`Remove ${acc.email}`}
-                  >
-                    <Trash2 size={14} />
-                  </button>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                    {editingAccountId !== acc.id && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => startRenameAccount(acc)}
+                        title="Rename mailbox"
+                        aria-label={`Rename ${acc.email}`}
+                      >
+                        <Pencil size={13.5} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => removeAccount(acc)}
+                      title="Remove mailbox"
+                      aria-label={`Remove ${acc.email}`}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
                 </div>
 
                 {/* Row 2: Sync controls cleanly aligned */}

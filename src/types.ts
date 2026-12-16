@@ -1,4 +1,4 @@
-export type NavSection = 'today' | 'inbox' | 'drafts' | 'snoozed' | 'scheduled' | 'expenses' | 'rules' | 'settings';
+export type NavSection = 'today' | 'inbox' | 'sent' | 'drafts' | 'snoozed' | 'scheduled' | 'expenses' | 'rules' | 'settings';
 export type InboxSplit =
   | 'priority'
   | 'waiting'
@@ -246,6 +246,7 @@ export interface ThreadCounts {
   drafts: number;
   starred: number;
   untriaged: number;
+  sent?: number;
   snoozed: number;
   scheduled: number;
   trash: number;

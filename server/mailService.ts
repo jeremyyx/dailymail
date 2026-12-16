@@ -1905,12 +1905,13 @@ export async function sendEmailMessage(params: {
     const participants = [{ name: account.name, email: account.email }, ...normalizedTo, ...normalizedCc].filter(
       (p, idx, arr) => arr.findIndex((x) => x.email === p.email) === idx
     );
+    const initialCategory = remindAt ? 'waiting' : 'fyi';
     db.prepare(`
       INSERT INTO threads (
         id, account_id, subject, participants_json, snippet, last_message_at,
         message_count, is_unread, is_starred, is_archived, is_sent_only,
         remind_if_no_reply_at, ai_triaged, ai_category, ai_urgency, ai_needs_reply, ai_summary
-      ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 1, ?, 1, 'waiting', 'normal', 0, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 1, ?, 1, ?, 'normal', 0, ?)
     `).run(
       threadId,
       account.id,
@@ -1919,9 +1920,11 @@ export async function sendEmailMessage(params: {
       snippet,
       now,
       remindAt,
+      initialCategory,
       `Sent to ${normalizedTo[0]?.name || normalizedTo[0]?.email}: ${snippet.slice(0, 80)}`
     );
   } else {
+    const repliedCategory = remindAt ? 'waiting' : 'fyi';
     db.prepare(`
       UPDATE threads
       SET message_count = message_count + 1,
@@ -1931,9 +1934,13 @@ export async function sendEmailMessage(params: {
           ai_needs_reply = 0,
           ai_draft = NULL,
           remind_if_no_reply_at = COALESCE(?, remind_if_no_reply_at),
-          ai_category = CASE WHEN ai_category = 'priority' THEN 'waiting' ELSE ai_category END
+          ai_category = CASE
+            WHEN ? = 'waiting' THEN 'waiting'
+            WHEN ai_category IN ('priority', 'waiting') THEN 'fyi'
+            ELSE ai_category
+          END
       WHERE id = ?
-    `).run(snippet, now, remindAt, threadId);
+    `).run(snippet, now, remindAt, repliedCategory, threadId);
   }
 
   const msgId = `msg-${crypto.randomUUID()}`;
@@ -1982,7 +1989,7 @@ export async function sendEmailMessage(params: {
     body_text: params.bodyText,
   });
 
-  db.prepare('DELETE FROM briefings WHERE account_id = ?').run(account.id);
+  db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(account.id);
 
   return { threadId, messageId: msgId };
 }

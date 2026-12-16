@@ -18,12 +18,15 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { InboxSplit, MailMessage, MailThread, OrganizeStatus, ThreadCounts, ThreadLabel } from '../types';
+import type { InboxSplit, MailAccount, MailMessage, MailThread, OrganizeStatus, ThreadCounts, ThreadLabel } from '../types';
+import { getAccountColor, getShortAccountLabel } from '../utils/accountIdentity';
 import { stripMarkdown } from './MarkdownText';
 import { ThreadDetail } from './ThreadDetail';
 
 interface Props {
-  mode: 'inbox' | 'drafts' | 'snoozed';
+  mode: 'inbox' | 'sent' | 'drafts' | 'snoozed';
+  accounts?: MailAccount[];
+  isAllAccounts?: boolean;
   split: InboxSplit;
   onSelectSplit: (split: InboxSplit) => void;
   searchQuery: string;
@@ -170,6 +173,8 @@ const PEEK_HINT_STORAGE_KEY = 'dailymail.hint.inbox_peek.v1';
 
 export const InboxView: React.FC<Props> = ({
   mode,
+  accounts = [],
+  isAllAccounts = false,
   split,
   onSelectSplit,
   searchQuery,
@@ -354,10 +359,19 @@ export const InboxView: React.FC<Props> = ({
   const isPeekOpen = Boolean(selectedThreadId && !readerExpanded);
   const isFullscreenReader = Boolean(selectedThreadId && readerExpanded);
 
+  const accountMap = useMemo(() => {
+    const m = new Map<string, MailAccount>();
+    for (const a of accounts) m.set(a.id, a);
+    return m;
+  }, [accounts]);
+
+  const showAccountBadges = isAllAccounts && accounts.length > 1;
+
   const renderReader = (fullscreen: boolean) => (
     <ThreadDetail
       thread={selectedThread}
       messages={selectedMessages}
+      accounts={accounts}
       accountEmail={accountEmail}
       internalDomains={internalDomains}
       undoSendSeconds={undoSendSeconds}
@@ -408,7 +422,14 @@ export const InboxView: React.FC<Props> = ({
     >
       {/* Slim Editorial Top Chrome */}
       <div className="chrome-bar inbox-chrome">
-        {mode === 'drafts' ? (
+        {mode === 'sent' ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <h1 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>Sent</h1>
+            <span className="tabular-nums" style={{ fontSize: 12.5, color: 'var(--text-tertiary)' }}>
+              {threads.length}
+            </span>
+          </div>
+        ) : mode === 'drafts' ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <h1 style={{ font: 'var(--Title1-Emphasized)', margin: 0 }}>Drafts</h1>
             <span className="tabular-nums" style={{ fontSize: 12.5, color: 'var(--text-tertiary)' }}>
@@ -779,13 +800,15 @@ export const InboxView: React.FC<Props> = ({
             <div style={{ font: 'var(--Title1-Emphasized)', color: 'var(--text-primary)' }}>
               {searchQuery || filterHasAttachment || filterUnreadOnly
                 ? 'No matching conversations'
-                : mode === 'drafts'
-                  ? 'No drafts saved'
-                  : mode === 'snoozed'
-                    ? 'Nothing snoozed'
-                    : split === 'all'
-                      ? 'Inbox Zero'
-                      : `All clear in ${SPLIT_TITLE[split]}`}
+                : mode === 'sent'
+                  ? 'No sent mail yet'
+                  : mode === 'drafts'
+                    ? 'No drafts saved'
+                    : mode === 'snoozed'
+                      ? 'Nothing snoozed'
+                      : split === 'all'
+                        ? 'Inbox Zero'
+                        : `All clear in ${SPLIT_TITLE[split]}`}
             </div>
             <div style={{ font: 'var(--Body2)', color: 'var(--text-tertiary)', maxWidth: 320 }}>
               {searchQuery
@@ -825,10 +848,13 @@ export const InboxView: React.FC<Props> = ({
                 const isSelected = t.id === selectedThreadId;
                 const isFocused = !selectedThreadId && t.id === focusedThreadId;
                 const isChecked = checkedIds.has(t.id);
+                const threadAccount = accountMap.get(t.accountId);
+                const rowSelfEmail = (threadAccount?.email || accountEmail || '').toLowerCase();
                 const primarySender =
-                  t.participants.find((p) => p.email.toLowerCase() !== accountEmail.toLowerCase()) ||
+                  t.participants.find((p) => p.email.toLowerCase() !== rowSelfEmail) ||
                   t.participants[0];
-                const senderLabel = primarySender?.name || primarySender?.email || 'Unknown';
+                const rawName = primarySender?.name || primarySender?.email || 'Unknown';
+                const senderLabel = mode === 'sent' || split === 'sent' ? `To: ${rawName}` : rawName;
                 const preview = cleanInlinePreview(t);
 
                 return (
@@ -1027,9 +1053,43 @@ export const InboxView: React.FC<Props> = ({
                         )}
                       </div>
 
-                      {/* Only high-utility inline chips: 2FA copy button & user custom labels */}
-                      {(t.otpCode || t.labels.length > 0 || t.snoozedUntil) && (
+                      {/* High-utility inline chips: mailbox badge (All Inboxes), 2FA copy button & user custom labels */}
+                      {(showAccountBadges && threadAccount || t.otpCode || t.labels.length > 0 || t.snoozedUntil) && (
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                          {showAccountBadges && threadAccount && (
+                            <span
+                              title={`Mailbox: ${threadAccount.name ? `${threadAccount.name} (${threadAccount.email})` : threadAccount.email}`}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                height: 19,
+                                padding: '0 6px',
+                                borderRadius: 'var(--radius-6)',
+                                border: '1px solid var(--border-subtle)',
+                                background: 'var(--fill-bg)',
+                                fontSize: 11,
+                                fontWeight: 500,
+                                color: 'var(--text-secondary)',
+                                whiteSpace: 'nowrap',
+                                maxWidth: 112,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 99,
+                                  background: getAccountColor(threadAccount.id, accounts),
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {getShortAccountLabel(threadAccount)}
+                              </span>
+                            </span>
+                          )}
+
                           {t.otpCode && (
                             <button
                               type="button"

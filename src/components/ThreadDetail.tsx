@@ -40,11 +40,13 @@ import type {
   AttachmentDiffReport,
   CommitmentItem,
   ContractRedFlagReport,
+  MailAccount,
   MailAttachment,
   MailMessage,
   MailThread,
   ThreadLabel,
 } from '../types';
+import { getAccountColor, getShortAccountLabel } from '../utils/accountIdentity';
 import { ComposerPanel, type ComposerMode } from './ComposerPanel';
 import { EmailBody } from './EmailBody';
 import { MarkdownText, renderInlineMarkdown, stripMarkdown } from './MarkdownText';
@@ -52,6 +54,7 @@ import { MarkdownText, renderInlineMarkdown, stripMarkdown } from './MarkdownTex
 interface Props {
   thread: MailThread | null;
   messages: MailMessage[];
+  accounts?: MailAccount[];
   accountEmail: string;
   internalDomains: string[];
   undoSendSeconds: number;
@@ -124,6 +127,7 @@ function getSnoozeOptions(): Array<{ label: string; iso: string }> {
 export const ThreadDetail: React.FC<Props> = ({
   thread,
   messages,
+  accounts = [],
   accountEmail,
   internalDomains,
   undoSendSeconds,
@@ -313,9 +317,12 @@ export const ThreadDetail: React.FC<Props> = ({
     );
   }
 
+  const threadAccount = accounts.find((a) => a.id === thread.accountId) || null;
+  const effectiveAccountEmail = threadAccount?.email || accountEmail;
+
   const primarySender =
     [...messages].reverse().find((m) => !m.isFromMe)?.fromEmail ||
-    thread.participants.find((p) => p.email.toLowerCase() !== accountEmail.toLowerCase())?.email ||
+    thread.participants.find((p) => p.email.toLowerCase() !== effectiveAccountEmail.toLowerCase())?.email ||
     '';
 
   const unsubUrl = [...messages].reverse().find((m) => m.listUnsubscribe)?.listUnsubscribe || null;
@@ -985,8 +992,42 @@ export const ThreadDetail: React.FC<Props> = ({
               {thread.subject || '(No subject)'}
             </h1>
 
-            {(thread.otpCode || thread.labels.length > 0 || thread.snoozedUntil) && (
+            {((threadAccount && accounts.length > 1) || thread.otpCode || thread.labels.length > 0 || thread.snoozedUntil) && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {threadAccount && accounts.length > 1 && (
+                  <span
+                    title={`Received in mailbox: ${threadAccount.email}`}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      height: 22,
+                      padding: '0 8px',
+                      borderRadius: 'var(--radius-6)',
+                      border: '1px solid var(--border-subtle)',
+                      background: 'var(--fill-bg)',
+                      fontSize: 11.5,
+                      fontWeight: 500,
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 6.5,
+                        height: 6.5,
+                        borderRadius: 99,
+                        background: getAccountColor(threadAccount.id, accounts),
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span style={{ color: 'var(--text-primary)', fontWeight: 560 }}>
+                      {getShortAccountLabel(threadAccount)}
+                    </span>
+                    <span style={{ color: 'var(--text-tertiary)' }}>·</span>
+                    <span style={{ color: 'var(--text-tertiary)' }}>{threadAccount.email}</span>
+                  </span>
+                )}
+
                 {thread.otpCode && (
                   <button
                     type="button"
@@ -1614,7 +1655,7 @@ export const ThreadDetail: React.FC<Props> = ({
                       {(m.fromName || m.fromEmail).slice(0, 1).toUpperCase()}
                     </div>
                     <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
                         <span
                           style={{
                             font: 'var(--Title2-Emphasized)',
@@ -1626,20 +1667,61 @@ export const ThreadDetail: React.FC<Props> = ({
                         >
                           {m.fromName || m.fromEmail}
                         </span>
+                        {m.fromEmail && m.fromEmail.toLowerCase() !== (m.fromName || '').toLowerCase() && (
+                          <span
+                            style={{
+                              font: 'var(--Label-regular)',
+                              color: 'var(--text-tertiary)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            &lt;{m.fromEmail}&gt;
+                          </span>
+                        )}
                         {m.isFromMe && <span className="pill pill-neutral">You</span>}
                       </div>
                       <div
                         style={{
                           font: 'var(--Label-regular)',
-                          color: 'var(--text-tertiary)',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
+                          color: 'var(--text-secondary)',
+                          lineHeight: '17px',
+                          marginTop: 2,
+                          wordBreak: 'break-word',
                         }}
                       >
-                        {m.fromEmail} → {m.to.map((r) => r.name || r.email).join(', ')}
-                        {m.cc.length > 0 ? ` · CC: ${m.cc.map((r) => r.name || r.email).join(', ')}` : ''}
+                        <span style={{ color: 'var(--text-tertiary)' }}>To: </span>
+                        {m.to.length > 0
+                          ? m.to
+                              .map((r) =>
+                                r.name && r.name.toLowerCase() !== r.email.toLowerCase()
+                                  ? `${r.name} <${r.email}>`
+                                  : r.email || r.name
+                              )
+                              .join(', ')
+                          : effectiveAccountEmail || '—'}
                       </div>
+                      {m.cc.length > 0 && (
+                        <div
+                          style={{
+                            font: 'var(--Label-regular)',
+                            color: 'var(--text-tertiary)',
+                            lineHeight: '16px',
+                            marginTop: 1,
+                            wordBreak: 'break-word',
+                          }}
+                        >
+                          <span>CC: </span>
+                          {m.cc
+                            .map((r) =>
+                              r.name && r.name.toLowerCase() !== r.email.toLowerCase()
+                                ? `${r.name} <${r.email}>`
+                                : r.email || r.name
+                            )
+                            .join(', ')}
+                        </div>
+                      )}
                     </div>
                   </div>
                   <span
@@ -1977,7 +2059,7 @@ export const ThreadDetail: React.FC<Props> = ({
           <ComposerPanel
             thread={thread}
             messages={messages}
-            accountEmail={accountEmail}
+            accountEmail={effectiveAccountEmail}
             internalDomains={internalDomains}
             undoSendSeconds={undoSendSeconds}
             initialMode={composerMode}

@@ -43,13 +43,14 @@ const EMPTY_COUNTS: ThreadCounts = {
   drafts: 0,
   starred: 0,
   untriaged: 0,
+  sent: 0,
   snoozed: 0,
   scheduled: 0,
   trash: 0,
   spam: 0,
 };
 
-const VALID_NAVS: NavSection[] = ['today', 'inbox', 'drafts', 'snoozed', 'scheduled', 'expenses', 'rules', 'settings'];
+const VALID_NAVS: NavSection[] = ['today', 'inbox', 'sent', 'drafts', 'snoozed', 'scheduled', 'expenses', 'rules', 'settings'];
 const VALID_SPLITS: InboxSplit[] = ['all', 'priority', 'waiting', 'fyi', 'digest', 'starred', 'sent', 'archived', 'trash', 'spam'];
 
 interface AppRoute {
@@ -86,7 +87,7 @@ function parseRouteHash(rawHash: string): AppRoute {
       }
       if (parts[2] === 't' && parts[3]) threadId = parts[3];
     }
-  } else if (nav === 'drafts' || nav === 'snoozed') {
+  } else if (nav === 'sent' || nav === 'drafts' || nav === 'snoozed') {
     if (parts[1] === 't' && parts[2]) threadId = parts[2];
   }
 
@@ -102,7 +103,7 @@ function buildRouteHash(route: AppRoute): string {
     const base = `#inbox/${route.split}`;
     return route.threadId ? `${base}/t/${encodeURIComponent(route.threadId)}` : base;
   }
-  if ((route.nav === 'drafts' || route.nav === 'snoozed') && route.threadId) {
+  if ((route.nav === 'sent' || route.nav === 'drafts' || route.nav === 'snoozed') && route.threadId) {
     return `#${route.nav}/t/${encodeURIComponent(route.threadId)}`;
   }
   return `#${route.nav}`;
@@ -320,7 +321,13 @@ export function App() {
   }, [loadAccounts, loadRules, pushToast]);
 
   const currentViewParam =
-    activeNav === 'drafts' ? 'drafts' : activeNav === 'snoozed' ? 'snoozed' : inboxSplit;
+    activeNav === 'sent'
+      ? 'sent'
+      : activeNav === 'drafts'
+        ? 'drafts'
+        : activeNav === 'snoozed'
+          ? 'snoozed'
+          : inboxSplit;
 
   const makeViewKey = useCallback(
     (accId: string, view: string, q: string) =>
@@ -518,7 +525,10 @@ export function App() {
       nav: activeNav,
       split: inboxSplit,
       labelId: activeNav === 'inbox' ? activeLabelId : null,
-      threadId: activeNav === 'inbox' || activeNav === 'drafts' || activeNav === 'snoozed' ? selectedThreadId : null,
+      threadId:
+        activeNav === 'inbox' || activeNav === 'sent' || activeNav === 'drafts' || activeNav === 'snoozed'
+          ? selectedThreadId
+          : null,
     };
     const nextHash = buildRouteHash(route);
     if (nextHash === lastSyncedHashRef.current) return;
@@ -1347,7 +1357,10 @@ export function App() {
           target?.blur();
           return;
         }
-        if ((activeNav === 'inbox' || activeNav === 'drafts' || activeNav === 'snoozed') && selectedThreadId) {
+        if (
+          (activeNav === 'inbox' || activeNav === 'sent' || activeNav === 'drafts' || activeNav === 'snoozed') &&
+          selectedThreadId
+        ) {
           e.preventDefault();
           closeThreadDetail();
           return;
@@ -1424,7 +1437,10 @@ export function App() {
         return;
       }
 
-      if ((activeNav === 'inbox' || activeNav === 'drafts' || activeNav === 'snoozed') && threads.length > 0) {
+      if (
+        (activeNav === 'inbox' || activeNav === 'sent' || activeNav === 'drafts' || activeNav === 'snoozed') &&
+        threads.length > 0
+      ) {
         if (selectedThreadId) {
           // Stage 2: Focused Reader navigation & instant triage
           const idx = threads.findIndex((t) => t.id === selectedThreadId);
@@ -1790,7 +1806,7 @@ export function App() {
         activeNav={activeNav}
         onSelectNav={(nav) => {
           setActiveNav(nav);
-          if (nav === 'inbox' || nav === 'drafts' || nav === 'snoozed') {
+          if (nav === 'inbox' || nav === 'sent' || nav === 'drafts' || nav === 'snoozed') {
             closeThreadDetail();
           }
         }}
@@ -1904,12 +1920,116 @@ export function App() {
             onMarkCommitmentDone={handleMarkCommitmentDone}
             onDismissCommitment={handleDismissCommitment}
             onNudgeCommitment={handleNudgeCommitment}
+            onDismissDate={(threadId) => {
+              setBriefing((prev) =>
+                prev
+                  ? { ...prev, upcomingDates: prev.upcomingDates.filter((d) => d.threadId !== threadId) }
+                  : prev
+              );
+              void api
+                .updateThread(threadId, { aiDates: [] })
+                .then(() => {
+                  invalidateCaches(threadId);
+                  pushToast('Dismissed from Today');
+                })
+                .catch(() => {
+                  if (activeAccountId) void loadBriefing(activeAccountId, true);
+                });
+            }}
+            onArchiveThread={(threadId) => {
+              setBriefing((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      attentionItems: prev.attentionItems.filter((a) => a.threadId !== threadId),
+                      waitingItems: prev.waitingItems.filter((w) => w.threadId !== threadId),
+                      upcomingDates: prev.upcomingDates.filter((d) => d.threadId !== threadId),
+                      counts: {
+                        ...prev.counts,
+                        priority: Math.max(0, prev.counts.priority - (prev.attentionItems.some((a) => a.threadId === threadId) ? 1 : 0)),
+                      },
+                    }
+                  : prev
+              );
+              void handleArchive(threadId).then(() => {
+                if (activeAccountId) void loadBriefing(activeAccountId, true);
+              });
+            }}
+            onDemoteThread={(threadId) => {
+              const wasPriority = Boolean(briefing?.attentionItems.some((a) => a.threadId === threadId));
+              setBriefing((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      attentionItems: prev.attentionItems.filter((a) => a.threadId !== threadId),
+                      waitingItems: prev.waitingItems.filter((w) => w.threadId !== threadId),
+                      counts: {
+                        ...prev.counts,
+                        priority: Math.max(0, prev.counts.priority - (wasPriority ? 1 : 0)),
+                      },
+                    }
+                  : prev
+              );
+              void api
+                .updateThread(threadId, { aiCategory: 'fyi', aiNeedsReply: false })
+                .then(() => {
+                  invalidateCaches(threadId);
+                  if (activeAccountId) {
+                    void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
+                    void loadBriefing(activeAccountId, true);
+                  }
+                  pushToast('Moved out of Today (to FYI)');
+                })
+                .catch(() => {
+                  if (activeAccountId) void loadBriefing(activeAccountId, true);
+                });
+            }}
+            onSpamThread={(threadId) => {
+              setBriefing((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      attentionItems: prev.attentionItems.filter((a) => a.threadId !== threadId),
+                      waitingItems: prev.waitingItems.filter((w) => w.threadId !== threadId),
+                      upcomingDates: prev.upcomingDates.filter((d) => d.threadId !== threadId),
+                      counts: {
+                        ...prev.counts,
+                        priority: Math.max(0, prev.counts.priority - (prev.attentionItems.some((a) => a.threadId === threadId) ? 1 : 0)),
+                      },
+                    }
+                  : prev
+              );
+              void handleSpam(threadId).then(() => {
+                if (activeAccountId) void loadBriefing(activeAccountId, true);
+              });
+            }}
+            onTrashThread={(threadId) => {
+              setBriefing((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      attentionItems: prev.attentionItems.filter((a) => a.threadId !== threadId),
+                      waitingItems: prev.waitingItems.filter((w) => w.threadId !== threadId),
+                      upcomingDates: prev.upcomingDates.filter((d) => d.threadId !== threadId),
+                      counts: {
+                        ...prev.counts,
+                        priority: Math.max(0, prev.counts.priority - (prev.attentionItems.some((a) => a.threadId === threadId) ? 1 : 0)),
+                      },
+                    }
+                  : prev
+              );
+              void handleTrash(threadId).then(() => {
+                if (activeAccountId) void loadBriefing(activeAccountId, true);
+              });
+            }}
           />
         )}
 
-        {(activeNav === 'inbox' || activeNav === 'drafts' || activeNav === 'snoozed') && (
+        {(activeNav === 'inbox' || activeNav === 'sent' || activeNav === 'drafts' || activeNav === 'snoozed') && (
           <InboxView
             mode={activeNav}
+            accounts={accounts}
+            isAllAccounts={activeAccountId === 'all'}
             split={inboxSplit}
             onSelectSplit={(s) => {
               setInboxSplit(s);
@@ -2057,7 +2177,7 @@ export function App() {
         onSelectNav={(nav) => {
           setActiveLabelId(null);
           setActiveNav(nav);
-          if (nav === 'inbox' || nav === 'drafts' || nav === 'snoozed') {
+          if (nav === 'inbox' || nav === 'sent' || nav === 'drafts' || nav === 'snoozed') {
             closeThreadDetail();
           }
         }}
