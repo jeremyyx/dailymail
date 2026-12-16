@@ -731,7 +731,7 @@ async function syncOutlookOAuthAccount(
   ).all(account.id, threadPrefix.length, threadPrefix) as Array<{ id: string }>;
   const recentThreadIds = new Set(items.map(threadIdForMessage));
   const unseenThreadIds = new Set(cachedThreads.map(({ id }) => id).filter((id) => !recentThreadIds.has(id)));
-  const excludedFoldersByThread = new Map<string, OutlookExcludedFolder>();
+  const foldersByThread = new Map<string, OutlookExcludedFolder | null>();
   if (unseenThreadIds.size > 0) {
     // A conversation absent from the import window may still have mail in another folder.
     for await (const page of outlookMessagePages<OutlookMessageLocation>(
@@ -743,8 +743,8 @@ async function syncOutlookOAuthAccount(
         if (!unseenThreadIds.has(threadId)) continue;
         if (!folder) {
           unseenThreadIds.delete(threadId);
-        } else if (folder === 'archive' || !excludedFoldersByThread.has(threadId)) {
-          excludedFoldersByThread.set(threadId, folder);
+        } else if (folder === 'archive' || !foldersByThread.has(threadId)) {
+          foldersByThread.set(threadId, folder);
         }
       }
       if (unseenThreadIds.size === 0) break;
@@ -906,16 +906,15 @@ async function syncOutlookOAuthAccount(
     syncedCount++;
   }
 
-  const foldersByThread = new Map(cachedThreads.map(({ id }) => [
-    id,
-    // A conversation absent from the fully scanned mailbox has been removed from Outlook.
-    unseenThreadIds.has(id) ? excludedFoldersByThread.get(id) ?? 'deleteditems' : null,
-  ] as const));
+  for (const { id } of cachedThreads) {
+    if (!unseenThreadIds.has(id)) foldersByThread.set(id, null);
+  }
   reconcileOutlookFolders(account.id, foldersByThread);
   return { syncedCount, newThreads: Array.from(newThreadIds) };
 }
 
 function reconcileOutlookFolders(accountId: string, foldersByThread: Map<string, OutlookExcludedFolder | null>): void {
+  if (foldersByThread.size === 0) return;
   const read = db.prepare('SELECT is_archived, is_trashed, outlook_sync_applied_flag FROM threads WHERE id = ?');
   const update = db.prepare('UPDATE threads SET is_archived = ?, is_trashed = ?, outlook_sync_applied_flag = ? WHERE id = ?');
   db.exec('BEGIN');

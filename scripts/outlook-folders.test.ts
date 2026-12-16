@@ -33,6 +33,7 @@ test('Outlook sync keeps ordinary folders and excludes Archive and Deleted Items
   let folder = 'project-id';
   let onBodyPage = true;
   let secondPageFails = false;
+  let absentFromMailbox = false;
   let archiveMissing = false;
   let nextLink = messagesUrl + '?$skiptoken=metadata2';
   const fetchGraph = t.mock.method(globalThis, 'fetch', async (input: string | URL) => {
@@ -60,6 +61,7 @@ test('Outlook sync keeps ordinary folders and excludes Archive and Deleted Items
       return Response.json({ value: [], '@odata.nextLink': nextLink });
     }
     if (secondPageFails) return new Response('Unavailable', { status: 503 });
+    if (absentFromMailbox) return Response.json({ value: [] });
     return Response.json({ value: [{ id: message.id, conversationId: message.conversationId, parentFolderId: folder }] });
   });
 
@@ -90,6 +92,11 @@ test('Outlook sync keeps ordinary folders and excludes Archive and Deleted Items
   assert.deepEqual(flags(), [0, 0]);
 
   nextLink = messagesUrl + '?$skiptoken=metadata2';
+  absentFromMailbox = true;
+  await syncMailAccount('mailbox');
+  assert.deepEqual(flags(), [0, 0]);
+  absentFromMailbox = false;
+
   assert.equal((await syncMailAccount('mailbox')).syncedCount, 0);
   assert.deepEqual(flags(), [1, 0]);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM messages').get()?.count, 1);
