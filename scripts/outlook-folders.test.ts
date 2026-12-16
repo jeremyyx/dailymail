@@ -13,7 +13,7 @@ test('Direct Outlook OAuth folder sync', async (t) => {
     rmSync(dataDir, { recursive: true, force: true });
   });
   const { encryptSecret } = await import('../server/crypto.ts');
-  const { syncMailAccount, syncOutlookFolderAction } = await import('../server/mailService.ts');
+  const { syncMailAccount, syncOutlookThreadAction } = await import('../server/mailService.ts');
   const now = new Date().toISOString();
   db.prepare(`
     INSERT INTO accounts (id, name, email, provider, auth_type, encrypted_secret, created_at, two_way_sync)
@@ -25,6 +25,9 @@ test('Direct Outlook OAuth folder sync', async (t) => {
     internetMessageId: '<original@example.com>',
     conversationId: 'conversation-1',
     parentFolderId: 'project-id',
+    isDraft: false,
+    isRead: true,
+    flag: { flagStatus: 'notFlagged' },
     subject: 'Example',
     body: { contentType: 'text', content: 'Complete message body from a project folder.' },
     from: { emailAddress: { address: 'sender@example.com' } },
@@ -34,6 +37,9 @@ test('Direct Outlook OAuth folder sync', async (t) => {
   let recent = true;
   let changed = true;
   let mixed = false;
+  let siblingDraft = false;
+  let siblingFolder = 'project-id';
+  const patches: unknown[] = [];
   let archiveMissing = false;
   let failedPage = false;
   let invalidLink = false;
@@ -49,6 +55,11 @@ test('Direct Outlook OAuth folder sync', async (t) => {
       if (archiveMissing && folder === 'archive') return new Response(null, { status: 404 });
       return Response.json({ id: folder + '-id' });
     }
+    if (options.method === 'PATCH') {
+      assert.equal(url.href, messagesUrl + '/immutable-id');
+      patches.push(JSON.parse(String(options.body)));
+      return new Response(null, { status: moveFails ? 403 : 200 });
+    }
     if (options.method === 'POST') {
       assert.equal(url.href, messagesUrl + '/immutable-id/move');
       moves.push(JSON.parse(String(options.body)).destinationId);
@@ -63,6 +74,8 @@ test('Direct Outlook OAuth folder sync', async (t) => {
     }
     queries.push(query);
     if (url.searchParams.has('$orderby')) {
+      assert.ok(query.includes('isDraft eq false'));
+      assert.ok(!query.includes('sentitems-id'));
       for (const name of ['archive', 'deleteditems', 'junkemail']) {
         if (archiveMissing && name === 'archive') continue;
         assert.ok(query.includes(`parentFolderId ne '${name}-id'`));
@@ -70,7 +83,10 @@ test('Direct Outlook OAuth folder sync', async (t) => {
       return Response.json({ value: recent ? [message] : [] });
     }
     if (query.startsWith('conversationId')) {
-      const sibling = { ...message, id: 'sibling', internetMessageId: '<sibling>', parentFolderId: 'project-id' };
+      const sibling = {
+        ...message, id: 'sibling', internetMessageId: '<sibling>', parentFolderId: siblingFolder,
+        isRead: false, flag: { flagStatus: 'flagged' }, isDraft: siblingDraft,
+      };
       return Response.json({ value: mixed ? [message, sibling] : [message] });
     }
     assert.match(query, /^(lastModifiedDateTime|receivedDateTime) ge /);
@@ -92,6 +108,9 @@ test('Direct Outlook OAuth folder sync', async (t) => {
       assert.equal((await sync()).syncedCount, 0);
     }
     message.parentFolderId = 'project-id';
+    message.isDraft = true;
+    assert.equal((await sync()).syncedCount, 0);
+    message.isDraft = false;
     assert.equal((await sync()).syncedCount, 1);
     assert.deepEqual(flags(), [0, 0, 0]);
     assert.equal(db.prepare('SELECT body_text FROM messages').get()?.body_text, message.body.content);
@@ -161,17 +180,65 @@ test('Direct Outlook OAuth folder sync', async (t) => {
     assert.deepEqual(flags(), [1, 0, 0]);
   });
 
+  const status = () => {
+    const row = db.prepare('SELECT is_unread, is_starred, is_sent_only FROM threads WHERE id = ?').get(threadId);
+    return [row?.is_unread, row?.is_starred, row?.is_sent_only];
+  };
+  await t.test('refreshes read and follow-up changes on cached messages outside the import window', async () => {
+    db.prepare('UPDATE threads SET is_archived = 0').run();
+    message.isRead = false;
+    message.flag.flagStatus = 'flagged';
+    assert.equal((await sync()).syncedCount, 0);
+    assert.deepEqual(status(), [1, 1, 0]);
+    message.isRead = true;
+    message.flag.flagStatus = 'complete';
+    await sync();
+    assert.deepEqual(status(), [0, 0, 0]);
+  });
+
+  await t.test('sent-only clears on an incoming reply and drafts do not affect conversation flags', async () => {
+    message.parentFolderId = 'sentitems-id';
+    mixed = true;
+    siblingDraft = true;
+    await sync();
+    assert.deepEqual(status(), [0, 0, 1]);
+    siblingDraft = false;
+    siblingFolder = 'deleteditems-id';
+    await sync();
+    assert.deepEqual(flags(), [0, 0, 0]);
+    assert.deepEqual(status(), [0, 0, 1]);
+    siblingFolder = 'project-id';
+    await sync();
+    assert.deepEqual(status(), [1, 1, 0]);
+    mixed = false;
+    message.parentFolderId = 'project-id';
+    await sync();
+    assert.deepEqual(status(), [0, 0, 0]);
+  });
+
+  await t.test('pushes read and star changes with two-way sync enabled', async () => {
+    await syncOutlookThreadAction(threadId, { read: true, starred: false });
+    await syncOutlookThreadAction(threadId, { read: false, starred: true });
+    assert.deepEqual(patches, [
+      { isRead: true, flag: { flagStatus: 'notFlagged' } },
+      { isRead: false, flag: { flagStatus: 'flagged' } },
+    ]);
+    moveFails = true;
+    await assert.rejects(syncOutlookThreadAction(threadId, { starred: true }), /403/);
+    moveFails = false;
+  });
+
   await t.test('two-way moves and Undo target the immutable ID and surface failures', async () => {
     for (const key of ['trashed', 'archived', 'spam']) {
-      await Promise.all([true, false].map(value => syncOutlookFolderAction(threadId, { [key]: value })));
+      await Promise.all([true, false].map(value => syncOutlookThreadAction(threadId, { [key]: value })));
     }
     assert.deepEqual(moves, ['deleteditems', 'inbox', 'archive', 'inbox', 'junkemail', 'inbox']);
     moveFails = true;
-    await assert.rejects(syncOutlookFolderAction(threadId, { trashed: true }), /403/);
+    await assert.rejects(syncOutlookThreadAction(threadId, { trashed: true }), /403/);
     db.prepare('UPDATE accounts SET two_way_sync = 0').run();
-    assert.equal(await syncOutlookFolderAction(threadId, { trashed: true }), false);
+    assert.equal(await syncOutlookThreadAction(threadId, { trashed: true }), false);
     db.prepare("UPDATE accounts SET two_way_sync = 1, provider = 'gmail'").run();
-    assert.equal(await syncOutlookFolderAction(threadId, { trashed: true }), false);
+    assert.equal(await syncOutlookThreadAction(threadId, { trashed: true }), false);
     assert.equal(moves.length, 7);
   });
 });

@@ -61,7 +61,7 @@ import {
   sendEmailMessage,
   syncMailAccount,
   syncThreadFlagToServerIfEnabled,
-  syncOutlookFolderAction,
+  syncOutlookThreadAction,
   testImapSmtpConnection,
 } from './mailService.ts';
 import {
@@ -913,6 +913,10 @@ app.get('/api/threads', (req, res) => {
   const isAllAccounts = accountId === 'all';
   const accWhere = isAllAccounts ? '1=1' : 'account_id = ?';
   const accArgs = isAllAccounts ? [] : [accountId];
+  const activeClause = `${accWhere} AND is_trashed = 0 AND is_spam = 0 AND is_archived = 0 AND snoozed_until IS NULL
+    AND (is_sent_only = 0 OR account_id NOT IN (
+      SELECT id FROM accounts WHERE provider = 'outlook' AND auth_type = 'oauth2'
+    ))`;
 
   // Parse search operators like from:sarah has:attachment is:unread is:starred
   let searchText = rawQ;
@@ -1020,7 +1024,6 @@ app.get('/api/threads', (req, res) => {
     });
     rows.sort((a, b) => b.last_message_at.localeCompare(a.last_message_at));
   } else {
-    const activeClause = `${accWhere} AND is_trashed = 0 AND is_spam = 0 AND is_archived = 0 AND snoozed_until IS NULL`;
     if (view === 'trash') {
       rows = db
         .prepare(`SELECT * FROM threads WHERE ${accWhere} AND is_trashed = 1 ORDER BY last_message_at DESC`)
@@ -1070,7 +1073,7 @@ app.get('/api/threads', (req, res) => {
     .prepare(
       `SELECT ai_category, is_unread, is_starred, ai_draft, ai_triaged
        FROM threads
-       WHERE ${accWhere} AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL`
+       WHERE ${activeClause}`
     )
     .all(...accArgs) as Array<{
     ai_category: string;
@@ -1178,12 +1181,12 @@ app.patch('/api/threads/:id', async (req, res) => {
     trashed: isTrashed,
     spam: isSpam,
   };
-  let movedInOutlook = false;
-  if (isArchived !== undefined || isTrashed !== undefined || isSpam !== undefined) {
+  let syncedInOutlook = false;
+  if (Object.values(flags).some(value => value !== undefined)) {
     try {
-      movedInOutlook = await syncOutlookFolderAction(thread.id, flags);
+      syncedInOutlook = await syncOutlookThreadAction(thread.id, flags);
     } catch {
-      res.status(502).json({ error: 'Outlook could not move the conversation. Please sync and try again.' });
+      res.status(502).json({ error: 'Outlook could not update the conversation. Please sync and try again.' });
       return;
     }
   }
@@ -1236,7 +1239,7 @@ app.patch('/api/threads/:id', async (req, res) => {
     db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(thread.account_id);
   }
 
-  if (!movedInOutlook && (isUnread !== undefined || isStarred !== undefined || isArchived !== undefined || isTrashed !== undefined)) {
+  if (!syncedInOutlook && (isUnread !== undefined || isStarred !== undefined || isArchived !== undefined || isTrashed !== undefined)) {
     void syncThreadFlagToServerIfEnabled(thread.account_id, thread.id, flags);
   }
 
@@ -1348,7 +1351,7 @@ app.post('/api/threads/bulk-archive', async (req, res) => {
   const stmt = db.prepare('UPDATE threads SET is_archived = 1, is_unread = 0 WHERE id = ?');
   for (const tid of threadIds) {
     try {
-      await syncOutlookFolderAction(String(tid), { archived: true });
+      await syncOutlookThreadAction(String(tid), { archived: true });
     } catch {
       res.status(502).json({ error: 'Outlook could not archive all conversations. Please sync and try again.' });
       return;
@@ -1370,19 +1373,21 @@ app.post('/api/threads/bulk-action', async (req, res) => {
     return;
   }
 
-  const moves = new Map([
+  const outlookActions = new Map([
     ['archive', { archived: true }], ['unarchive', { archived: false }],
     ['trash', { trashed: true }], ['restore', { trashed: false }],
     ['spam', { spam: true }], ['notSpam', { spam: false }],
+    ['markRead', { read: true }], ['markUnread', { read: false }],
+    ['star', { starred: true }], ['unstar', { starred: false }],
   ]);
-  const move = moves.get(action);
+  const outlookAction = outlookActions.get(action);
   for (const rawId of threadIds) {
     const tid = String(rawId);
-    if (move) {
+    if (outlookAction) {
       try {
-        await syncOutlookFolderAction(tid, move);
+        await syncOutlookThreadAction(tid, outlookAction);
       } catch {
-        res.status(502).json({ error: 'Outlook could not move all conversations. Please sync and try again.' });
+        res.status(502).json({ error: 'Outlook could not update all conversations. Please sync and try again.' });
         return;
       }
     }
