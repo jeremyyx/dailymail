@@ -676,39 +676,47 @@ async function syncOutlookOAuthAccount(
   const limit = Math.max(10, Math.min(account.sync_limit || 50, 100));
   const sinceIso = new Date(Date.now() - days * 24 * 3600 * 1000).toISOString();
 
-  const inboxUrl = 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages';
-  const url =
-    `${inboxUrl}?` +
-    `$top=${limit}&$orderby=receivedDateTime desc&` +
-    `$filter=receivedDateTime ge ${sinceIso}&` +
-    `$select=id,conversationId,internetMessageId,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments`;
-
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  if (!res.ok) {
-    throw new Error(`Microsoft Graph error (${res.status}): ${await res.text()}`);
-  }
-
-  const data = (await res.json()) as {
-    value?: Array<{
-      id: string;
-      conversationId?: string;
-      internetMessageId?: string;
-      subject?: string;
-      bodyPreview?: string;
-      body?: { content?: string; contentType?: string };
-      from?: { emailAddress?: { name?: string; address?: string } };
-      toRecipients?: Array<{ emailAddress?: { name?: string; address?: string } }>;
-      ccRecipients?: Array<{ emailAddress?: { name?: string; address?: string } }>;
-      receivedDateTime?: string;
-      isRead?: boolean;
-      flag?: { flagStatus?: string };
-      hasAttachments?: boolean;
-    }>;
+  const messagesUrl = 'https://graph.microsoft.com/v1.0/me/messages';
+  const excludedFolderIds = new Set(await Promise.all(
+    ['archive', 'deleteditems'].map(async (folder) => {
+      const url = new URL(`https://graph.microsoft.com/v1.0/me/mailFolders/${folder}?$select=id`);
+      const response = await fetchOutlookSyncPage(url, accessToken);
+      if (response.status === 404 && folder === 'archive') return undefined;
+      const data = await readOutlookSyncResponse<{ id: string }>(response);
+      if (!data.id) throw new Error(`Microsoft Graph did not return the ${folder} folder ID.`);
+      return data.id;
+    }),
+  ));
+  const canImport = (message: OutlookMessageLocation) => {
+    if (!message.parentFolderId) throw new Error('Microsoft Graph did not return the message folder ID.');
+    return !excludedFolderIds.has(message.parentFolderId);
   };
 
-  const items = (data.value || []).reverse();
+  const url =
+    `${messagesUrl}?` +
+    `$top=${limit}&$orderby=receivedDateTime desc&` +
+    `$filter=receivedDateTime ge ${sinceIso}&` +
+    `$select=id,conversationId,parentFolderId,internetMessageId,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments`;
+
+  type OutlookMessage = OutlookMessageLocation & {
+    internetMessageId?: string;
+    subject?: string;
+    bodyPreview?: string;
+    body?: { content?: string; contentType?: string };
+    from?: { emailAddress?: { name?: string; address?: string } };
+    toRecipients?: Array<{ emailAddress?: { name?: string; address?: string } }>;
+    ccRecipients?: Array<{ emailAddress?: { name?: string; address?: string } }>;
+    receivedDateTime?: string;
+    isRead?: boolean;
+    flag?: { flagStatus?: string };
+    hasAttachments?: boolean;
+  };
+  const items: OutlookMessage[] = [];
+  for await (const page of outlookMessagePages<OutlookMessage>(url, accessToken)) {
+    items.push(...page.filter(canImport).slice(0, limit - items.length));
+    if (items.length === limit) break;
+  }
+  items.reverse();
   const newThreadIds = new Set<string>();
   let syncedCount = 0;
 
@@ -716,15 +724,21 @@ async function syncOutlookOAuthAccount(
   const threadIdForMessage = (message: { id: string; conversationId?: string }) =>
     threadPrefix + crypto.createHash('sha1').update(message.conversationId || message.id).digest('hex').slice(0, 16);
   const cachedThreads = db.prepare(
-    'SELECT id, outlook_outside_inbox FROM threads WHERE account_id = ? AND substr(id, 1, ?) = ?'
-  ).all(account.id, threadPrefix.length, threadPrefix) as Array<{ id: string; outlook_outside_inbox: number }>;
+    'SELECT id, outlook_excluded FROM threads WHERE account_id = ? AND substr(id, 1, ?) = ?'
+  ).all(account.id, threadPrefix.length, threadPrefix) as Array<{ id: string; outlook_excluded: number }>;
   const recentThreadIds = new Set(items.map(threadIdForMessage));
-  const outsideInboxIds = await findOutlookThreadsOutsideInbox({
-    inboxUrl,
-    accessToken,
-    unseenThreadIds: new Set(cachedThreads.map(({ id }) => id).filter((id) => !recentThreadIds.has(id))),
-    threadIdForMessage,
-  });
+  const unseenThreadIds = new Set(cachedThreads.map(({ id }) => id).filter((id) => !recentThreadIds.has(id)));
+  if (unseenThreadIds.size > 0) {
+    // A conversation absent from the import window may still have mail in another folder.
+    for await (const page of outlookMessagePages<OutlookMessageLocation>(
+      `${messagesUrl}?$select=id,conversationId,parentFolderId&$top=500`, accessToken,
+    )) {
+      for (const message of page.filter(canImport)) {
+        unseenThreadIds.delete(threadIdForMessage(message));
+      }
+      if (unseenThreadIds.size === 0) break;
+    }
+  }
 
   for (const m of items) {
     const localMsgId = `ms-msg-${m.id}`;
@@ -882,17 +896,17 @@ async function syncOutlookOAuthAccount(
   }
 
   const result = { syncedCount, newThreads: Array.from(newThreadIds) };
-  const inboxChanges = cachedThreads.flatMap((thread) => {
-    const outsideInbox = outsideInboxIds.has(thread.id) ? 1 : 0;
-    return thread.outlook_outside_inbox === outsideInbox ? [] : [{ id: thread.id, outsideInbox }];
+  const visibilityChanges = cachedThreads.flatMap((thread) => {
+    const excluded = unseenThreadIds.has(thread.id) ? 1 : 0;
+    return thread.outlook_excluded === excluded ? [] : [{ id: thread.id, excluded }];
   });
-  if (inboxChanges.length === 0) return result;
+  if (visibilityChanges.length === 0) return result;
 
-  const updateInboxState = db.prepare('UPDATE threads SET outlook_outside_inbox = ? WHERE id = ?');
+  const updateVisibility = db.prepare('UPDATE threads SET outlook_excluded = ? WHERE id = ?');
   db.exec('BEGIN');
   try {
-    for (const thread of inboxChanges) {
-      updateInboxState.run(thread.outsideInbox, thread.id);
+    for (const thread of visibilityChanges) {
+      updateVisibility.run(thread.excluded, thread.id);
     }
     db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(account.id);
     db.exec('COMMIT');
@@ -904,45 +918,38 @@ async function syncOutlookOAuthAccount(
   return result;
 }
 
-async function findOutlookThreadsOutsideInbox({
-  inboxUrl,
-  accessToken,
-  unseenThreadIds,
-  threadIdForMessage,
-}: {
-  inboxUrl: string;
-  accessToken: string;
-  unseenThreadIds: Set<string>;
-  threadIdForMessage: (message: { id: string; conversationId?: string }) => string;
-}): Promise<Set<string>> {
-  // The date window and import limit can leave cached Inbox conversations off the body page.
-  let nextPage = `${inboxUrl}?$select=id,conversationId&$top=500`;
-  const graphOrigin = new URL(inboxUrl).origin;
+type OutlookMessageLocation = { id: string; conversationId?: string; parentFolderId: string };
+
+async function fetchOutlookSyncPage(url: URL, accessToken: string): Promise<Response> {
+  return fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    redirect: 'error',
+    signal: AbortSignal.timeout(20_000),
+  });
+}
+
+async function readOutlookSyncResponse<T>(response: Response): Promise<T> {
+  if (!response.ok) {
+    throw new Error(`Microsoft Graph error (${response.status}): ${await response.text()}`);
+  }
+  return response.json() as Promise<T>;
+}
+
+async function* outlookMessagePages<T>(firstPage: string, accessToken: string): AsyncGenerator<T[]> {
+  const graphOrigin = new URL(firstPage).origin;
   const visitedPages = new Set<string>();
-  while (nextPage && unseenThreadIds.size > 0) {
+  let nextPage = firstPage;
+  while (nextPage) {
     const pageUrl = new URL(nextPage);
     if (pageUrl.origin !== graphOrigin || visitedPages.has(pageUrl.href)) {
-      throw new Error('Microsoft Graph returned an invalid Inbox pagination link.');
+      throw new Error('Microsoft Graph returned an invalid message pagination link.');
     }
     visitedPages.add(pageUrl.href);
-    const response = await fetch(pageUrl, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-      redirect: 'error',
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!response.ok) {
-      throw new Error(`Microsoft Graph Inbox error (${response.status}): ${await response.text()}`);
-    }
-    const page = (await response.json()) as {
-      value: Array<{ id: string; conversationId?: string }>;
-      '@odata.nextLink'?: string;
-    };
-    for (const message of page.value) {
-      unseenThreadIds.delete(threadIdForMessage(message));
-    }
+    const response = await fetchOutlookSyncPage(pageUrl, accessToken);
+    const page = await readOutlookSyncResponse<{ value: T[]; '@odata.nextLink'?: string }>(response);
+    yield page.value;
     nextPage = page['@odata.nextLink'] || '';
   }
-  return unseenThreadIds;
 }
 
 function parseCloudAddress(raw: string): { name: string; email: string } {

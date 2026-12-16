@@ -363,7 +363,8 @@ function ensureColumn(table: string, column: string, definition: string): void {
 
 ensureColumn('threads', 'is_trashed', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'is_spam', 'INTEGER NOT NULL DEFAULT 0');
-ensureColumn('threads', 'outlook_outside_inbox', 'INTEGER NOT NULL DEFAULT 0');
+// Keep Outlook folder visibility independent of local Archive and Trash actions.
+ensureColumn('threads', 'outlook_excluded', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'unsubscribed', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'remind_if_no_reply_at', 'TEXT');
 ensureColumn('threads', 'ai_suggested_event_json', 'TEXT');
