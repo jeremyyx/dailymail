@@ -11,7 +11,9 @@ import {
   Forward,
   Italic,
   List,
+  Maximize2,
   MessageSquareText,
+  Minimize2,
   Paperclip,
   PenLine,
   RefreshCw,
@@ -151,12 +153,16 @@ export const ComposerPanel: React.FC<Props> = ({
   const [generating, setGenerating] = useState(false);
   const [sending, setSending] = useState(false);
   const [draftSavedHint, setDraftSavedHint] = useState(false);
+  const [poppedOut, setPoppedOut] = useState(false);
+  const [manualHeight, setManualHeight] = useState<number | null>(null);
+  const [resizing, setResizing] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSavedDraftRef = useRef<string>(thread.aiDraft || '');
   const composerRef = useRef<HTMLDivElement>(null);
+  const resizeOriginRef = useRef<{ startY: number; startHeight: number; latestHeight: number } | null>(null);
 
   const myEmail = accountEmail.toLowerCase();
 
@@ -203,6 +209,8 @@ export const ComposerPanel: React.FC<Props> = ({
     setShorthand('');
     setMode('reply');
     setExpanded(Boolean(initialDraft));
+    setPoppedOut(false);
+    setManualHeight(null);
     setShowRecipients(false);
     setShowBcc(false);
     setBccList([]);
@@ -231,6 +239,86 @@ export const ComposerPanel: React.FC<Props> = ({
       }
     }
   }, [thread.aiDraft, mode]);
+
+  // Auto-grow reply textarea cleanly with content up to a fixed 260px ceiling
+  useEffect(() => {
+    if (!expanded || poppedOut || manualHeight !== null) return;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const next = Math.max(110, Math.min(el.scrollHeight, 260));
+    el.style.height = `${next}px`;
+  }, [draft, expanded, poppedOut, manualHeight]);
+
+  // Escape collapses expanded modal back to inline dock
+  useEffect(() => {
+    if (!poppedOut) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !snippetsOpen && !scheduleOpen && !inviteOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPoppedOut(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [poppedOut, snippetsOpen, scheduleOpen, inviteOpen]);
+
+  // Dragging the top edge of the bottom-docked composer upward tracks the pointer 1:1
+  // directly on the DOM (zero React re-renders per frame, pointer-captured so email iframes
+  // above the composer never swallow mousemove/mouseup events).
+  const handleTopEdgePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const el = textareaRef.current;
+    if (!el) return;
+
+    const currentH = el.getBoundingClientRect().height || 110;
+    resizeOriginRef.current = { startY: e.clientY, startHeight: currentH, latestHeight: currentH };
+    setResizing(true);
+    document.body.classList.add('is-resizing-composer');
+
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unavailable
+    }
+  };
+
+  const handleTopEdgePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const origin = resizeOriginRef.current;
+    const el = textareaRef.current;
+    if (!origin || !el) return;
+
+    const deltaY = origin.startY - e.clientY;
+    const maxH = Math.min(420, Math.max(220, window.innerHeight - 320));
+    const clamped = Math.round(Math.max(110, Math.min(maxH, origin.startHeight + deltaY)));
+    origin.latestHeight = clamped;
+    el.style.height = `${clamped}px`;
+  };
+
+  const finishTopEdgeResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    const origin = resizeOriginRef.current;
+    if (!origin) return;
+    resizeOriginRef.current = null;
+    document.body.classList.remove('is-resizing-composer');
+    setResizing(false);
+    setManualHeight(origin.latestHeight);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  // Cleanup body class if unmounted mid-drag
+  useEffect(() => {
+    return () => {
+      document.body.classList.remove('is-resizing-composer');
+    };
+  }, []);
 
   // Close popovers on outside click or Escape
   useEffect(() => {
@@ -761,13 +849,16 @@ export const ComposerPanel: React.FC<Props> = ({
     );
   }
 
-  return (
+  const cardNode = (
     <div
       ref={composerRef}
-      className="composer-card"
+      className={`composer-card${poppedOut ? ' composer-card-popout' : ''}`}
       style={{
         position: 'relative',
         borderColor: dragOver ? 'var(--border-focus)' : undefined,
+      }}
+      onClick={(e) => {
+        if (poppedOut) e.stopPropagation();
       }}
       onPaste={handlePaste}
       onDragOver={(e) => {
@@ -787,6 +878,23 @@ export const ComposerPanel: React.FC<Props> = ({
         }
       }}
     >
+      {/* Top drag-to-resize handle (drag upward to enlarge reply editor; double-click to reset) */}
+      {!poppedOut && (
+        <div
+          className={`composer-resize-handle${resizing ? ' active' : ''}`}
+          onPointerDown={handleTopEdgePointerDown}
+          onPointerMove={handleTopEdgePointerMove}
+          onPointerUp={finishTopEdgeResize}
+          onPointerCancel={finishTopEdgeResize}
+          onDoubleClick={() => setManualHeight(null)}
+          title="Drag up to enlarge reply box · Double-click to auto-fit"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize reply editor"
+        >
+          <span className="composer-resize-pill" />
+        </div>
+      )}
       {dragOver && (
         <div
           style={{
@@ -815,6 +923,8 @@ export const ComposerPanel: React.FC<Props> = ({
         style={{
           padding: '8px 14px',
           borderBottom: '1px solid var(--border-subtle)',
+          borderTopLeftRadius: 'var(--radius-12)',
+          borderTopRightRadius: 'var(--radius-12)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -873,7 +983,23 @@ export const ComposerPanel: React.FC<Props> = ({
             type="button"
             className="icon-btn"
             style={{ width: 26, height: 26 }}
-            onClick={() => setExpanded(false)}
+            onClick={() => {
+              setPoppedOut((v) => !v);
+              setTimeout(() => textareaRef.current?.focus(), 40);
+            }}
+            title={poppedOut ? 'Exit full editor (Esc)' : 'Expand reply editor'}
+            aria-label={poppedOut ? 'Exit full editor' : 'Expand reply editor'}
+          >
+            {poppedOut ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 26, height: 26 }}
+            onClick={() => {
+              setPoppedOut(false);
+              setExpanded(false);
+            }}
             title="Minimize reply box"
             aria-label="Minimize reply box"
           >
@@ -987,19 +1113,27 @@ export const ComposerPanel: React.FC<Props> = ({
       </form>
 
       {/* Main Editable Reply Body */}
-      <div style={{ padding: '8px 14px' }}>
+      <div
+        style={{
+          padding: '8px 14px',
+          ...(poppedOut ? { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' } : {}),
+        }}
+      >
         <textarea
           ref={textareaRef}
           className="textarea"
-          rows={4}
+          rows={5}
           style={{
             border: 'none',
             padding: 0,
             background: 'transparent',
-            minHeight: 86,
-            maxHeight: 220,
-            resize: 'vertical',
+            minHeight: poppedOut ? '100%' : 110,
+            height: poppedOut ? '100%' : manualHeight !== null ? `${manualHeight}px` : undefined,
+            maxHeight: poppedOut ? 'none' : 420,
+            flex: poppedOut ? 1 : undefined,
+            resize: 'none',
             boxShadow: 'none',
+            lineHeight: 1.55,
           }}
           placeholder="Write your reply… (Paste screenshots with ⌘V, drop files, ⌘Enter to send)"
           value={draft}
@@ -1502,4 +1636,14 @@ export const ComposerPanel: React.FC<Props> = ({
       </div>
     </div>
   );
+
+  if (poppedOut) {
+    return (
+      <div className="composer-popout-backdrop" onClick={() => setPoppedOut(false)}>
+        {cardNode}
+      </div>
+    );
+  }
+
+  return cardNode;
 };

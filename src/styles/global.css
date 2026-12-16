@@ -732,6 +732,62 @@ select:focus-visible,
   border-top-right-radius: var(--radius-12);
 }
 
+.composer-resize-handle {
+  position: absolute;
+  top: -8px;
+  left: 16px;
+  right: 16px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  touch-action: none;
+  z-index: 15;
+}
+body.is-resizing-composer,
+body.is-resizing-composer * {
+  cursor: ns-resize !important;
+  user-select: none !important;
+}
+body.is-resizing-composer iframe {
+  pointer-events: none !important;
+}
+.composer-resize-pill {
+  width: 36px;
+  height: 3.5px;
+  border-radius: var(--radius-full);
+  background: var(--border-default);
+  opacity: 0.65;
+  transition: width 140ms ease, background 140ms ease, opacity 140ms ease;
+}
+.composer-resize-handle:hover .composer-resize-pill,
+.composer-resize-handle.active .composer-resize-pill {
+  width: 52px;
+  opacity: 1;
+  background: var(--border-focus);
+}
+
+.composer-popout-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.composer-card-popout {
+  width: min(840px, 92vw);
+  height: min(680px, 82vh);
+  max-height: 680px;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.22);
+}
+
 /* Brand logo invert in dark mode */
 .tiiny-wordmark {
   height: 17px;
