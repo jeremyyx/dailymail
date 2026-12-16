@@ -65,7 +65,7 @@ test('Outlook sync keeps ordinary folders and excludes Archive and Deleted Items
 
   assert.equal((await syncMailAccount('mailbox')).syncedCount, 1);
   assert.equal(fetchGraph.mock.callCount(), 4);
-  const visibility = () => db.prepare('SELECT outlook_excluded FROM threads').get()?.outlook_excluded;
+  const visibility = () => db.prepare('SELECT is_outside_synced_outlook_folders FROM threads').get()?.is_outside_synced_outlook_folders;
   assert.equal(visibility(), 0);
   assert.equal(db.prepare('SELECT body_text FROM messages').get()?.body_text, message.body.content);
 

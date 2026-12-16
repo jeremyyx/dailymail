@@ -724,8 +724,8 @@ async function syncOutlookOAuthAccount(
   const threadIdForMessage = (message: { id: string; conversationId?: string }) =>
     threadPrefix + crypto.createHash('sha1').update(message.conversationId || message.id).digest('hex').slice(0, 16);
   const cachedThreads = db.prepare(
-    'SELECT id, outlook_excluded FROM threads WHERE account_id = ? AND substr(id, 1, ?) = ?'
-  ).all(account.id, threadPrefix.length, threadPrefix) as Array<{ id: string; outlook_excluded: number }>;
+    'SELECT id, is_outside_synced_outlook_folders FROM threads WHERE account_id = ? AND substr(id, 1, ?) = ?'
+  ).all(account.id, threadPrefix.length, threadPrefix) as Array<{ id: string; is_outside_synced_outlook_folders: number }>;
   const recentThreadIds = new Set(items.map(threadIdForMessage));
   const unseenThreadIds = new Set(cachedThreads.map(({ id }) => id).filter((id) => !recentThreadIds.has(id)));
   if (unseenThreadIds.size > 0) {
@@ -897,16 +897,18 @@ async function syncOutlookOAuthAccount(
 
   const result = { syncedCount, newThreads: Array.from(newThreadIds) };
   const visibilityChanges = cachedThreads.flatMap((thread) => {
-    const excluded = unseenThreadIds.has(thread.id) ? 1 : 0;
-    return thread.outlook_excluded === excluded ? [] : [{ id: thread.id, excluded }];
+    const isOutsideSyncedFolders = unseenThreadIds.has(thread.id) ? 1 : 0;
+    return thread.is_outside_synced_outlook_folders === isOutsideSyncedFolders
+      ? []
+      : [{ id: thread.id, isOutsideSyncedFolders }];
   });
   if (visibilityChanges.length === 0) return result;
 
-  const updateVisibility = db.prepare('UPDATE threads SET outlook_excluded = ? WHERE id = ?');
+  const updateVisibility = db.prepare('UPDATE threads SET is_outside_synced_outlook_folders = ? WHERE id = ?');
   db.exec('BEGIN');
   try {
     for (const thread of visibilityChanges) {
-      updateVisibility.run(thread.excluded, thread.id);
+      updateVisibility.run(thread.isOutsideSyncedFolders, thread.id);
     }
     db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(account.id);
     db.exec('COMMIT');

@@ -876,7 +876,7 @@ export function buildDailyBriefCard(
       .prepare(
         `SELECT * FROM threads
          WHERE account_id IN (${placeholders})
-           AND is_archived = 0 AND outlook_excluded = 0 AND is_trashed = 0 AND is_spam = 0
+           AND is_archived = 0 AND is_outside_synced_outlook_folders = 0 AND is_trashed = 0 AND is_spam = 0
            AND (snoozed_until IS NULL OR snoozed_until <= ?)
            AND (ai_category = 'priority' OR ai_needs_reply = 1)
          ORDER BY
@@ -890,7 +890,7 @@ export function buildDailyBriefCard(
       .prepare(
         `SELECT COUNT(*) as c FROM threads
          WHERE account_id IN (${placeholders})
-           AND is_archived = 0 AND outlook_excluded = 0 AND is_trashed = 0 AND is_spam = 0 AND is_unread = 1`
+           AND is_archived = 0 AND is_outside_synced_outlook_folders = 0 AND is_trashed = 0 AND is_spam = 0 AND is_unread = 1`
       )
       .get(...accountIds) as { c: number } | undefined;
 
