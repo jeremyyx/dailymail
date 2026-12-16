@@ -668,6 +668,8 @@ async function syncGmailOAuthAccount(
   return { syncedCount, newThreads: newThreadIds };
 }
 
+const outlookFoldersExcludedFromSync = ['archive', 'deleteditems'] as const;
+
 async function syncOutlookOAuthAccount(
   account: AccountRow,
   accessToken: string
@@ -678,7 +680,7 @@ async function syncOutlookOAuthAccount(
 
   const messagesUrl = 'https://graph.microsoft.com/v1.0/me/messages';
   const excludedFolderIds = new Set(await Promise.all(
-    ['archive', 'deleteditems'].map(async (folder) => {
+    outlookFoldersExcludedFromSync.map(async (folder) => {
       const url = new URL(`https://graph.microsoft.com/v1.0/me/mailFolders/${folder}?$select=id`);
       const response = await fetchOutlookSyncPage(url, accessToken);
       if (response.status === 404 && folder === 'archive') return undefined;

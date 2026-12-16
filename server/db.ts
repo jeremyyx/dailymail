@@ -363,8 +363,8 @@ function ensureColumn(table: string, column: string, definition: string): void {
 
 ensureColumn('threads', 'is_trashed', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'is_spam', 'INTEGER NOT NULL DEFAULT 0');
-// Set when no message in the Outlook conversation remains in a synced folder.
-// Keep the result separate from local Archive and Trash actions.
+// Set when no Outlook message remains outside the standard Archive and Deleted Items folders.
+// This also covers conversations that have been removed entirely from Outlook.
 ensureColumn('threads', 'is_outside_synced_outlook_folders', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'unsubscribed', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'remind_if_no_reply_at', 'TEXT');
