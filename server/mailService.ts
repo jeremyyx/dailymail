@@ -732,15 +732,16 @@ async function syncOutlookOAuthAccount(
   const newThreadIds = new Set<string>();
   let syncedCount = 0;
 
-  const changes = await readOutlookThreadChanges(account, accessToken, items, folderForMessage);
-
   const existingMessage = db.prepare(
-    'SELECT id FROM messages WHERE thread_id = ? AND (id = ? OR outlook_immutable_id = ?)'
+    'SELECT 1 FROM messages WHERE thread_id = ? AND (id = ? OR outlook_immutable_id = ?)'
   );
-  for (const m of items) {
+  const pending = items.filter(m => !existingMessage.get(outlookThreadId(account.id, m), `ms-msg-${m.id}`, m.id));
+  const changes = await readOutlookThreadChanges(account, accessToken, pending, folderForMessage);
+
+  for (const m of pending) {
     const localMsgId = `ms-msg-${m.id}`;
     const localThreadId = outlookThreadId(account.id, m);
-    rememberOutlookId(localThreadId, m);
+    // The metadata pass may have matched an older cache entry to this immutable ID.
     if (existingMessage.get(localThreadId, localMsgId, m.id)) continue;
 
     const subject = (m.subject || '(No subject)').trim();
@@ -856,14 +857,15 @@ async function syncOutlookOAuthAccount(
 
     db.prepare(`
       INSERT INTO messages (
-        id, thread_id, account_id, message_id_header,
+        id, thread_id, account_id, outlook_immutable_id, message_id_header,
         from_name, from_email, to_json, cc_json, subject, body_text, body_html,
         calendar_invite_json, sent_at, is_from_me, attachments_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       localMsgId,
       localThreadId,
       account.id,
+      m.id,
       m.internetMessageId || m.id,
       fromName,
       fromEmail,
@@ -902,16 +904,6 @@ function outlookThreadId(accountId: string, message: OutlookMessageLocation): st
   return `ms-${accountId}-${crypto.createHash('sha1').update(key).digest('hex').slice(0, 16)}`;
 }
 
-// Keep legacy primary keys intact for attachments and search while upgrading Graph IDs.
-function rememberOutlookId(threadId: string, message: OutlookMessageLocation): void {
-  if (!message.internetMessageId) return;
-  db.prepare(`
-    UPDATE messages SET outlook_immutable_id = ?
-    WHERE thread_id = ? AND message_id_header = ? AND outlook_immutable_id IS NULL
-      AND id LIKE 'ms-msg-%' AND id != ?
-  `).run(message.id, threadId, message.internetMessageId, `ms-msg-${message.id}`);
-}
-
 type OutlookThreadState = {
   folder: OutlookExcludedFolder | null;
   unread?: boolean;
@@ -927,6 +919,7 @@ async function readOutlookThreadChanges(
 ): Promise<Map<string, OutlookThreadState>> {
   const changes = new Map<string, OutlookThreadState>();
   const conversations = new Set<string>();
+  const legacyIds = new Map<string, Map<string, string | null>>();
   const metadata = (query: string) => outlookMessagePages<OutlookMessageLocation>(
     `https://graph.microsoft.com/v1.0/me/messages?$select=id,conversationId,parentFolderId,internetMessageId,isDraft,isRead,flag&$top=500&$filter=${encodeURIComponent(query)}`,
     accessToken,
@@ -937,7 +930,12 @@ async function readOutlookThreadChanges(
     if (m.isDraft) return;
     const id = outlookThreadId(account.id, m);
     const folder = folderForMessage(m);
-    rememberOutlookId(id, m);
+    if (m.internetMessageId) {
+      const headers = legacyIds.get(id) ?? new Map<string, string | null>();
+      const previous = headers.get(m.internetMessageId);
+      headers.set(m.internetMessageId, previous === undefined || previous === m.id ? m.id : null);
+      legacyIds.set(id, headers);
+    }
     const state = changes.get(id) ?? { folder: null };
     changes.set(id, state);
     if (folder && folder !== 'sentitems') {
@@ -954,10 +952,9 @@ async function readOutlookThreadChanges(
   }
 
   const cached = db.prepare('SELECT 1 FROM threads WHERE id = ? AND account_id = ?');
-  const knownMessage = db.prepare('SELECT 1 FROM messages WHERE thread_id = ? AND (id = ? OR outlook_immutable_id = ?)');
   for (const m of items) {
-    if (!m.conversationId) collect(m);
-    else if (!knownMessage.get(outlookThreadId(account.id, m), `ms-msg-${m.id}`, m.id)) conversations.add(m.conversationId);
+    if (m.conversationId) conversations.add(m.conversationId);
+    else collect(m);
   }
   let query: string | undefined;
   if (account.outlook_folder_sync_at) {
@@ -985,7 +982,23 @@ async function readOutlookThreadChanges(
       for (const m of page) collect(m);
     }
   }
+  upgradeOutlookMessageIds(legacyIds);
   return changes;
+}
+
+// Only migrate unambiguous matches after every page succeeds. Keep local IDs for attachments and search.
+function upgradeOutlookMessageIds(legacyIds: Map<string, Map<string, string | null>>): void {
+  if (!legacyIds.size) return;
+  const upgrade = db.prepare(`
+    UPDATE messages SET outlook_immutable_id = ?
+    WHERE thread_id = ? AND message_id_header = ? AND outlook_immutable_id IS NULL AND id LIKE 'ms-msg-%'
+    AND (SELECT COUNT(*) FROM messages WHERE thread_id = ? AND message_id_header = ? AND id LIKE 'ms-msg-%') = 1
+  `);
+  for (const [threadId, headers] of legacyIds) {
+    for (const [header, graphId] of headers) {
+      if (graphId) upgrade.run(graphId, threadId, header, threadId, header);
+    }
+  }
 }
 
 function reconcileOutlookThreads(accountId: string, changes: Map<string, OutlookThreadState>): void {

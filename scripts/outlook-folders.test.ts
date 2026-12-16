@@ -35,6 +35,7 @@ test('Direct Outlook OAuth folder sync', async (t) => {
   };
   const messagesUrl = 'https://graph.microsoft.com/v1.0/me/messages';
   let recent = true;
+  let copies: typeof message[] = [];
   let changed = true;
   let mixed = false;
   let siblingDraft = false;
@@ -43,6 +44,7 @@ test('Direct Outlook OAuth folder sync', async (t) => {
   let archiveMissing = false;
   let failedPage = false;
   let invalidLink = false;
+  let failConversationPage = false;
   let moveFails = false;
   const moves: string[] = [];
   const queries: string[] = [];
@@ -68,6 +70,7 @@ test('Direct Outlook OAuth folder sync', async (t) => {
     assert.equal(url.origin + url.pathname, messagesUrl);
     const query = url.searchParams.get('$filter') || '';
     const token = url.searchParams.get('$skiptoken');
+    if (token === 'conversation-2') return new Response('Unavailable', { status: 503 });
     if (token === 'more') {
       if (failedPage) return new Response('Unavailable', { status: 503 });
       return Response.json({ value: changed ? [message] : [] });
@@ -80,14 +83,17 @@ test('Direct Outlook OAuth folder sync', async (t) => {
         if (archiveMissing && name === 'archive') continue;
         assert.ok(query.includes(`parentFolderId ne '${name}-id'`));
       }
-      return Response.json({ value: recent ? [message] : [] });
+      return Response.json({ value: recent ? [message, ...copies] : [] });
     }
     if (query.startsWith('conversationId')) {
+      if (failConversationPage) {
+        return Response.json({ value: [message], '@odata.nextLink': messagesUrl + '?$skiptoken=conversation-2' });
+      }
       const sibling = {
         ...message, id: 'sibling', internetMessageId: '<sibling>', parentFolderId: siblingFolder,
         isRead: false, flag: { flagStatus: 'flagged' }, isDraft: siblingDraft,
       };
-      return Response.json({ value: mixed ? [message, sibling] : [message] });
+      return Response.json({ value: mixed ? [message, sibling] : [message, ...copies] });
     }
     assert.match(query, /^(lastModifiedDateTime|receivedDateTime) ge /);
     return Response.json({
@@ -118,10 +124,14 @@ test('Direct Outlook OAuth folder sync', async (t) => {
 
   const threadId = String(db.prepare('SELECT id FROM threads').get()?.id);
   await t.test('upgrades cached mutable IDs without reinserting a restored message', async () => {
-    db.prepare("UPDATE messages SET id = 'ms-msg-legacy'").run();
+    db.prepare("UPDATE messages SET id = 'ms-msg-legacy', outlook_immutable_id = NULL").run();
     db.prepare('UPDATE accounts SET outlook_folder_sync_at = NULL').run();
     recent = false;
     message.parentFolderId = 'deleteditems-id';
+    failConversationPage = true;
+    await assert.rejects(sync(), /Microsoft Graph error.*503/);
+    assert.equal(db.prepare('SELECT outlook_immutable_id FROM messages').get()?.outlook_immutable_id, null);
+    failConversationPage = false;
     await sync();
     assert.deepEqual(flags(), [0, 1, 0]);
     message.parentFolderId = 'inbox-id';
@@ -240,5 +250,19 @@ test('Direct Outlook OAuth folder sync', async (t) => {
     db.prepare("UPDATE accounts SET two_way_sync = 1, provider = 'gmail'").run();
     assert.equal(await syncOutlookThreadAction(threadId, { trashed: true }), false);
     assert.equal(moves.length, 7);
+    db.prepare("UPDATE accounts SET provider = 'outlook'").run();
+    moveFails = false;
+  });
+
+  await t.test('distinct Graph IDs survive a shared Internet Message-ID across syncs', async () => {
+    recent = true;
+    const copy = { ...message, id: 'copy-1', internetMessageId: '<copies@example.com>' };
+    copies = [copy];
+    assert.equal((await sync()).syncedCount, 1);
+    copies.push({ ...copy, id: 'copy-2' });
+    assert.equal((await sync()).syncedCount, 1);
+    assert.equal((await sync()).syncedCount, 0);
+    const rows = db.prepare('SELECT id FROM messages WHERE message_id_header = ? ORDER BY id').all(copy.internetMessageId);
+    assert.deepEqual(rows.map(row => row.id), ['ms-msg-copy-1', 'ms-msg-copy-2']);
   });
 });
