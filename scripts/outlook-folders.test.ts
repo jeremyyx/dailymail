@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-test('Outlook sync keeps ordinary folders and excludes Archive and Deleted Items', async (t) => {
-  const dataDir = mkdtempSync(path.join(tmpdir(), 'dailymail-outlook-folders-'));
+test('Direct Outlook OAuth folder sync', async (t) => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'dailymail-outlook-'));
   process.env.DATA_DIR = dataDir;
   const { db } = await import('../server/db.ts');
   t.after(() => {
@@ -13,7 +13,7 @@ test('Outlook sync keeps ordinary folders and excludes Archive and Deleted Items
     rmSync(dataDir, { recursive: true, force: true });
   });
   const { encryptSecret } = await import('../server/crypto.ts');
-  const { syncMailAccount, syncThreadFlagToServerIfEnabled } = await import('../server/mailService.ts');
+  const { syncMailAccount, syncOutlookFolderAction } = await import('../server/mailService.ts');
   const now = new Date().toISOString();
   db.prepare(`
     INSERT INTO accounts (id, name, email, provider, auth_type, encrypted_secret, created_at, two_way_sync)
@@ -21,115 +21,157 @@ test('Outlook sync keeps ordinary folders and excludes Archive and Deleted Items
   `).run(encryptSecret({ accessToken: 'test-token' }), now);
 
   const message = {
-    id: 'message-1',
+    id: 'immutable-id',
+    internetMessageId: '<original@example.com>',
     conversationId: 'conversation-1',
+    parentFolderId: 'project-id',
     subject: 'Example',
-    bodyPreview: 'Short preview',
     body: { contentType: 'text', content: 'Complete message body from a project folder.' },
     from: { emailAddress: { address: 'sender@example.com' } },
     receivedDateTime: now,
   };
   const messagesUrl = 'https://graph.microsoft.com/v1.0/me/messages';
-  let folder = 'project-id';
-  let onBodyPage = true;
-  let secondPageFails = false;
-  let absentFromMailbox = false;
+  let recent = true;
+  let changed = true;
+  let mixed = false;
   let archiveMissing = false;
-  let nextLink = messagesUrl + '?$skiptoken=metadata2';
-  const fetchGraph = t.mock.method(globalThis, 'fetch', async (input: string | URL) => {
+  let failedPage = false;
+  let invalidLink = false;
+  let moveFails = false;
+  const moves: string[] = [];
+  const queries: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string | URL, options: RequestInit) => {
     const url = new URL(input);
-    if (url.pathname === '/v1.0/me/mailFolders/archive') {
-      return archiveMissing ? new Response(null, { status: 404 }) : Response.json({ id: 'archive-id' });
+    assert.equal(url.origin, 'https://graph.microsoft.com');
+    assert.equal(new Headers(options.headers).get('Prefer'), 'IdType="ImmutableId"');
+    if (url.pathname.includes('/mailFolders/')) {
+      const folder = url.pathname.split('/').pop();
+      if (archiveMissing && folder === 'archive') return new Response(null, { status: 404 });
+      return Response.json({ id: folder + '-id' });
     }
-    if (url.pathname === '/v1.0/me/mailFolders/deleteditems') return Response.json({ id: 'trash-id' });
+    if (options.method === 'POST') {
+      assert.equal(url.href, messagesUrl + '/immutable-id/move');
+      moves.push(JSON.parse(String(options.body)).destinationId);
+      return new Response(null, { status: moveFails ? 403 : 201 });
+    }
     assert.equal(url.origin + url.pathname, messagesUrl);
-    assert.ok(url.searchParams.get('$select')?.includes('parentFolderId') || url.searchParams.has('$skiptoken'));
-    const fullMessage = { ...message, parentFolderId: folder };
-    if (url.searchParams.has('$filter')) {
-      return Response.json({
-        value: [
-          ...(archiveMissing ? [] : [{ ...message, id: 'other-archived-message', parentFolderId: 'archive-id' }]),
-          { ...message, id: 'other-trashed-message', parentFolderId: 'trash-id' },
-        ],
-        '@odata.nextLink': messagesUrl + '?$skiptoken=bodies2',
-      });
+    const query = url.searchParams.get('$filter') || '';
+    const token = url.searchParams.get('$skiptoken');
+    if (token === 'more') {
+      if (failedPage) return new Response('Unavailable', { status: 503 });
+      return Response.json({ value: changed ? [message] : [] });
     }
-    if (url.searchParams.get('$skiptoken') === 'bodies2') {
-      return Response.json({ value: onBodyPage ? [fullMessage] : [] });
+    queries.push(query);
+    if (url.searchParams.has('$orderby')) {
+      for (const name of ['archive', 'deleteditems', 'junkemail']) {
+        if (archiveMissing && name === 'archive') continue;
+        assert.ok(query.includes(`parentFolderId ne '${name}-id'`));
+      }
+      return Response.json({ value: recent ? [message] : [] });
     }
-    if (!url.searchParams.has('$skiptoken')) {
-      return Response.json({ value: [], '@odata.nextLink': nextLink });
+    if (query.startsWith('conversationId')) {
+      const sibling = { ...message, id: 'sibling', internetMessageId: '<sibling>', parentFolderId: 'project-id' };
+      return Response.json({ value: mixed ? [message, sibling] : [message] });
     }
-    if (secondPageFails) return new Response('Unavailable', { status: 503 });
-    if (absentFromMailbox) return Response.json({ value: [] });
-    return Response.json({ value: [{ id: message.id, conversationId: message.conversationId, parentFolderId: folder }] });
+    assert.match(query, /^(lastModifiedDateTime|receivedDateTime) ge /);
+    return Response.json({
+      value: [],
+      '@odata.nextLink': invalidLink ? 'https://example.com/' : messagesUrl + '?$skiptoken=more',
+    });
   });
 
-  assert.equal((await syncMailAccount('mailbox')).syncedCount, 1);
-  assert.equal(fetchGraph.mock.callCount(), 4);
+  const sync = () => syncMailAccount('mailbox');
   const flags = () => {
-    const row = db.prepare('SELECT is_archived, is_trashed FROM threads').get();
-    return [row?.is_archived, row?.is_trashed];
+    const row = db.prepare('SELECT is_archived, is_trashed, is_spam FROM threads').get();
+    return [row?.is_archived, row?.is_trashed, row?.is_spam];
   };
-  assert.deepEqual(flags(), [0, 0]);
-  assert.equal(db.prepare('SELECT body_text FROM messages').get()?.body_text, message.body.content);
 
-  onBodyPage = false;
-  assert.equal((await syncMailAccount('mailbox')).syncedCount, 0);
-  assert.equal(fetchGraph.mock.callCount(), 10);
-  assert.deepEqual(flags(), [0, 0]);
+  await t.test('imports ordinary mail and rejects excluded bodies even if Graph returns them', async () => {
+    for (const folder of ['archive-id', 'deleteditems-id', 'junkemail-id']) {
+      message.parentFolderId = folder;
+      assert.equal((await sync()).syncedCount, 0);
+    }
+    message.parentFolderId = 'project-id';
+    assert.equal((await sync()).syncedCount, 1);
+    assert.deepEqual(flags(), [0, 0, 0]);
+    assert.equal(db.prepare('SELECT body_text FROM messages').get()?.body_text, message.body.content);
+  });
 
-  folder = 'archive-id';
-  secondPageFails = true;
-  await assert.rejects(syncMailAccount('mailbox'), /Microsoft Graph error.*503/);
-  assert.deepEqual(flags(), [0, 0]);
-
-  secondPageFails = false;
-  nextLink = 'https://example.com/?$skiptoken=metadata2';
-  const callsBeforeInvalidLink = fetchGraph.mock.callCount();
-  await assert.rejects(syncMailAccount('mailbox'), /invalid message pagination link/);
-  assert.equal(fetchGraph.mock.callCount(), callsBeforeInvalidLink + 5);
-  assert.deepEqual(flags(), [0, 0]);
-
-  nextLink = messagesUrl + '?$skiptoken=metadata2';
-  absentFromMailbox = true;
-  await syncMailAccount('mailbox');
-  assert.deepEqual(flags(), [0, 0]);
-  absentFromMailbox = false;
-
-  assert.equal((await syncMailAccount('mailbox')).syncedCount, 0);
-  assert.deepEqual(flags(), [1, 0]);
-  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM messages').get()?.count, 1);
-
-  folder = 'trash-id';
-  assert.equal((await syncMailAccount('mailbox')).syncedCount, 0);
-  assert.deepEqual(flags(), [0, 1]);
-
-  folder = 'inbox-id';
-  assert.equal((await syncMailAccount('mailbox')).syncedCount, 0);
-  assert.deepEqual(flags(), [0, 0]);
-
-  archiveMissing = true;
-  folder = 'project-id';
-  assert.equal((await syncMailAccount('mailbox')).syncedCount, 0);
-  assert.deepEqual(flags(), [0, 0]);
-
-  // Moving out of Outlook's Deleted Items must leave a local Archive action in place.
-  db.prepare('UPDATE threads SET is_archived = 1').run();
-  folder = 'trash-id';
-  await syncMailAccount('mailbox');
-  assert.deepEqual(flags(), [1, 1]);
-  folder = 'project-id';
-  await syncMailAccount('mailbox');
-  assert.deepEqual(flags(), [1, 0]);
-
-  t.mock.restoreAll();
-  const move = t.mock.method(globalThis, 'fetch', async () => Response.json({}));
   const threadId = String(db.prepare('SELECT id FROM threads').get()?.id);
-  await syncThreadFlagToServerIfEnabled('mailbox', threadId, { trashed: true });
-  assert.equal(move.mock.callCount(), 1);
-  const [moveUrl, moveOptions] = move.mock.calls[0].arguments as unknown as [string, RequestInit];
-  assert.equal(moveUrl, 'https://graph.microsoft.com/v1.0/me/messages/message-1/move');
-  assert.equal(moveOptions.method, 'POST');
-  assert.deepEqual(JSON.parse(String(moveOptions.body)), { destinationId: 'deleteditems' });
+  await t.test('upgrades cached mutable IDs without reinserting a restored message', async () => {
+    db.prepare("UPDATE messages SET id = 'ms-msg-legacy'").run();
+    db.prepare('UPDATE accounts SET outlook_folder_sync_at = NULL').run();
+    recent = false;
+    message.parentFolderId = 'deleteditems-id';
+    await sync();
+    assert.deepEqual(flags(), [0, 1, 0]);
+    message.parentFolderId = 'inbox-id';
+    recent = true;
+    assert.equal((await sync()).syncedCount, 0);
+    assert.deepEqual(flags(), [0, 0, 0]);
+    assert.equal(db.prepare('SELECT message_count FROM threads').get()?.message_count, 1);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM messages').get()?.n, 1);
+  });
+
+  await t.test('failed pagination cannot advance the sync cursor or change flags', async () => {
+    recent = false;
+    message.parentFolderId = 'archive-id';
+    const cursor = () => db.prepare('SELECT outlook_folder_sync_at FROM accounts').get()?.outlook_folder_sync_at;
+    const before = cursor();
+    failedPage = true;
+    await assert.rejects(sync(), /Microsoft Graph error.*503/);
+    failedPage = false;
+    invalidLink = true;
+    await assert.rejects(sync(), /invalid message pagination link/);
+    invalidLink = false;
+    assert.equal(cursor(), before);
+    assert.deepEqual(flags(), [0, 0, 0]);
+  });
+
+  await t.test('unchanged archived mail needs only an incremental metadata query', async () => {
+    await sync();
+    assert.deepEqual(flags(), [1, 0, 0]);
+    queries.length = 0;
+    changed = false;
+    await sync();
+    assert.equal(queries.length, 2);
+    assert.match(queries[1], /^lastModifiedDateTime ge /);
+    assert.deepEqual(flags(), [1, 0, 0]);
+    changed = true;
+  });
+
+  await t.test('mixed conversations stay active and Junk maps to Spam', async () => {
+    mixed = true;
+    await sync();
+    assert.deepEqual(flags(), [0, 0, 0]);
+    mixed = false;
+    message.parentFolderId = 'junkemail-id';
+    await sync();
+    assert.deepEqual(flags(), [0, 0, 1]);
+    message.parentFolderId = 'project-id';
+    archiveMissing = true;
+    await sync();
+    assert.deepEqual(flags(), [0, 0, 0]);
+    db.prepare('UPDATE threads SET is_archived = 1').run();
+    message.parentFolderId = 'deleteditems-id';
+    await sync();
+    assert.deepEqual(flags(), [1, 1, 0]);
+    message.parentFolderId = 'project-id';
+    await sync();
+    assert.deepEqual(flags(), [1, 0, 0]);
+  });
+
+  await t.test('two-way moves and Undo target the immutable ID and surface failures', async () => {
+    for (const key of ['trashed', 'archived', 'spam']) {
+      await Promise.all([true, false].map(value => syncOutlookFolderAction(threadId, { [key]: value })));
+    }
+    assert.deepEqual(moves, ['deleteditems', 'inbox', 'archive', 'inbox', 'junkemail', 'inbox']);
+    moveFails = true;
+    await assert.rejects(syncOutlookFolderAction(threadId, { trashed: true }), /403/);
+    db.prepare('UPDATE accounts SET two_way_sync = 0').run();
+    assert.equal(await syncOutlookFolderAction(threadId, { trashed: true }), false);
+    db.prepare("UPDATE accounts SET two_way_sync = 1, provider = 'gmail'").run();
+    assert.equal(await syncOutlookFolderAction(threadId, { trashed: true }), false);
+    assert.equal(moves.length, 7);
+  });
 });

@@ -61,6 +61,7 @@ import {
   sendEmailMessage,
   syncMailAccount,
   syncThreadFlagToServerIfEnabled,
+  syncOutlookFolderAction,
   testImapSmtpConnection,
 } from './mailService.ts';
 import {
@@ -1170,6 +1171,23 @@ app.patch('/api/threads/:id', async (req, res) => {
     snoozedUntil,
   } = req.body || {};
 
+  const flags = {
+    read: isUnread !== undefined ? !isUnread : undefined,
+    starred: isStarred,
+    archived: isArchived,
+    trashed: isTrashed,
+    spam: isSpam,
+  };
+  let movedInOutlook = false;
+  if (isArchived !== undefined || isTrashed !== undefined || isSpam !== undefined) {
+    try {
+      movedInOutlook = await syncOutlookFolderAction(thread.id, flags);
+    } catch {
+      res.status(502).json({ error: 'Outlook could not move the conversation. Please sync and try again.' });
+      return;
+    }
+  }
+
   db.prepare(`
     UPDATE threads
     SET is_unread = COALESCE(?, is_unread),
@@ -1218,13 +1236,8 @@ app.patch('/api/threads/:id', async (req, res) => {
     db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(thread.account_id);
   }
 
-  if (isUnread !== undefined || isStarred !== undefined || isArchived !== undefined || isTrashed !== undefined) {
-    void syncThreadFlagToServerIfEnabled(thread.account_id, thread.id, {
-      read: isUnread !== undefined ? !isUnread : undefined,
-      starred: isStarred,
-      archived: isArchived,
-      trashed: isTrashed,
-    });
+  if (!movedInOutlook && (isUnread !== undefined || isStarred !== undefined || isArchived !== undefined || isTrashed !== undefined)) {
+    void syncThreadFlagToServerIfEnabled(thread.account_id, thread.id, flags);
   }
 
   const updated = db.prepare('SELECT * FROM threads WHERE id = ?').get(thread.id) as unknown as ThreadRow;
@@ -1326,14 +1339,22 @@ app.post('/api/threads/:id/rsvp', async (req, res) => {
   }
 });
 
-app.post('/api/threads/bulk-archive', (req, res) => {
+app.post('/api/threads/bulk-archive', async (req, res) => {
   const { accountId, threadIds } = req.body || {};
   if (!Array.isArray(threadIds) || threadIds.length === 0) {
     res.json({ archived: 0 });
     return;
   }
   const stmt = db.prepare('UPDATE threads SET is_archived = 1, is_unread = 0 WHERE id = ?');
-  for (const tid of threadIds) stmt.run(String(tid));
+  for (const tid of threadIds) {
+    try {
+      await syncOutlookFolderAction(String(tid), { archived: true });
+    } catch {
+      res.status(502).json({ error: 'Outlook could not archive all conversations. Please sync and try again.' });
+      return;
+    }
+    stmt.run(String(tid));
+  }
   if (accountId && accountId !== 'all') {
     db.prepare('DELETE FROM briefings WHERE account_id = ?').run(String(accountId));
   } else {
@@ -1342,15 +1363,29 @@ app.post('/api/threads/bulk-archive', (req, res) => {
   res.json({ archived: threadIds.length });
 });
 
-app.post('/api/threads/bulk-action', (req, res) => {
+app.post('/api/threads/bulk-action', async (req, res) => {
   const { threadIds, action, category, snoozedUntil } = req.body || {};
   if (!Array.isArray(threadIds) || threadIds.length === 0 || !action) {
     res.status(400).json({ error: 'threadIds and action are required.' });
     return;
   }
 
+  const moves = new Map([
+    ['archive', { archived: true }], ['unarchive', { archived: false }],
+    ['trash', { trashed: true }], ['restore', { trashed: false }],
+    ['spam', { spam: true }], ['notSpam', { spam: false }],
+  ]);
+  const move = moves.get(action);
   for (const rawId of threadIds) {
     const tid = String(rawId);
+    if (move) {
+      try {
+        await syncOutlookFolderAction(tid, move);
+      } catch {
+        res.status(502).json({ error: 'Outlook could not move all conversations. Please sync and try again.' });
+        return;
+      }
+    }
     if (action === 'archive') {
       db.prepare('UPDATE threads SET is_archived = 1, is_unread = 0, snoozed_until = NULL WHERE id = ?').run(tid);
     } else if (action === 'unarchive') {
