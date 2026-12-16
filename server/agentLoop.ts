@@ -169,7 +169,7 @@ function toolSearchEmails(args: Record<string, unknown>, ctx: ToolContext): { su
   const where: string[] = [`t.account_id IN (${ph})`, 't.is_trashed = 0', 't.is_spam = 0'];
   const params: Array<string | number> = [...accountIds];
 
-  if (!includeArchived) where.push('t.is_archived = 0');
+  if (!includeArchived) where.push('t.is_archived = 0 AND t.outlook_outside_inbox = 0');
   if (unreadOnly) where.push('t.is_unread = 1');
   if (category && ['priority', 'waiting', 'fyi', 'digest'].includes(category)) {
     where.push('t.ai_category = ?');

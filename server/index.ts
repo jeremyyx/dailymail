@@ -940,6 +940,7 @@ app.get('/api/threads', (req, res) => {
     }
   }
 
+  const activeClause = `${accWhere} AND is_trashed = 0 AND is_spam = 0 AND is_archived = 0 AND outlook_outside_inbox = 0 AND snoozed_until IS NULL`;
   let rows: ThreadRow[] = [];
 
   if (labelId && !rawQ && !requireAttachment && !requireUnread) {
@@ -947,7 +948,7 @@ app.get('/api/threads', (req, res) => {
       .prepare(
         `SELECT t.* FROM threads t
          JOIN thread_labels tl ON tl.thread_id = t.id
-         WHERE ${isAllAccounts ? '1=1' : 't.account_id = ?'} AND t.is_trashed = 0 AND t.is_spam = 0 AND tl.label_id = ?
+         WHERE ${isAllAccounts ? '1=1' : 't.account_id = ?'} AND t.is_trashed = 0 AND t.is_spam = 0 AND t.outlook_outside_inbox = 0 AND tl.label_id = ?
          ORDER BY t.last_message_at DESC`
       )
       .all(...accArgs, labelId) as unknown as ThreadRow[];
@@ -997,7 +998,7 @@ app.get('/api/threads', (req, res) => {
       for (const r of direct) baseCandidates.set(r.id, r);
     } else {
       const all = db
-        .prepare(`SELECT * FROM threads WHERE ${accWhere} AND is_trashed = 0 AND is_spam = 0 ORDER BY last_message_at DESC LIMIT 120`)
+        .prepare(`SELECT * FROM threads WHERE ${accWhere} AND is_trashed = 0 AND is_spam = 0 AND outlook_outside_inbox = 0 ORDER BY last_message_at DESC LIMIT 120`)
         .all(...accArgs) as unknown as ThreadRow[];
       for (const r of all) baseCandidates.set(r.id, r);
     }
@@ -1019,7 +1020,6 @@ app.get('/api/threads', (req, res) => {
     });
     rows.sort((a, b) => b.last_message_at.localeCompare(a.last_message_at));
   } else {
-    const activeClause = `${accWhere} AND is_trashed = 0 AND is_spam = 0 AND is_archived = 0 AND snoozed_until IS NULL`;
     if (view === 'trash') {
       rows = db
         .prepare(`SELECT * FROM threads WHERE ${accWhere} AND is_trashed = 1 ORDER BY last_message_at DESC`)
@@ -1069,7 +1069,7 @@ app.get('/api/threads', (req, res) => {
     .prepare(
       `SELECT ai_category, is_unread, is_starred, ai_draft, ai_triaged
        FROM threads
-       WHERE ${accWhere} AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL`
+       WHERE ${activeClause}`
     )
     .all(...accArgs) as Array<{
     ai_category: string;
@@ -3289,7 +3289,7 @@ app.listen(config.port, config.host, () => {
       | undefined;
     if (prof?.auto_triage_enabled) {
       const pendingAccounts = db
-        .prepare('SELECT DISTINCT account_id FROM threads WHERE is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND ai_triaged = 0')
+        .prepare('SELECT DISTINCT account_id FROM threads WHERE is_archived = 0 AND outlook_outside_inbox = 0 AND is_trashed = 0 AND is_spam = 0 AND ai_triaged = 0')
         .all() as Array<{ account_id: string }>;
       for (const row of pendingAccounts) {
         void organizeAccountThreads(row.account_id, false);

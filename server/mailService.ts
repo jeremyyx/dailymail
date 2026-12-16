@@ -676,8 +676,9 @@ async function syncOutlookOAuthAccount(
   const limit = Math.max(10, Math.min(account.sync_limit || 50, 100));
   const sinceIso = new Date(Date.now() - days * 24 * 3600 * 1000).toISOString();
 
+  const inboxUrl = 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages';
   const url =
-    `https://graph.microsoft.com/v1.0/me/messages?` +
+    `${inboxUrl}?` +
     `$top=${limit}&$orderby=receivedDateTime desc&` +
     `$filter=receivedDateTime ge ${sinceIso}&` +
     `$select=id,conversationId,internetMessageId,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments`;
@@ -711,13 +712,26 @@ async function syncOutlookOAuthAccount(
   const newThreadIds = new Set<string>();
   let syncedCount = 0;
 
+  const threadPrefix = `ms-${account.id}-`;
+  const threadIdForMessage = (message: { id: string; conversationId?: string }) =>
+    threadPrefix + crypto.createHash('sha1').update(message.conversationId || message.id).digest('hex').slice(0, 16);
+  const cachedThreads = db.prepare(
+    'SELECT id, outlook_outside_inbox FROM threads WHERE account_id = ? AND substr(id, 1, ?) = ?'
+  ).all(account.id, threadPrefix.length, threadPrefix) as Array<{ id: string; outlook_outside_inbox: number }>;
+  const recentThreadIds = new Set(items.map(threadIdForMessage));
+  const outsideInboxIds = await findOutlookThreadsOutsideInbox({
+    inboxUrl,
+    accessToken,
+    unseenThreadIds: new Set(cachedThreads.map(({ id }) => id).filter((id) => !recentThreadIds.has(id))),
+    threadIdForMessage,
+  });
+
   for (const m of items) {
     const localMsgId = `ms-msg-${m.id}`;
     const existingMsg = db.prepare('SELECT id FROM messages WHERE id = ?').get(localMsgId);
     if (existingMsg) continue;
 
-    const convKey = m.conversationId || m.id;
-    const localThreadId = `ms-${account.id}-${crypto.createHash('sha1').update(convKey).digest('hex').slice(0, 16)}`;
+    const localThreadId = threadIdForMessage(m);
 
     const subject = (m.subject || '(No subject)').trim();
     const fromEmail = (m.from?.emailAddress?.address || 'unknown@unknown').toLowerCase();
@@ -867,7 +881,68 @@ async function syncOutlookOAuthAccount(
     syncedCount++;
   }
 
-  return { syncedCount, newThreads: Array.from(newThreadIds) };
+  const result = { syncedCount, newThreads: Array.from(newThreadIds) };
+  const inboxChanges = cachedThreads.flatMap((thread) => {
+    const outsideInbox = outsideInboxIds.has(thread.id) ? 1 : 0;
+    return thread.outlook_outside_inbox === outsideInbox ? [] : [{ id: thread.id, outsideInbox }];
+  });
+  if (inboxChanges.length === 0) return result;
+
+  const updateInboxState = db.prepare('UPDATE threads SET outlook_outside_inbox = ? WHERE id = ?');
+  db.exec('BEGIN');
+  try {
+    for (const thread of inboxChanges) {
+      updateInboxState.run(thread.outsideInbox, thread.id);
+    }
+    db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(account.id);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+
+  return result;
+}
+
+async function findOutlookThreadsOutsideInbox({
+  inboxUrl,
+  accessToken,
+  unseenThreadIds,
+  threadIdForMessage,
+}: {
+  inboxUrl: string;
+  accessToken: string;
+  unseenThreadIds: Set<string>;
+  threadIdForMessage: (message: { id: string; conversationId?: string }) => string;
+}): Promise<Set<string>> {
+  // The date window and import limit can leave cached Inbox conversations off the body page.
+  let nextPage = `${inboxUrl}?$select=id,conversationId&$top=500`;
+  const graphOrigin = new URL(inboxUrl).origin;
+  const visitedPages = new Set<string>();
+  while (nextPage && unseenThreadIds.size > 0) {
+    const pageUrl = new URL(nextPage);
+    if (pageUrl.origin !== graphOrigin || visitedPages.has(pageUrl.href)) {
+      throw new Error('Microsoft Graph returned an invalid Inbox pagination link.');
+    }
+    visitedPages.add(pageUrl.href);
+    const response = await fetch(pageUrl, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!response.ok) {
+      throw new Error(`Microsoft Graph Inbox error (${response.status}): ${await response.text()}`);
+    }
+    const page = (await response.json()) as {
+      value: Array<{ id: string; conversationId?: string }>;
+      '@odata.nextLink'?: string;
+    };
+    for (const message of page.value) {
+      unseenThreadIds.delete(threadIdForMessage(message));
+    }
+    nextPage = page['@odata.nextLink'] || '';
+  }
+  return unseenThreadIds;
 }
 
 function parseCloudAddress(raw: string): { name: string; email: string } {
