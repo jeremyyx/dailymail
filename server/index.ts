@@ -861,7 +861,17 @@ app.post('/api/accounts/:id/organize', (req, res) => {
   if (id === 'all') {
     const accs = db.prepare('SELECT id FROM accounts WHERE is_active = 1').all() as Array<{ id: string }>;
     for (const a of accs) void organizeAccountThreads(a.id, forceAll, { proactive: false });
-    res.json({ status: accs[0] ? getOrganizeJobState(accs[0].id) : { accountId: 'all', running: false, total: 0, completed: 0, currentSubject: '' } });
+    const states = accs.map((a) => getOrganizeJobState(a.id));
+    res.json({
+      status: {
+        accountId: 'all',
+        running: states.some((s) => s.running),
+        total: states.reduce((acc, s) => acc + s.total, 0),
+        completed: states.reduce((acc, s) => acc + s.completed, 0),
+        currentSubject: states.find((s) => s.running)?.currentSubject || '',
+        error: states.find((s) => s.error)?.error,
+      },
+    });
     return;
   }
   void organizeAccountThreads(id, forceAll, { proactive: false });
@@ -1689,18 +1699,16 @@ app.get('/api/briefing', async (req, res) => {
       return;
     }
     processDueSnoozesAndReminders();
-    let targetAccountId = accountId;
     if (accountId === 'all') {
-      const first = db.prepare('SELECT id FROM accounts ORDER BY created_at ASC LIMIT 1').get() as
+      const first = db.prepare('SELECT id FROM accounts WHERE is_active = 1 LIMIT 1').get() as
         | { id: string }
         | undefined;
       if (!first) {
         res.status(404).json({ error: 'No connected accounts' });
         return;
       }
-      targetAccountId = first.id;
     }
-    const briefing = await getOrGenerateBriefing(targetAccountId, refresh);
+    const briefing = await getOrGenerateBriefing(accountId, refresh);
     res.json({ briefing });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to build briefing' });

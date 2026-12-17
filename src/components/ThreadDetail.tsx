@@ -1021,7 +1021,7 @@ export const ThreadDetail: React.FC<Props> = ({
                       }}
                     />
                     <span style={{ color: 'var(--text-primary)', fontWeight: 560 }}>
-                      {getShortAccountLabel(threadAccount)}
+                      {getShortAccountLabel(threadAccount, accounts)}
                     </span>
                     <span style={{ color: 'var(--text-tertiary)' }}>·</span>
                     <span style={{ color: 'var(--text-tertiary)' }}>{threadAccount.email}</span>
