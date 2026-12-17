@@ -862,7 +862,17 @@ app.post('/api/accounts/:id/organize', (req, res) => {
   if (id === 'all') {
     const accs = db.prepare('SELECT id FROM accounts WHERE is_active = 1').all() as Array<{ id: string }>;
     for (const a of accs) void organizeAccountThreads(a.id, forceAll, { proactive: false });
-    res.json({ status: accs[0] ? getOrganizeJobState(accs[0].id) : { accountId: 'all', running: false, total: 0, completed: 0, currentSubject: '' } });
+    const states = accs.map((a) => getOrganizeJobState(a.id));
+    res.json({
+      status: {
+        accountId: 'all',
+        running: states.some((s) => s.running),
+        total: states.reduce((acc, s) => acc + s.total, 0),
+        completed: states.reduce((acc, s) => acc + s.completed, 0),
+        currentSubject: states.find((s) => s.running)?.currentSubject || '',
+        error: states.find((s) => s.error)?.error,
+      },
+    });
     return;
   }
   void organizeAccountThreads(id, forceAll, { proactive: false });
@@ -913,10 +923,6 @@ app.get('/api/threads', (req, res) => {
   const isAllAccounts = accountId === 'all';
   const accWhere = isAllAccounts ? '1=1' : 'account_id = ?';
   const accArgs = isAllAccounts ? [] : [accountId];
-  const activeClause = `${accWhere} AND is_trashed = 0 AND is_spam = 0 AND is_archived = 0 AND snoozed_until IS NULL
-    AND (is_sent_only = 0 OR account_id NOT IN (
-      SELECT id FROM accounts WHERE provider = 'outlook' AND auth_type = 'oauth2'
-    ))`;
 
   // Parse search operators like from:sarah has:attachment is:unread is:starred
   let searchText = rawQ;
@@ -993,12 +999,18 @@ app.get('/api/threads', (req, res) => {
       const like = `%${searchText}%`;
       const direct = db
         .prepare(
-          `SELECT * FROM threads
-           WHERE ${accWhere} AND is_trashed = 0 AND is_spam = 0
-             AND (subject LIKE ? OR snippet LIKE ? OR ai_summary LIKE ? OR participants_json LIKE ?)
-           ORDER BY last_message_at DESC LIMIT 80`
+          `SELECT * FROM threads t
+           WHERE ${isAllAccounts ? '1=1' : 't.account_id = ?'} AND t.is_trashed = 0 AND t.is_spam = 0
+             AND (
+               t.subject LIKE ? OR t.snippet LIKE ? OR t.ai_summary LIKE ? OR t.participants_json LIKE ?
+               OR EXISTS (
+                 SELECT 1 FROM messages m
+                 WHERE m.thread_id = t.id AND (m.body_text LIKE ? OR m.subject LIKE ? OR m.from_name LIKE ? OR m.from_email LIKE ?)
+               )
+             )
+           ORDER BY t.last_message_at DESC LIMIT 80`
         )
-        .all(...accArgs, like, like, like, like) as unknown as ThreadRow[];
+        .all(...accArgs, like, like, like, like, like, like, like, like) as unknown as ThreadRow[];
       for (const r of direct) baseCandidates.set(r.id, r);
     } else {
       const all = db
@@ -1024,6 +1036,7 @@ app.get('/api/threads', (req, res) => {
     });
     rows.sort((a, b) => b.last_message_at.localeCompare(a.last_message_at));
   } else {
+    const activeClause = `${accWhere} AND is_trashed = 0 AND is_spam = 0 AND is_archived = 0 AND snoozed_until IS NULL AND (is_sent_only = 0 OR remind_if_no_reply_at IS NOT NULL)`;
     if (view === 'trash') {
       rows = db
         .prepare(`SELECT * FROM threads WHERE ${accWhere} AND is_trashed = 1 ORDER BY last_message_at DESC`)
@@ -1073,7 +1086,7 @@ app.get('/api/threads', (req, res) => {
     .prepare(
       `SELECT ai_category, is_unread, is_starred, ai_draft, ai_triaged
        FROM threads
-       WHERE ${activeClause}`
+       WHERE ${accWhere} AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND (is_sent_only = 0 OR remind_if_no_reply_at IS NOT NULL)`
     )
     .all(...accArgs) as Array<{
     ai_category: string;
@@ -1729,18 +1742,16 @@ app.get('/api/briefing', async (req, res) => {
       return;
     }
     processDueSnoozesAndReminders();
-    let targetAccountId = accountId;
     if (accountId === 'all') {
-      const first = db.prepare('SELECT id FROM accounts ORDER BY created_at ASC LIMIT 1').get() as
+      const first = db.prepare('SELECT id FROM accounts WHERE is_active = 1 LIMIT 1').get() as
         | { id: string }
         | undefined;
       if (!first) {
         res.status(404).json({ error: 'No connected accounts' });
         return;
       }
-      targetAccountId = first.id;
     }
-    const briefing = await getOrGenerateBriefing(targetAccountId, refresh);
+    const briefing = await getOrGenerateBriefing(accountId, refresh);
     res.json({ briefing });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to build briefing' });

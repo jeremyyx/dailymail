@@ -1358,6 +1358,46 @@ async function readStreamToBuffer(stream: AsyncIterable<Buffer | Uint8Array | st
   return Buffer.concat(chunks);
 }
 
+function normalizeMessageIdHeader(raw?: string | null): string {
+  return (raw || '').trim().replace(/^<+|>+$/g, '').trim().toLowerCase();
+}
+
+async function findImapSentMailboxPath(imap: ImapFlow): Promise<string | null> {
+  try {
+    const mailboxes = await imap.list();
+    // 1. Prefer RFC 6154 SPECIAL-USE \Sent flag (Gmail, Outlook, Fastmail, Feishu, Apple, QQ, 163, etc.)
+    const bySpecialUse = mailboxes.find(
+      (m) =>
+        m.specialUse === '\\Sent' ||
+        (m.flags && (m.flags.has('\\Sent') || m.flags.has('\\sent')))
+    );
+    if (bySpecialUse?.path) return bySpecialUse.path;
+
+    // 2. Fallback to common Sent folder paths/names
+    const exactCandidates = [
+      '[Gmail]/Sent Mail',
+      '[Google Mail]/Sent Mail',
+      'Sent',
+      'Sent Items',
+      'Sent Messages',
+      'INBOX.Sent',
+      '已发送',
+    ];
+    for (const candidate of exactCandidates) {
+      const hit = mailboxes.find((m) => m.path.toLowerCase() === candidate.toLowerCase());
+      if (hit?.path) return hit.path;
+    }
+    const leafHit = mailboxes.find((m) => {
+      const leaf = (m.name || '').trim().toLowerCase();
+      return leaf === 'sent' || leaf === 'sent mail' || leaf === 'sent items' || leaf === 'sent messages' || leaf === '已发送';
+    });
+    return leafHit?.path || null;
+  } catch (err) {
+    console.warn('[IMAP sync] Unable to list mailboxes for Sent folder:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 async function syncImapMessages(
   account: AccountRow,
   auth: { user: string; pass?: string; accessToken?: string }
@@ -1374,6 +1414,17 @@ async function syncImapMessages(
   let client: ImapFlow | null = null;
   let stalled = false;
   let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Track normalized Message-ID headers already in this account so Sent folder sync
+  // never duplicates emails sent from Daily Mail itself or self-sent copies already in INBOX.
+  const knownMessageIds = new Set<string>();
+  const existingHeaderRows = db
+    .prepare('SELECT message_id_header FROM messages WHERE account_id = ? AND message_id_header IS NOT NULL')
+    .all(account.id) as unknown as Array<{ message_id_header: string }>;
+  for (const r of existingHeaderRows) {
+    const norm = normalizeMessageIdHeader(r.message_id_header);
+    if (norm) knownMessageIds.add(norm);
+  }
 
   const clearInactivity = () => {
     if (inactivityTimer) {
@@ -1396,6 +1447,7 @@ async function syncImapMessages(
 
   const persistParsedImapMessage = async (params: {
     uid: number;
+    folder?: 'inbox' | 'sent';
     flags?: Set<string>;
     source?: Buffer;
     fallbackEnvelope?: {
@@ -1412,14 +1464,22 @@ async function syncImapMessages(
     oversizedNote?: string;
   }) => {
     if (!db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id)) return;
-    const alreadyExists = db
-      .prepare('SELECT id FROM messages WHERE account_id = ? AND external_uid = ? LIMIT 1')
-      .get(account.id, params.uid);
-    if (alreadyExists) return;
+    const isSentFolder = params.folder === 'sent';
+    const sentLocalMsgId = `imap-sent-${account.id}-${params.uid}`;
+
+    if (isSentFolder) {
+      const alreadyExists = db.prepare('SELECT id FROM messages WHERE id = ? LIMIT 1').get(sentLocalMsgId);
+      if (alreadyExists) return;
+    } else {
+      const alreadyExists = db
+        .prepare('SELECT id FROM messages WHERE account_id = ? AND external_uid = ? LIMIT 1')
+        .get(account.id, params.uid);
+      if (alreadyExists) return;
+    }
 
     let subject = '(No subject)';
-    let fromEmail = 'unknown@unknown';
-    let fromName = 'Unknown';
+    let fromEmail = isSentFolder ? account.email.toLowerCase() : 'unknown@unknown';
+    let fromName = isSentFolder ? account.name || account.email.split('@')[0] : 'Unknown';
     let toList: Array<{ name: string; email: string }> = [];
     let ccList: Array<{ name: string; email: string }> = [];
     let listUnsubscribe: string | null = null;
@@ -1428,6 +1488,7 @@ async function syncImapMessages(
     let sentAt = new Date().toISOString();
     let messageIdHeader: string | null = null;
     let inReplyTo: string | null = null;
+    let referenceIds: string[] = [];
     let parsedAttachments: Array<{
       filename?: string;
       contentType?: string;
@@ -1440,7 +1501,7 @@ async function syncImapMessages(
       const parsed = await simpleParser(params.source);
       subject = (parsed.subject || '(No subject)').trim();
       const fromAddr = parsed.from?.value?.[0];
-      fromEmail = (fromAddr?.address || 'unknown@unknown').toLowerCase();
+      fromEmail = (fromAddr?.address || (isSentFolder ? account.email : 'unknown@unknown')).toLowerCase();
       fromName = fromAddr?.name || fromEmail.split('@')[0];
 
       toList = (parsed.to
@@ -1468,12 +1529,17 @@ async function syncImapMessages(
       sentAt = (parsed.date || new Date()).toISOString();
       messageIdHeader = parsed.messageId || null;
       inReplyTo = parsed.inReplyTo || null;
+      if (parsed.references) {
+        referenceIds = Array.isArray(parsed.references)
+          ? parsed.references.filter(Boolean)
+          : String(parsed.references).split(/\s+/).filter(Boolean);
+      }
       parsedAttachments = parsed.attachments || [];
     } else if (params.fallbackEnvelope) {
       const env = params.fallbackEnvelope;
       subject = (env.subject || '(No subject)').trim();
       const fromAddr = env.from?.[0];
-      fromEmail = (fromAddr?.address || 'unknown@unknown').toLowerCase();
+      fromEmail = (fromAddr?.address || (isSentFolder ? account.email : 'unknown@unknown')).toLowerCase();
       fromName = fromAddr?.name || fromEmail.split('@')[0];
       toList = (env.to || []).map((v) => ({
         name: v.name || (v.address || '').split('@')[0],
@@ -1493,51 +1559,101 @@ async function syncImapMessages(
       inReplyTo = env.inReplyTo || null;
     }
 
-    const isFromMe = fromEmail === account.email.toLowerCase();
-    const isUnread = !(params.flags && params.flags.has('\\Seen'));
+    const normMsgId = normalizeMessageIdHeader(messageIdHeader);
+    if (isSentFolder && normMsgId && knownMessageIds.has(normMsgId)) {
+      return;
+    }
+
+    const isFromMe = isSentFolder || fromEmail === account.email.toLowerCase();
+    const isUnread = isSentFolder ? false : !(params.flags && params.flags.has('\\Seen'));
     const isStarred = Boolean(params.flags && params.flags.has('\\Flagged'));
 
     let threadId: string | null = null;
-    if (inReplyTo) {
+    const candidateParentIds = [
+      ...(inReplyTo ? [inReplyTo] : []),
+      ...referenceIds.slice().reverse(),
+    ];
+    for (const refId of candidateParentIds) {
+      const trimmed = refId.trim();
+      if (!trimmed) continue;
+      const bare = trimmed.replace(/^<+|>+$/g, '');
       const parent = db
-        .prepare('SELECT thread_id FROM messages WHERE account_id = ? AND message_id_header = ? LIMIT 1')
-        .get(account.id, inReplyTo) as { thread_id: string } | undefined;
-      if (parent) threadId = parent.thread_id;
+        .prepare(
+          'SELECT thread_id FROM messages WHERE account_id = ? AND (message_id_header = ? OR message_id_header = ? OR message_id_header = ?) LIMIT 1'
+        )
+        .get(account.id, trimmed, `<${bare}>`, bare) as { thread_id: string } | undefined;
+      if (parent) {
+        threadId = parent.thread_id;
+        break;
+      }
     }
     if (!threadId) {
       const normSubj = normalizeSubjectForThread(subject);
-      const recentThreads = db
-        .prepare('SELECT id, subject FROM threads WHERE account_id = ? ORDER BY last_message_at DESC LIMIT 120')
-        .all(account.id) as unknown as Array<{ id: string; subject: string }>;
-      const matched = recentThreads.find((t) => normalizeSubjectForThread(t.subject) === normSubj);
-      if (matched) threadId = matched.id;
+      if (normSubj) {
+        const recentThreads = db
+          .prepare('SELECT id, subject FROM threads WHERE account_id = ? ORDER BY last_message_at DESC LIMIT 200')
+          .all(account.id) as unknown as Array<{ id: string; subject: string }>;
+        const matched = recentThreads.find((t) => normalizeSubjectForThread(t.subject) === normSubj);
+        if (matched) threadId = matched.id;
+      }
     }
 
     const snippet = bodyText.replace(/\s+/g, ' ').trim().slice(0, 140);
-    const msgId = `msg-${crypto.randomUUID()}`;
+    const msgId = isSentFolder ? sentLocalMsgId : `msg-${crypto.randomUUID()}`;
 
     if (!threadId) {
       threadId = `thr-${crypto.randomUUID()}`;
       const participants = [{ name: fromName, email: fromEmail }, ...toList].filter(
         (p, idx, arr) => arr.findIndex((x) => x.email === p.email) === idx
       );
+      if (isSentFolder) {
+        const recipientLabel = toList[0]?.name || toList[0]?.email || 'recipient';
+        db.prepare(`
+          INSERT INTO threads (
+            id, account_id, subject, participants_json, snippet, last_message_at,
+            message_count, is_unread, is_starred, is_archived, is_sent_only,
+            ai_triaged, ai_category, ai_urgency, ai_needs_reply, ai_summary
+          ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, 0, 1, 1, 'fyi', 'normal', 0, ?)
+        `).run(
+          threadId,
+          account.id,
+          subject,
+          JSON.stringify(participants),
+          snippet,
+          sentAt,
+          isStarred ? 1 : 0,
+          `Sent to ${recipientLabel}: ${snippet.slice(0, 80)}`
+        );
+      } else {
+        db.prepare(`
+          INSERT INTO threads (
+            id, account_id, subject, participants_json, snippet, last_message_at,
+            message_count, is_unread, is_starred, is_archived, is_sent_only,
+            ai_triaged, ai_category, ai_urgency, ai_needs_reply
+          ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, 0, 'priority', 'normal', 0)
+        `).run(
+          threadId,
+          account.id,
+          subject,
+          JSON.stringify(participants),
+          snippet,
+          sentAt,
+          isUnread ? 1 : 0,
+          isStarred ? 1 : 0,
+          isFromMe ? 1 : 0
+        );
+      }
+    } else if (isSentFolder) {
       db.prepare(`
-        INSERT INTO threads (
-          id, account_id, subject, participants_json, snippet, last_message_at,
-          message_count, is_unread, is_starred, is_archived, is_sent_only,
-          ai_triaged, ai_category, ai_urgency, ai_needs_reply
-        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, 0, 'priority', 'normal', 0)
-      `).run(
-        threadId,
-        account.id,
-        subject,
-        JSON.stringify(participants),
-        snippet,
-        sentAt,
-        isUnread ? 1 : 0,
-        isStarred ? 1 : 0,
-        isFromMe ? 1 : 0
-      );
+        UPDATE threads
+        SET message_count = message_count + 1,
+            snippet = CASE WHEN ? >= last_message_at THEN ? ELSE snippet END,
+            last_message_at = CASE WHEN ? >= last_message_at THEN ? ELSE last_message_at END,
+            is_unread = CASE WHEN ? >= last_message_at THEN 0 ELSE is_unread END,
+            ai_needs_reply = CASE WHEN ? >= last_message_at THEN 0 ELSE ai_needs_reply END,
+            is_starred = CASE WHEN ? = 1 THEN 1 ELSE is_starred END
+        WHERE id = ?
+      `).run(sentAt, snippet, sentAt, sentAt, sentAt, sentAt, isStarred ? 1 : 0, threadId);
     } else {
       db.prepare(`
         UPDATE threads
@@ -1546,9 +1662,10 @@ async function syncImapMessages(
             last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END,
             is_unread = CASE WHEN ? = 1 THEN 1 ELSE is_unread END,
             is_starred = CASE WHEN ? = 1 THEN 1 ELSE is_starred END,
+            is_sent_only = CASE WHEN ? = 0 THEN 0 ELSE is_sent_only END,
             ai_triaged = 0
         WHERE id = ?
-      `).run(sentAt, snippet, sentAt, sentAt, isUnread ? 1 : 0, isStarred ? 1 : 0, threadId);
+      `).run(sentAt, snippet, sentAt, sentAt, isUnread ? 1 : 0, isStarred ? 1 : 0, isFromMe ? 1 : 0, threadId);
     }
 
     // Save real attachment payloads & rewrite cid: inline image URLs
@@ -1599,7 +1716,7 @@ async function syncImapMessages(
       msgId,
       threadId,
       account.id,
-      params.uid,
+      isSentFolder ? null : params.uid,
       messageIdHeader,
       inReplyTo,
       fromName,
@@ -1616,6 +1733,8 @@ async function syncImapMessages(
       JSON.stringify(attMeta)
     );
 
+    if (normMsgId) knownMessageIds.add(normMsgId);
+
     indexMessageFts({
       id: msgId,
       thread_id: threadId,
@@ -1626,88 +1745,144 @@ async function syncImapMessages(
       body_text: bodyText.slice(0, 15000),
     });
 
-    newThreadIds.add(threadId);
+    if (!isSentFolder) {
+      newThreadIds.add(threadId);
+    }
     syncedCount++;
   };
 
-  const openInboxClient = async (): Promise<{ imap: ImapFlow; lock: { release: () => void } }> => {
+  const connRef: {
+    current: { imap: ImapFlow; lock: { release: () => void } | null; mailboxPath: string | null } | null;
+  } = { current: null };
+
+  const ensureMailboxOpen = async (mailboxPath: string): Promise<ImapFlow> => {
     stalled = false;
     resetInactivity();
+    if (connRef.current && connRef.current.imap.usable) {
+      if (connRef.current.mailboxPath === mailboxPath && connRef.current.lock) {
+        return connRef.current.imap;
+      }
+      try {
+        connRef.current.lock?.release();
+      } catch {
+        // ignore
+      }
+      connRef.current.lock = null;
+      connRef.current.mailboxPath = null;
+      const lock = await connRef.current.imap.getMailboxLock(mailboxPath);
+      resetInactivity();
+      connRef.current.lock = lock;
+      connRef.current.mailboxPath = mailboxPath;
+      return connRef.current.imap;
+    }
+
+    if (connRef.current) {
+      try {
+        connRef.current.lock?.release();
+      } catch {
+        // ignore
+      }
+      await safeCloseImap(connRef.current.imap);
+      connRef.current = null;
+      client = null;
+    }
+
     const imap = createImapClient(account.imap_host!, account.imap_port, Boolean(account.imap_secure), auth);
     client = imap;
     await imap.connect();
     resetInactivity();
-    const lock = await imap.getMailboxLock('INBOX');
+    const lock = await imap.getMailboxLock(mailboxPath);
     resetInactivity();
-    return { imap, lock };
+    connRef.current = { imap, lock, mailboxPath };
+    return imap;
   };
 
-  // Discover target UIDs + sizes in a fast metadata pass, then download newest-first in small batches
-  let queue: Array<{ uid: number; size: number; flags?: Set<string> }> = [];
-  let conn: { imap: ImapFlow; lock: { release: () => void } } | null = null;
-
-  try {
-    conn = await openInboxClient();
-    const limit = Math.max(10, Math.min(account.sync_limit || 50, 200));
-    const sinceDate = new Date(Date.now() - (account.sync_days || 30) * 24 * 3600 * 1000);
-
+  const syncFolderPass = async (mailboxPath: string, folder: 'inbox' | 'sent', folderLimit: number, sinceDate: Date) => {
+    const imap = await ensureMailboxOpen(mailboxPath);
     let targetUids: number[] = [];
     try {
-      const searchResult = await conn.imap.search({ since: sinceDate }, { uid: true });
+      const searchResult = await imap.search({ since: sinceDate }, { uid: true });
       const allUids = Array.isArray(searchResult) ? searchResult : [];
-      targetUids = allUids.slice(-limit);
+      targetUids = allUids.slice(-folderLimit);
     } catch (searchErr) {
-      console.warn(`[IMAP sync] SEARCH SINCE fallback (${account.imap_host}):`, searchErr instanceof Error ? searchErr.message : searchErr);
+      console.warn(
+        `[IMAP sync] SEARCH SINCE fallback (${account.imap_host} ${mailboxPath}):`,
+        searchErr instanceof Error ? searchErr.message : searchErr
+      );
     }
     resetInactivity();
 
-    // Fallback to newest sequence numbers if SEARCH SINCE failed or returned nothing on non-empty INBOX
+    // Fallback to newest sequence numbers if SEARCH SINCE failed or returned nothing on non-empty mailbox
     const mailboxExists =
-      conn.imap.mailbox && typeof conn.imap.mailbox === 'object' ? Number(conn.imap.mailbox.exists || 0) : 0;
+      imap.mailbox && typeof imap.mailbox === 'object' ? Number(imap.mailbox.exists || 0) : 0;
     if (targetUids.length === 0 && mailboxExists > 0) {
-      const startSeq = Math.max(1, mailboxExists - limit + 1);
-      for await (const meta of conn.imap.fetch(`${startSeq}:*`, { uid: true })) {
+      const startSeq = Math.max(1, mailboxExists - folderLimit + 1);
+      for await (const meta of imap.fetch(`${startSeq}:*`, { uid: true })) {
         if (meta.uid) targetUids.push(meta.uid);
       }
       resetInactivity();
     }
 
-    const existingUids = new Set<number>(
-      (
-        db
-          .prepare('SELECT external_uid FROM messages WHERE account_id = ? AND external_uid IS NOT NULL')
-          .all(account.id) as unknown as Array<{ external_uid: number }>
-      ).map((r) => r.external_uid)
-    );
+    const existingUids = new Set<number>();
+    if (folder === 'sent') {
+      const prefix = `imap-sent-${account.id}-`;
+      const rows = db
+        .prepare('SELECT id FROM messages WHERE account_id = ? AND id LIKE ?')
+        .all(account.id, `${prefix}%`) as unknown as Array<{ id: string }>;
+      for (const r of rows) {
+        const parsedUid = Number(r.id.slice(prefix.length));
+        if (Number.isFinite(parsedUid)) existingUids.add(parsedUid);
+      }
+    } else {
+      const rows = db
+        .prepare('SELECT external_uid FROM messages WHERE account_id = ? AND external_uid IS NOT NULL')
+        .all(account.id) as unknown as Array<{ external_uid: number }>;
+      for (const r of rows) existingUids.add(r.external_uid);
+    }
 
     // Sort newest-first so the user immediately receives their latest emails
     const missingUids = targetUids
       .filter((u) => !existingUids.has(u))
       .sort((a, b) => b - a);
 
+    let queue: Array<{ uid: number; size: number; flags?: Set<string> }> = [];
     if (missingUids.length > 0) {
-      const sizeMap = new Map<number, { size: number; flags?: Set<string> }>();
-      for await (const meta of conn.imap.fetch(missingUids, { uid: true, flags: true, size: true }, { uid: true })) {
-        sizeMap.set(meta.uid, { size: Number(meta.size || 0), flags: meta.flags });
+      const sizeMap = new Map<number, { size: number; flags?: Set<string>; messageId?: string }>();
+      for await (const meta of imap.fetch(
+        missingUids,
+        folder === 'sent' ? { uid: true, flags: true, size: true, envelope: true } : { uid: true, flags: true, size: true },
+        { uid: true }
+      )) {
+        sizeMap.set(meta.uid, {
+          size: Number(meta.size || 0),
+          flags: meta.flags,
+          messageId: meta.envelope?.messageId,
+        });
       }
       resetInactivity();
-      queue = missingUids.map((uid) => ({
-        uid,
-        size: sizeMap.get(uid)?.size || 0,
-        flags: sizeMap.get(uid)?.flags,
-      }));
+      queue = missingUids
+        .filter((uid) => {
+          if (folder !== 'sent') return true;
+          const norm = normalizeMessageIdHeader(sizeMap.get(uid)?.messageId);
+          return !norm || !knownMessageIds.has(norm);
+        })
+        .map((uid) => ({
+          uid,
+          size: sizeMap.get(uid)?.size || 0,
+          flags: sizeMap.get(uid)?.flags,
+        }));
     }
 
     console.log(
-      `[IMAP sync] ${account.imap_host} discovered ${targetUids.length} recent (${queue.length} new) in ${Date.now() - startedAt}ms`
+      `[IMAP sync] ${account.imap_host} (${mailboxPath}) discovered ${targetUids.length} recent (${queue.length} new) in ${Date.now() - startedAt}ms`
     );
 
     const fetchEnvelopeAndBodyOnly = async (
-      imap: ImapFlow,
+      activeImap: ImapFlow,
       item: { uid: number; size: number; flags?: Set<string> },
       reasonNote?: string
     ) => {
-      const fetched = await imap.fetchOne(
+      const fetched = await activeImap.fetchOne(
         String(item.uid),
         { uid: true, flags: true, envelope: true, bodyStructure: true },
         { uid: true }
@@ -1719,7 +1894,7 @@ async function syncImapMessages(
         let htmlContent: string | null = null;
         if (parts.textPart) {
           try {
-            const dl = await imap.download(String(item.uid), parts.textPart, { uid: true });
+            const dl = await activeImap.download(String(item.uid), parts.textPart, { uid: true });
             textContent = (await readStreamToBuffer(dl.content)).toString('utf8');
             resetInactivity();
           } catch {
@@ -1728,7 +1903,7 @@ async function syncImapMessages(
         }
         if (parts.htmlPart) {
           try {
-            const dl = await imap.download(String(item.uid), parts.htmlPart, { uid: true });
+            const dl = await activeImap.download(String(item.uid), parts.htmlPart, { uid: true });
             htmlContent = (await readStreamToBuffer(dl.content)).toString('utf8');
             resetInactivity();
           } catch {
@@ -1738,6 +1913,7 @@ async function syncImapMessages(
         const mb = (item.size / (1024 * 1024)).toFixed(1);
         await persistParsedImapMessage({
           uid: item.uid,
+          folder,
           flags: fetched.flags || item.flags,
           fallbackEnvelope: fetched.envelope,
           fallbackText: textContent,
@@ -1773,7 +1949,7 @@ async function syncImapMessages(
 
     for (let bi = 0; bi < batches.length; bi++) {
       if (Date.now() - startedAt > MAX_TOTAL_MS) {
-        console.warn(`[IMAP sync] ${account.imap_host} reached ${MAX_TOTAL_MS}ms budget after ${syncedCount} msgs; returning partial progress`);
+        console.warn(`[IMAP sync] ${account.imap_host} (${mailboxPath}) reached ${MAX_TOTAL_MS}ms budget after ${syncedCount} msgs; returning partial progress`);
         break;
       }
       if (!db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id)) break;
@@ -1783,20 +1959,18 @@ async function syncImapMessages(
         batch.length === 1 && (Boolean(batch[0].forceBodyOnly) || batch[0].size > HUGE_MESSAGE_BYTES);
 
       try {
-        if (!conn || !conn.imap.usable) {
-          conn = await openInboxClient();
-        }
+        const activeImap = await ensureMailboxOpen(mailboxPath);
         resetInactivity();
 
         if (isSingleBodyOnly) {
           // Guard: >6MB email or fallback — fetch envelope + text/html body only so large attachments never stall sync
-          await fetchEnvelopeAndBodyOnly(conn.imap, batch[0]);
+          await fetchEnvelopeAndBodyOnly(activeImap, batch[0]);
           continue;
         }
 
         // Drain the small batch from the IMAP socket first (prevents TCP backpressure ECONNRESET on Feishu/QQ/163!)
         const buffered: Array<{ uid: number; flags?: Set<string>; source: Buffer }> = [];
-        for await (const msg of conn.imap.fetch(
+        for await (const msg of activeImap.fetch(
           batch.map((b) => b.uid),
           { uid: true, flags: true, source: true },
           { uid: true }
@@ -1811,6 +1985,7 @@ async function syncImapMessages(
         for (const item of buffered) {
           await persistParsedImapMessage({
             uid: item.uid,
+            folder,
             flags: item.flags,
             source: item.source,
           });
@@ -1818,16 +1993,16 @@ async function syncImapMessages(
         }
       } catch (batchErr) {
         console.warn(
-          `[IMAP sync] batch ${bi + 1}/${batches.length} failed (${account.imap_host}):`,
+          `[IMAP sync] batch ${bi + 1}/${batches.length} failed (${account.imap_host} ${mailboxPath}):`,
           batchErr instanceof Error ? batchErr.message : batchErr
         );
         try {
-          conn?.lock.release();
+          connRef.current?.lock?.release();
         } catch {
           // ignore
         }
-        await safeCloseImap(conn?.imap || null);
-        conn = null;
+        await safeCloseImap(connRef.current?.imap || null);
+        connRef.current = null;
         client = null;
 
         if (reconnectsUsed < MAX_RECONNECTS && Date.now() - startedAt < MAX_TOTAL_MS - 15_000) {
@@ -1842,14 +2017,42 @@ async function syncImapMessages(
           continue;
         }
 
-        // If we already saved emails, return partial progress cleanly instead of erroring the whole account
-        if (syncedCount > 0) {
+        // If we already saved emails or this is the secondary Sent pass, stop gracefully
+        if (syncedCount > 0 || folder === 'sent') {
           break;
         }
         if (stalled) {
           throw new Error('IMAP server stopped responding. Please try again.');
         }
         throw batchErr;
+      }
+    }
+  };
+
+  try {
+    const limit = Math.max(10, Math.min(account.sync_limit || 50, 200));
+    const sinceDate = new Date(Date.now() - (account.sync_days || 30) * 24 * 3600 * 1000);
+
+    // 1. Primary pass: sync INBOX
+    await syncFolderPass('INBOX', 'inbox', limit, sinceDate);
+
+    // 2. Secondary pass: sync Sent folder so past outbound emails appear in Sent and replies from other clients clear Awaiting reply
+    if (
+      Date.now() - startedAt < MAX_TOTAL_MS - 15_000 &&
+      db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id)
+    ) {
+      try {
+        const activeImap = await ensureMailboxOpen('INBOX');
+        const sentPath = await findImapSentMailboxPath(activeImap);
+        resetInactivity();
+        if (sentPath && sentPath.toUpperCase() !== 'INBOX') {
+          await syncFolderPass(sentPath, 'sent', Math.min(limit, 50), sinceDate);
+        }
+      } catch (sentErr) {
+        console.warn(
+          `[IMAP sync] Sent folder sync skipped (${account.imap_host}):`,
+          sentErr instanceof Error ? sentErr.message : sentErr
+        );
       }
     }
   } catch (err) {
@@ -1867,11 +2070,11 @@ async function syncImapMessages(
   } finally {
     clearInactivity();
     try {
-      conn?.lock.release();
+      connRef.current?.lock?.release();
     } catch {
       // ignore
     }
-    await safeCloseImap(conn?.imap || client);
+    await safeCloseImap(connRef.current?.imap || client);
   }
 
   console.log(`[IMAP sync] ${account.imap_host} synced ${syncedCount} messages in ${Date.now() - startedAt}ms`);

@@ -112,6 +112,28 @@ function buildRouteHash(route: AppRoute): string {
 const ONBOARDED_STORAGE_KEY = 'dailymail.onboarded.v1';
 const ONBOARDING_FOCUS_KEY = 'dailymail.onboarding.focus.v1';
 const WELCOME_AHA_DISMISSED_KEY = 'dailymail.welcome_aha_dismissed.v1';
+const ACTIVE_ACCOUNT_STORAGE_KEY = 'dailymail.active_account.v1';
+
+function readStoredAccountId(): string | null {
+  try {
+    const raw = localStorage.getItem(ACTIVE_ACCOUNT_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredAccountId(accountId: string | null): void {
+  try {
+    if (accountId) {
+      localStorage.setItem(ACTIVE_ACCOUNT_STORAGE_KEY, accountId);
+    } else {
+      localStorage.removeItem(ACTIVE_ACCOUNT_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function readStoredFocus(): OnboardingFocusId[] {
   try {
@@ -225,17 +247,34 @@ export function App() {
     document.documentElement.setAttribute('data-theme', resolved);
   }, [profile?.theme]);
 
+  // Persist selected mailbox ("all" or specific account ID) across reloads and sessions
+  useEffect(() => {
+    if (activeAccountId) {
+      writeStoredAccountId(activeAccountId);
+    }
+  }, [activeAccountId]);
+
   const loadAccounts = useCallback(async (preferredId?: string) => {
     const res = await api.getAccounts();
     setAccounts(res.accounts);
-    if (preferredId && (preferredId === 'all' || res.accounts.some((a) => a.id === preferredId))) {
+    const isValidSelection = (id: string | null | undefined): id is string =>
+      Boolean(
+        id &&
+          ((id === 'all' && res.accounts.length > 1) || res.accounts.some((a) => a.id === id))
+      );
+
+    if (isValidSelection(preferredId)) {
       setActiveAccountId(preferredId);
     } else if (res.accounts.length > 0) {
-      setActiveAccountId((curr) =>
-        curr && (curr === 'all' || res.accounts.some((a) => a.id === curr)) ? curr : res.accounts[0].id
-      );
+      const storedId = readStoredAccountId();
+      setActiveAccountId((curr) => {
+        if (isValidSelection(curr)) return curr;
+        if (isValidSelection(storedId)) return storedId;
+        return res.accounts.length > 1 ? 'all' : res.accounts[0].id;
+      });
     } else {
       setActiveAccountId(null);
+      writeStoredAccountId(null);
     }
     return res.accounts;
   }, []);
@@ -713,9 +752,18 @@ export function App() {
           wasSyncing = false;
           if (!manualSyncInFlightRef.current) setSyncing(false);
           setAccounts(res.accounts);
+          threadsCacheRef.current.clear();
+          threadDetailCacheRef.current.clear();
           const q = latestQueryRef.current;
           await q.loadThreads(activeAccountId, q.currentViewParam, q.searchQuery, { silent: true });
           void q.loadBriefing(activeAccountId, true);
+          if (q.selectedThreadId) {
+            void api.getThread(q.selectedThreadId).then((r) => {
+              threadDetailCacheRef.current.set(r.thread.id, { thread: r.thread, messages: r.messages });
+              setSelectedThread(r.thread);
+              setSelectedMessages(r.messages);
+            }).catch(() => {});
+          }
           if (curr?.syncError) {
             q.pushToast(curr.syncError);
           } else {
@@ -868,10 +916,19 @@ export function App() {
     setSyncing(true);
     try {
       const res = await api.syncAccount(activeAccountId);
+      threadsCacheRef.current.clear();
+      threadDetailCacheRef.current.clear();
       const latest = latestQueryRef.current;
       await latest.loadThreads(activeAccountId, latest.currentViewParam, latest.searchQuery, { silent: true });
       if (activeNav === 'today') {
         void loadBriefing(activeAccountId, true);
+      }
+      if (latest.selectedThreadId) {
+        void api.getThread(latest.selectedThreadId).then((r) => {
+          threadDetailCacheRef.current.set(r.thread.id, { thread: r.thread, messages: r.messages });
+          setSelectedThread(r.thread);
+          setSelectedMessages(r.messages);
+        }).catch(() => {});
       }
       if (res.syncedCount && res.syncedCount > 0) {
         pushToast(`Synced ${res.syncedCount} new emails`);

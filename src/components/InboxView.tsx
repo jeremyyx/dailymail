@@ -1053,43 +1053,9 @@ export const InboxView: React.FC<Props> = ({
                         )}
                       </div>
 
-                      {/* High-utility inline chips: mailbox badge (All Inboxes), 2FA copy button & user custom labels */}
-                      {(showAccountBadges && threadAccount || t.otpCode || t.labels.length > 0 || t.snoozedUntil) && (
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
-                          {showAccountBadges && threadAccount && (
-                            <span
-                              title={`Mailbox: ${threadAccount.name ? `${threadAccount.name} (${threadAccount.email})` : threadAccount.email}`}
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 4,
-                                height: 19,
-                                padding: '0 6px',
-                                borderRadius: 'var(--radius-6)',
-                                border: '1px solid var(--border-subtle)',
-                                background: 'var(--fill-bg)',
-                                fontSize: 11,
-                                fontWeight: 500,
-                                color: 'var(--text-secondary)',
-                                whiteSpace: 'nowrap',
-                                maxWidth: 112,
-                              }}
-                            >
-                              <span
-                                style={{
-                                  width: 6,
-                                  height: 6,
-                                  borderRadius: 99,
-                                  background: getAccountColor(threadAccount.id, accounts),
-                                  flexShrink: 0,
-                                }}
-                              />
-                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                {getShortAccountLabel(threadAccount)}
-                              </span>
-                            </span>
-                          )}
-
+                      {/* High-utility inline chips: 2FA copy button, labels & snooze first; mailbox badge anchored last so the column stays flush-aligned */}
+                      {(t.otpCode || t.labels.length > 0 || t.snoozedUntil || (showAccountBadges && threadAccount)) && (
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                           {t.otpCode && (
                             <button
                               type="button"
@@ -1146,6 +1112,40 @@ export const InboxView: React.FC<Props> = ({
                             >
                               <Clock size={11} />
                               <span>{formatShortTime(t.snoozedUntil)}</span>
+                            </span>
+                          )}
+
+                          {showAccountBadges && threadAccount && (
+                            <span
+                              title={`Mailbox: ${threadAccount.name ? `${threadAccount.name} (${threadAccount.email})` : threadAccount.email}`}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                height: 19,
+                                padding: '0 6px',
+                                borderRadius: 'var(--radius-6)',
+                                border: '1px solid var(--border-subtle)',
+                                background: 'var(--fill-bg)',
+                                fontSize: 11,
+                                fontWeight: 500,
+                                color: 'var(--text-secondary)',
+                                whiteSpace: 'nowrap',
+                                maxWidth: 112,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 99,
+                                  background: getAccountColor(threadAccount.id, accounts),
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {getShortAccountLabel(threadAccount, accounts)}
+                              </span>
                             </span>
                           )}
                         </div>

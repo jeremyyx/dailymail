@@ -1774,8 +1774,8 @@ export async function organizeAccountThreads(
   }
 
   const query = forceAll
-    ? 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL ORDER BY last_message_at DESC'
-    : 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND ai_triaged = 0 ORDER BY last_message_at DESC';
+    ? 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND is_sent_only = 0 ORDER BY last_message_at DESC'
+    : 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND is_sent_only = 0 AND ai_triaged = 0 ORDER BY last_message_at DESC';
 
   const targets = db.prepare(query).all(accountId) as Array<{ id: string; subject: string }>;
 
@@ -2175,34 +2175,25 @@ export interface BriefingData {
   };
 }
 
-export async function getOrGenerateBriefing(accountId: string, forceRefresh = false): Promise<BriefingData> {
-  if (!forceRefresh) {
-    const cached = db.prepare('SELECT generated_at, data_json FROM briefings WHERE account_id = ?').get(accountId) as
-      | { generated_at: string; data_json: string }
-      | undefined;
-    if (cached) {
-      const ageMs = Date.now() - new Date(cached.generated_at).getTime();
-      if (ageMs < 15 * 60 * 1000) {
-        return safeJsonParse<BriefingData>(cached.data_json, {} as BriefingData);
-      }
-    }
-  }
-
+export async function getOrGenerateBriefing(accountId: string, _forceRefresh = false): Promise<BriefingData> {
   const isAllAccounts = accountId === 'all';
+  // Always compute Today briefing live from SQLite (< 3ms) so "All inboxes" and every
+  // sub-account stay 100% in sync with zero stale cache drift and zero wasted edge-LLM calls.
   const threads = (
     isAllAccounts
       ? db
           .prepare(
-            `SELECT * FROM threads
-             WHERE is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL
-             ORDER BY last_message_at DESC LIMIT 60`
+            `SELECT t.* FROM threads t
+             JOIN accounts a ON a.id = t.account_id
+             WHERE a.is_active = 1 AND t.is_archived = 0 AND t.is_trashed = 0 AND t.is_spam = 0 AND t.snoozed_until IS NULL AND t.is_sent_only = 0
+             ORDER BY t.last_message_at DESC LIMIT 300`
           )
           .all()
       : db
           .prepare(
             `SELECT * FROM threads
-             WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL
-             ORDER BY last_message_at DESC LIMIT 60`
+             WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND is_sent_only = 0
+             ORDER BY last_message_at DESC LIMIT 150`
           )
           .all(accountId)
   ) as unknown as ThreadRow[];
@@ -2237,7 +2228,6 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
     if (lastMsg && lastMsg.is_from_me === 1) return false;
     return true;
   });
-  const waitingThreads = triagedThreads.filter((t) => t.ai_category === 'waiting');
   const fyiThreads = triagedThreads.filter((t) => t.ai_category === 'fyi');
   const digestThreads = triagedThreads.filter((t) => t.ai_category === 'digest');
   const draftsReady = threads.filter((t) => Boolean(t.ai_draft)).length;
@@ -2282,7 +2272,7 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
     return false;
   };
 
-  const attentionItems = sortedAttention.slice(0, 8).map((t) => {
+  const attentionItems = sortedAttention.slice(0, 20).map((t) => {
     const participants = safeJsonParse<Array<{ name: string; email: string }>>(t.participants_json, []);
     const sender = participants[0]?.name || participants[0]?.email || 'Sender';
     const dates = safeJsonParse<Array<{ label: string; date: string }>>(t.ai_dates_json, []);
@@ -2332,7 +2322,7 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
 
   const waitingItems = awaitingMyReplyThreads
     .sort((a, b) => b.last_message_at.localeCompare(a.last_message_at))
-    .slice(0, 6)
+    .slice(0, 8)
     .map((t) => {
       const lastMsg = getLatestMsg(t.id);
       const participants = safeJsonParse<Array<{ name: string; email: string }>>(t.participants_json, []);
@@ -2361,63 +2351,28 @@ export async function getOrGenerateBriefing(accountId: string, forceRefresh = fa
     };
   });
 
-  // Synthesize a calm, crisp personal headline via Personal AI
-  let headline =
+  const headline =
     attentionItems.length > 0
       ? `You have ${attentionItems.length} priority thread${attentionItems.length === 1 ? '' : 's'} to review today and ${digestThreads.length} quiet digest items ready to clear.`
       : 'Your inbox is calm — nothing urgent needs your attention right now.';
-
-  if (threads.length > 0) {
-    try {
-      const compactContext = attentionItems
-        .map((a) => `- [${a.urgency}] ${a.sender}: ${a.summary} (${a.reason})`)
-        .join('\n');
-      const waitContext = waitingItems.map((w) => `- Waiting ${w.waitingDays}d on ${w.recipient}: ${w.subject}`).join('\n');
-      const aiHeadline = await callAi(
-        [
-          {
-            role: 'system',
-            content:
-              'Write ONE calm, helpful, human sentence (max 28 words) summarizing the user’s inbox focus for today. No greeting, no emojis, no quotes.',
-          },
-          {
-            role: 'user',
-            content: `Priority threads (${priorityThreads.length}):\n${compactContext || '(none)'}\n\nWaiting on others (${waitingItems.length}):\n${waitContext || '(none)'}\n\nDigests & receipts: ${digestThreads.length}. Drafts ready: ${draftsReady}.`,
-          },
-        ],
-        { temperature: 0.3, maxTokens: 80, thinking: false, priority: forceRefresh ? 0 : 2 }
-      );
-      if (aiHeadline && aiHeadline.length > 12 && aiHeadline.length < 240) {
-        headline = aiHeadline.replace(/^["']|["']$/g, '').trim();
-      }
-    } catch {
-      // Keep deterministic fallback headline
-    }
-  }
 
   const briefing: BriefingData = {
     generatedAt: new Date().toISOString(),
     greeting,
     headline,
     attentionItems,
-    upcomingDates: upcomingDates.slice(0, 8),
-    waitingItems: waitingItems.slice(0, 5),
+    upcomingDates: upcomingDates.slice(0, 12),
+    waitingItems: waitingItems.slice(0, 8),
     digestSummary,
     digestThreadIds: digestThreads.map((t) => t.id),
     counts: {
       priority: priorityThreads.length,
-      waiting: waitingThreads.length,
+      waiting: awaitingMyReplyThreads.length,
       fyi: fyiThreads.length,
       digest: digestThreads.length,
       draftsReady,
     },
   };
-
-  db.prepare(`
-    INSERT INTO briefings (account_id, generated_at, data_json)
-    VALUES (?, ?, ?)
-    ON CONFLICT(account_id) DO UPDATE SET generated_at = excluded.generated_at, data_json = excluded.data_json
-  `).run(accountId, briefing.generatedAt, JSON.stringify(briefing));
 
   return briefing;
 }

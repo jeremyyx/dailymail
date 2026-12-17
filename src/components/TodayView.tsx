@@ -139,24 +139,27 @@ export const TodayView: React.FC<Props> = ({
     [briefing?.digestThreadIds]
   );
 
-  const waitingItems = useMemo(
-    () => (briefing?.waitingItems || []).filter((w) => !commitmentThreadIds.has(w.threadId)),
-    [briefing?.waitingItems, commitmentThreadIds]
-  );
-
-  const waitingThreadIdSet = useMemo(
-    () => new Set(waitingItems.map((w) => w.threadId)),
-    [waitingItems]
-  );
-
-  // Deduplicate Priority items against Follow-ups and Awaiting reply so the same email never appears twice
+  // Priority takes precedence over Awaiting reply so Priority never displays "Priority 5 / Inbox clear"
+  // when all 5 priority emails also have ai_needs_reply = 1.
   const attentionItems = useMemo(() => {
     const raw = briefing?.attentionItems || [];
-    const filtered = raw.filter(
-      (item) => !commitmentThreadIds.has(item.threadId) && !waitingThreadIdSet.has(item.threadId)
-    );
-    return filtered.slice(0, 6);
-  }, [briefing?.attentionItems, commitmentThreadIds, waitingThreadIdSet]);
+    const deduped = raw.filter((item) => !commitmentThreadIds.has(item.threadId));
+    return (deduped.length > 0 ? deduped : raw).slice(0, 6);
+  }, [briefing?.attentionItems, commitmentThreadIds]);
+
+  const attentionThreadIdSet = useMemo(
+    () => new Set(attentionItems.map((a) => a.threadId)),
+    [attentionItems]
+  );
+
+  // Awaiting reply surfaces other unanswered threads not already shown in Follow-ups or Priority
+  const waitingItems = useMemo(
+    () =>
+      (briefing?.waitingItems || []).filter(
+        (w) => !commitmentThreadIds.has(w.threadId) && !attentionThreadIdSet.has(w.threadId)
+      ),
+    [briefing?.waitingItems, commitmentThreadIds, attentionThreadIdSet]
+  );
 
   // Curate Upcoming Dates: drop past dates, drop newsletter/digest spam dates, and collapse multiple milestones from the same email
   const curatedDates = useMemo(() => {
