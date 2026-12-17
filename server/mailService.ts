@@ -2480,7 +2480,15 @@ export async function respondToCalendarInvite(params: {
 
 type ThreadFlagAction = { read?: boolean; starred?: boolean; archived?: boolean; trashed?: boolean; spam?: boolean };
 
-const pendingOutlookActions = new Map<string, Promise<void>>();
+export const outlookBulkActions: ReadonlyMap<string, ThreadFlagAction> = new Map([
+  ['archive', { archived: true, read: true }], ['unarchive', { archived: false }],
+  ['trash', { trashed: true, read: true }], ['restore', { trashed: false, spam: false, archived: false }],
+  ['spam', { spam: true, read: true }], ['notSpam', { spam: false }],
+  ['markRead', { read: true }], ['markUnread', { read: false }],
+  ['star', { starred: true }], ['unstar', { starred: false }],
+]);
+
+const pendingOutlookActions = new Map<string, { action: ThreadFlagAction; result: Promise<void> }>();
 
 // Wait for the original move before sending Undo, even if the first request is still in flight.
 export async function syncOutlookThreadAction(threadId: string, action: ThreadFlagAction): Promise<boolean> {
@@ -2490,12 +2498,18 @@ export async function syncOutlookThreadAction(threadId: string, action: ThreadFl
   `).get(threadId);
   if (!account) return false;
   const previous = pendingOutlookActions.get(threadId);
-  const pending = (previous ?? Promise.resolve()).catch(() => {}).then(() =>
+  // Undo depends on a successful move. Independent actions can still run after a failure.
+  const undo = (previous?.action.trashed && action.trashed === false) ||
+    (previous?.action.archived && action.archived === false) ||
+    (previous?.action.spam && action.spam === false);
+  const ready = previous?.result ?? Promise.resolve();
+  const result = (undo ? ready : ready.catch(() => {})).then(() =>
     syncThreadFlagToServerIfEnabled(String(account.id), threadId, action)
   );
+  const pending = { action, result };
   pendingOutlookActions.set(threadId, pending);
   try {
-    await pending;
+    await result;
     return true;
   } finally {
     if (pendingOutlookActions.get(threadId) === pending) pendingOutlookActions.delete(threadId);
@@ -2582,7 +2596,13 @@ export async function syncThreadFlagToServerIfEnabled(
       if (action.trashed) destination = 'deleteditems';
       else if (action.archived) destination = 'archive';
       else if (action.spam) destination = 'junkemail';
-      else if (action.trashed === false || action.archived === false || action.spam === false) destination = 'inbox';
+      else if (action.trashed === false || action.archived === false || action.spam === false) {
+        // A stale Undo must not pull mail out of a custom folder after a failed move.
+        const thread = db.prepare('SELECT is_trashed, is_archived, is_spam FROM threads WHERE id = ?').get(threadId);
+        if ((action.trashed === false && thread?.is_trashed) ||
+            (action.archived === false && thread?.is_archived) ||
+            (action.spam === false && thread?.is_spam)) destination = 'inbox';
+      }
 
       const patch: Record<string, unknown> = {};
       if (action.read !== undefined) patch.isRead = action.read;

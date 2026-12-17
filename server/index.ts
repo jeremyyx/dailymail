@@ -61,6 +61,7 @@ import {
   sendEmailMessage,
   syncMailAccount,
   syncThreadFlagToServerIfEnabled,
+  outlookBulkActions,
   syncOutlookThreadAction,
   testImapSmtpConnection,
 } from './mailService.ts';
@@ -1364,7 +1365,7 @@ app.post('/api/threads/bulk-archive', async (req, res) => {
   const stmt = db.prepare('UPDATE threads SET is_archived = 1, is_unread = 0 WHERE id = ?');
   for (const tid of threadIds) {
     try {
-      await syncOutlookThreadAction(String(tid), { archived: true });
+      await syncOutlookThreadAction(String(tid), outlookBulkActions.get('archive')!);
     } catch {
       res.status(502).json({ error: 'Outlook could not archive all conversations. Please sync and try again.' });
       return;
@@ -1386,14 +1387,7 @@ app.post('/api/threads/bulk-action', async (req, res) => {
     return;
   }
 
-  const outlookActions = new Map([
-    ['archive', { archived: true }], ['unarchive', { archived: false }],
-    ['trash', { trashed: true }], ['restore', { trashed: false }],
-    ['spam', { spam: true }], ['notSpam', { spam: false }],
-    ['markRead', { read: true }], ['markUnread', { read: false }],
-    ['star', { starred: true }], ['unstar', { starred: false }],
-  ]);
-  const outlookAction = outlookActions.get(action);
+  const outlookAction = outlookBulkActions.get(action);
   for (const rawId of threadIds) {
     const tid = String(rawId);
     if (outlookAction) {

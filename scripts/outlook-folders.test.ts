@@ -13,7 +13,7 @@ test('Direct Outlook OAuth folder sync', async (t) => {
     rmSync(dataDir, { recursive: true, force: true });
   });
   const { encryptSecret } = await import('../server/crypto.ts');
-  const { syncMailAccount, syncOutlookThreadAction } = await import('../server/mailService.ts');
+  const { syncMailAccount, syncOutlookThreadAction, outlookBulkActions } = await import('../server/mailService.ts');
   const now = new Date().toISOString();
   db.prepare(`
     INSERT INTO accounts (id, name, email, provider, auth_type, encrypted_secret, created_at, two_way_sync)
@@ -252,6 +252,33 @@ test('Direct Outlook OAuth folder sync', async (t) => {
     assert.equal(moves.length, 7);
     db.prepare("UPDATE accounts SET provider = 'outlook'").run();
     moveFails = false;
+  });
+
+  await t.test('Undo does not move mail to Inbox after a rejected move', async () => {
+    for (const key of ['trashed', 'archived', 'spam']) {
+      moveFails = true;
+      const before = moves.length;
+      const move = syncOutlookThreadAction(threadId, { [key]: true });
+      const undo = syncOutlookThreadAction(threadId, { [key]: false });
+      await Promise.all([assert.rejects(move, /403/), assert.rejects(undo, /403/)]);
+      moveFails = false;
+      // The original toast can still offer Undo after the failed request has settled.
+      await syncOutlookThreadAction(threadId, { [key]: false });
+      assert.equal(moves.length, before + 1);
+    }
+  });
+
+  await t.test('bulk moves mark messages read in Outlook just as they do locally', async () => {
+    for (const [action, destination] of [['archive', 'archive'], ['trash', 'deleteditems'], ['spam', 'junkemail']]) {
+      const before = patches.length;
+      await syncOutlookThreadAction(threadId, outlookBulkActions.get(action)!);
+      assert.deepEqual(patches.slice(before), [{ isRead: true }]);
+      assert.equal(moves.at(-1), destination);
+      const restore = action === 'archive' ? 'unarchive' : 'restore';
+      await syncOutlookThreadAction(threadId, outlookBulkActions.get(restore)!);
+      assert.equal(moves.at(-1), 'inbox');
+      assert.deepEqual(flags(), [0, 0, 0]);
+    }
   });
 
   await t.test('distinct Graph IDs survive a shared Internet Message-ID across syncs', async () => {
