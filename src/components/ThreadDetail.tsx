@@ -1702,8 +1702,8 @@ export const ThreadDetail: React.FC<Props> = ({
               );
             })()}
 
-            {messages.map((m, msgIdx) => {
-              const isLatest = msgIdx === messages.length - 1;
+            {[...messages].reverse().map((m, revIdx) => {
+              const isLatest = revIdx === 0;
               const isExpanded = messages.length === 1 || expandedMessageIds.has(m.id) || (expandedMessageIds.size === 0 && isLatest);
 
               if (!isExpanded) {
