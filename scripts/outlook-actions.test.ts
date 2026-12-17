@@ -19,8 +19,7 @@ test('Outlook two-way actions through the threads API', async (t) => {
   let failMethod = 'POST';
   t.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
     const url = new URL(input);
-    const body = JSON.parse(String(init.body));
-    calls.push([init.method, url.origin + url.pathname, JSON.stringify(body)].join(' '));
+    calls.push([init.method, url.origin + url.pathname, init.body].join(' '));
     return new Response(null, { status: init.method === failMethod ? 403 : 200 });
   });
 
@@ -85,4 +84,45 @@ test('Outlook two-way actions through the threads API', async (t) => {
       });
     }
   }
+
+  for (const route of ['bulk-archive', 'bulk-action']) {
+    await t.test(`${route} keeps non-Graph and disabled accounts local`, async () => {
+      calls.length = 0;
+      db.exec('UPDATE threads SET is_archived = 0, is_unread = 1');
+      assert.equal(await api(route, { accountId: 'all', threadIds: others, action: 'archive' }), 200);
+      for (const id of others) assert.deepEqual(flags(id), [1, 0]);
+      assert.deepEqual(flags('direct'), [0, 1]);
+      assert.deepEqual(calls, []);
+    });
+  }
+
+  await t.test('a rejected read PATCH stops the move and leaves local flags unchanged', async () => {
+    calls.length = 0;
+    failMethod = 'PATCH';
+    assert.equal(await api('direct', { isArchived: true, isUnread: false }), 502);
+    assert.deepEqual(calls, [archive[0]]);
+    assert.deepEqual(flags('direct'), [0, 1]);
+  });
+
+  await t.test('failed archive and stale Undo never move custom-folder mail to Inbox', async () => {
+    calls.length = 0;
+    failMethod = 'POST';
+    assert.equal(await api('direct', { isArchived: true, isUnread: false }), 502);
+    failMethod = '';
+    assert.equal(await api('direct', { isArchived: false }), 200);
+    assert.deepEqual(flags('direct'), [0, 1]);
+    assert.deepEqual(calls, archive);
+  });
+
+  await t.test('successful bulk archive and restore keep read status and isolate the disabled mailbox', async () => {
+    calls.length = 0;
+    failMethod = '';
+    db.exec('UPDATE threads SET is_archived = 0, is_unread = 1');
+    const threadIds = ['disabled', 'direct'];
+    assert.equal(await api('bulk-archive', { accountId: 'all', threadIds }), 200);
+    for (const id of threadIds) assert.deepEqual(flags(id), [1, 0]);
+    assert.equal(await api('bulk-action', { threadIds, action: 'restore' }), 200);
+    for (const id of threadIds) assert.deepEqual(flags(id), [0, 0]);
+    assert.deepEqual(calls, [...archive, `POST ${graph}/move {"destinationId":"inbox"}`]);
+  });
 });

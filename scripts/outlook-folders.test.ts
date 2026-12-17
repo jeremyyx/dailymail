@@ -7,6 +7,8 @@ import test from 'node:test';
 test('Direct Outlook OAuth folder sync', async (t) => {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'dailymail-outlook-'));
   process.env.DATA_DIR = dataDir;
+  process.env.DB_PATH = path.join(dataDir, 'test.db');
+  process.env.ATTACHMENTS_DIR = path.join(dataDir, 'attachments');
   const { db } = await import('../server/db.ts');
   t.after(() => {
     db.close();
@@ -281,6 +283,51 @@ test('Direct Outlook OAuth folder sync', async (t) => {
     }
   });
 
+  await t.test('Undo waits until Graph confirms the move', async (t) => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const destinations: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+      const destination = JSON.parse(String(options.body)).destinationId;
+      destinations.push(destination);
+      if (destination === 'deleteditems') await gate;
+      return new Response(null, { status: 201 });
+    });
+    const move = syncOutlookThreadAction(threadId, { trashed: true });
+    const undo = syncOutlookThreadAction(threadId, { trashed: false });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(destinations, ['deleteditems']);
+    assert.deepEqual(flags(), [0, 0, 0]);
+    release();
+    await Promise.all([move, undo]);
+    assert.deepEqual(destinations, ['deleteditems', 'inbox']);
+    assert.deepEqual(flags(), [0, 0, 0]);
+  });
+
+  await t.test('resync reflects a successful read PATCH even when the move fails', async (t) => {
+    message.isRead = false;
+    await sync();
+    assert.equal(status()[0], 1);
+    const original = globalThis.fetch;
+    const methods: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+      if (!options.method) return original(url, options);
+      methods.push(options.method);
+      if (options.method === 'PATCH') {
+        message.isRead = JSON.parse(String(options.body)).isRead;
+        return new Response(null, { status: 200 });
+      }
+      return new Response(null, { status: 403 });
+    });
+    await assert.rejects(syncOutlookThreadAction(threadId, { archived: true, read: true }), /403/);
+    assert.deepEqual(methods, ['PATCH', 'POST']);
+    assert.deepEqual(flags(), [0, 0, 0]);
+    assert.equal(status()[0], 1);
+    await sync();
+    assert.deepEqual(flags(), [0, 0, 0]);
+    assert.equal(status()[0], 0);
+  });
+
   await t.test('distinct Graph IDs survive a shared Internet Message-ID across syncs', async () => {
     recent = true;
     const copy = { ...message, id: 'copy-1', internetMessageId: '<copies@example.com>' };
@@ -291,5 +338,29 @@ test('Direct Outlook OAuth folder sync', async (t) => {
     assert.equal((await sync()).syncedCount, 0);
     const rows = db.prepare('SELECT id FROM messages WHERE message_id_header = ? ORDER BY id').all(copy.internetMessageId);
     assert.deepEqual(rows.map(row => row.id), ['ms-msg-copy-1', 'ms-msg-copy-2']);
+  });
+
+  await t.test('resync keeps an active sibling visible after a partial conversation move', async (t) => {
+    const original = globalThis.fetch;
+    const attempted: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+      if (options.method !== 'POST') return original(url, options);
+      const id = new URL(url).pathname.split('/').at(-2)!;
+      attempted.push(id);
+      assert.equal(JSON.parse(String(options.body)).destinationId, 'deleteditems');
+      if (attempted.length === 2) return new Response(null, { status: 403 });
+      const moved = [message, ...copies].find(item => item.id === id);
+      assert.ok(moved);
+      moved.parentFolderId = 'deleteditems-id';
+      return new Response(null, { status: 201 });
+    });
+    await assert.rejects(syncOutlookThreadAction(threadId, { trashed: true }), /403/);
+    assert.equal(new Set(attempted).size, 2);
+    assert.deepEqual(flags(), [0, 0, 0]);
+    assert.equal((await sync()).syncedCount, 0);
+    assert.deepEqual(flags(), [0, 0, 0]);
+    for (const item of [message, ...copies]) item.parentFolderId = 'deleteditems-id';
+    await sync();
+    assert.deepEqual(flags(), [0, 1, 0]);
   });
 });
