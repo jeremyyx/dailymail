@@ -1029,7 +1029,7 @@ app.get('/api/threads', (req, res) => {
     });
     rows.sort((a, b) => b.last_message_at.localeCompare(a.last_message_at));
   } else {
-    const activeClause = `${accWhere} AND is_trashed = 0 AND is_spam = 0 AND is_archived = 0 AND snoozed_until IS NULL`;
+    const activeClause = `${accWhere} AND is_trashed = 0 AND is_spam = 0 AND is_archived = 0 AND snoozed_until IS NULL AND (is_sent_only = 0 OR remind_if_no_reply_at IS NOT NULL)`;
     if (view === 'trash') {
       rows = db
         .prepare(`SELECT * FROM threads WHERE ${accWhere} AND is_trashed = 1 ORDER BY last_message_at DESC`)
@@ -1079,7 +1079,7 @@ app.get('/api/threads', (req, res) => {
     .prepare(
       `SELECT ai_category, is_unread, is_starred, ai_draft, ai_triaged
        FROM threads
-       WHERE ${accWhere} AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL`
+       WHERE ${accWhere} AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND (is_sent_only = 0 OR remind_if_no_reply_at IS NOT NULL)`
     )
     .all(...accArgs) as Array<{
     ai_category: string;

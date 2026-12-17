@@ -1774,8 +1774,8 @@ export async function organizeAccountThreads(
   }
 
   const query = forceAll
-    ? 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL ORDER BY last_message_at DESC'
-    : 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND ai_triaged = 0 ORDER BY last_message_at DESC';
+    ? 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND is_sent_only = 0 ORDER BY last_message_at DESC'
+    : 'SELECT id, subject FROM threads WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND is_sent_only = 0 AND ai_triaged = 0 ORDER BY last_message_at DESC';
 
   const targets = db.prepare(query).all(accountId) as Array<{ id: string; subject: string }>;
 
@@ -2185,14 +2185,14 @@ export async function getOrGenerateBriefing(accountId: string, _forceRefresh = f
           .prepare(
             `SELECT t.* FROM threads t
              JOIN accounts a ON a.id = t.account_id
-             WHERE a.is_active = 1 AND t.is_archived = 0 AND t.is_trashed = 0 AND t.is_spam = 0 AND t.snoozed_until IS NULL
+             WHERE a.is_active = 1 AND t.is_archived = 0 AND t.is_trashed = 0 AND t.is_spam = 0 AND t.snoozed_until IS NULL AND t.is_sent_only = 0
              ORDER BY t.last_message_at DESC LIMIT 300`
           )
           .all()
       : db
           .prepare(
             `SELECT * FROM threads
-             WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL
+             WHERE account_id = ? AND is_archived = 0 AND is_trashed = 0 AND is_spam = 0 AND snoozed_until IS NULL AND is_sent_only = 0
              ORDER BY last_message_at DESC LIMIT 150`
           )
           .all(accountId)
