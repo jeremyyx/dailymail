@@ -88,6 +88,7 @@ function sanitizeEmailHtml(rawHtml: string): string {
   clean = clean.replace(/prefers-color-scheme\s*:\s*dark/gi, 'prefers-color-scheme: disabled-dark');
 
   // Auto-collapse standard HTML quoted reply chains (Gmail, Outlook, Apple Mail, Yahoo) using zero-JS native <details>
+  // Guard: ONLY collapse if meaningful visible text exists BEFORE the quoted block so forwards/bottom-posts never collapse to an empty card!
   if (!clean.includes('tiiny-quote-collapse')) {
     const quoteWrappers = [
       /(<div[^>]*class=["'][^"']*\bgmail_quote\b[^"']*["'][^>]*>[\s\S]*$)/i,
@@ -96,7 +97,18 @@ function sanitizeEmailHtml(rawHtml: string): string {
       /(<blockquote[^>]*type=["']cite["'][^>]*>[\s\S]*?<\/blockquote>)/i,
     ];
     for (const re of quoteWrappers) {
-      if (re.test(clean)) {
+      const m = re.exec(clean);
+      if (m && m.index > 0) {
+        const beforeVisibleText = clean
+          .slice(0, m.index)
+          .replace(/<style\b[\s\S]*?<\/style>/gi, '')
+          .replace(/<head\b[\s\S]*?<\/head>/gi, '')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/&nbsp;|&#160;/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (beforeVisibleText.length < 4) continue;
+
         clean = clean.replace(re, (match) => {
           const trailingEnd = match.match(/(<\/body>\s*<\/html>\s*$|<\/body>\s*$)/i);
           if (trailingEnd) {
@@ -193,15 +205,27 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
   const [iframeLoaded, setIframeLoaded] = useState<boolean>(false);
   const [showSkeleton, setShowSkeleton] = useState<boolean>(false);
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const prevBodyHtmlRef = useRef<string | null>(bodyHtml);
 
   useEffect(() => {
     setViewMode(hasHtml ? 'html' : 'text');
     setQuoteExpanded(false);
-    setIframeLoaded(false);
+    // Only reset iframeLoaded when bodyHtml actually changed after mount — avoids racing fast srcDoc onLoad into permanent opacity: 0
+    if (prevBodyHtmlRef.current !== bodyHtml) {
+      prevBodyHtmlRef.current = bodyHtml;
+      setIframeLoaded(false);
+    }
     setShowSkeleton(false);
     if (!hasHtml) return;
     // Delay skeleton so fast local srcDoc loads never blink gray bars
     const t = setTimeout(() => setShowSkeleton(true), 180);
+    // Safety net: if srcDoc already finished loading synchronously, mark loaded immediately
+    const doc = iframeRef.current?.contentDocument;
+    if (doc && doc.readyState === 'complete' && (doc.body?.innerHTML?.length || 0) > 0) {
+      measureIframe();
+      setIframeLoaded(true);
+      setShowSkeleton(false);
+    }
     return () => clearTimeout(t);
   }, [hasHtml, bodyHtml]);
 

@@ -124,6 +124,24 @@ function getSnoozeOptions(): Array<{ label: string; iso: string }> {
   ];
 }
 
+function getCollapsedMessagePreview(bodyText: string): string {
+  const cleaned = (bodyText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(
+      (l) =>
+        l &&
+        !l.startsWith('>') &&
+        !/^On .+ wrote:$/i.test(l) &&
+        !/^-{2,}\s*Original Message/i.test(l) &&
+        !/^From:\s+/i.test(l)
+    )
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.slice(0, 140);
+}
+
 export const ThreadDetail: React.FC<Props> = ({
   thread,
   messages,
@@ -175,8 +193,43 @@ export const ThreadDetail: React.FC<Props> = ({
   const [modeNonce, setModeNonce] = useState(0);
   const [threadCommitments, setThreadCommitments] = useState<CommitmentItem[]>([]);
   const [nudgingCommitmentId, setNudgingCommitmentId] = useState<string | null>(null);
+  const [expandedMessageIds, setExpandedMessageIds] = useState<Set<string>>(new Set());
   const topBarRef = useRef<HTMLDivElement>(null);
   const autoBriefKeyRef = useRef<string>('');
+  const lastExpandedThreadRef = useRef<string>('');
+  const lastLatestMessageIdRef = useRef<string>('');
+
+  // Collapse older messages in multi-message threads so the latest reply is immediately visible above the fold
+  useEffect(() => {
+    const tid = thread?.id || '';
+    const latestId = messages.length > 0 ? messages[messages.length - 1].id : '';
+    if (!tid || !latestId) return;
+
+    if (lastExpandedThreadRef.current !== tid) {
+      lastExpandedThreadRef.current = tid;
+      lastLatestMessageIdRef.current = latestId;
+      setExpandedMessageIds(new Set([latestId]));
+    } else if (lastLatestMessageIdRef.current !== latestId) {
+      lastLatestMessageIdRef.current = latestId;
+      setExpandedMessageIds((prev) => {
+        const next = new Set(prev);
+        next.add(latestId);
+        return next;
+      });
+    }
+  }, [thread?.id, messages]);
+
+  const toggleMessageExpanded = (messageId: string) => {
+    setExpandedMessageIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(messageId)) {
+        next.delete(messageId);
+      } else {
+        next.add(messageId);
+      }
+      return next;
+    });
+  };
 
   // Auto-collapse AI summary on short 1-message threads; auto-expand on multi-message/long threads or open tasks
   useEffect(() => {
@@ -1611,9 +1664,154 @@ export const ThreadDetail: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Message List */}
+          {/* Message List (older messages collapsed to 1-line headers so the latest message is immediately in view) */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {messages.map((m) => (
+            {messages.length > 1 && (() => {
+              const latestId = messages[messages.length - 1]?.id;
+              const allExpanded = messages.every((m) => expandedMessageIds.has(m.id));
+              const collapsedCount = messages.filter((m) => !expandedMessageIds.has(m.id)).length;
+              return (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    padding: '0 2px',
+                  }}
+                >
+                  <span style={{ fontSize: 12, color: 'var(--text-tertiary)', fontWeight: 500 }}>
+                    {messages.length} messages
+                    {collapsedCount > 0 ? ` · ${collapsedCount} earlier collapsed` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    style={{ height: 24, padding: '0 8px', fontSize: 11.5, color: 'var(--text-secondary)' }}
+                    onClick={() => {
+                      if (allExpanded) {
+                        setExpandedMessageIds(new Set(latestId ? [latestId] : []));
+                      } else {
+                        setExpandedMessageIds(new Set(messages.map((m) => m.id)));
+                      }
+                    }}
+                  >
+                    {allExpanded ? 'Collapse earlier' : 'Expand all'}
+                  </button>
+                </div>
+              );
+            })()}
+
+            {messages.map((m, msgIdx) => {
+              const isLatest = msgIdx === messages.length - 1;
+              const isExpanded = messages.length === 1 || expandedMessageIds.has(m.id) || (expandedMessageIds.size === 0 && isLatest);
+
+              if (!isExpanded) {
+                const previewLine = getCollapsedMessagePreview(m.bodyText);
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => toggleMessageExpanded(m.id)}
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      background: m.isFromMe ? 'var(--fill-bg)' : 'var(--fill-container)',
+                      border: '1px solid var(--border-subtle)',
+                      borderRadius: 'var(--radius-10)',
+                      padding: '9px 14px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      cursor: 'pointer',
+                      minWidth: 0,
+                      transition: 'border-color 120ms ease, background-color 120ms ease',
+                    }}
+                    title="Click to expand earlier message"
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0, flex: 1 }}>
+                      <div
+                        style={{
+                          width: 24,
+                          height: 24,
+                          borderRadius: 'var(--radius-full)',
+                          background: m.isFromMe ? 'var(--fill-primary)' : 'var(--fill-bg)',
+                          color: m.isFromMe ? 'var(--text-primary-inverse)' : 'var(--text-primary)',
+                          border: m.isFromMe ? 'none' : '1px solid var(--border-default)',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          fontSize: 11,
+                          fontWeight: 600,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {(m.fromName || m.fromEmail).slice(0, 1).toUpperCase()}
+                      </div>
+                      <span
+                        style={{
+                          fontSize: 13,
+                          fontWeight: 560,
+                          color: 'var(--text-primary)',
+                          whiteSpace: 'nowrap',
+                          flexShrink: 0,
+                          maxWidth: 150,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {m.fromName || m.fromEmail}
+                      </span>
+                      {m.isFromMe && (
+                        <span className="pill pill-neutral" style={{ height: 17, fontSize: 10, flexShrink: 0 }}>
+                          You
+                        </span>
+                      )}
+                      {previewLine && (
+                        <span
+                          style={{
+                            fontSize: 12.5,
+                            color: 'var(--text-tertiary)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            minWidth: 0,
+                            flex: 1,
+                          }}
+                        >
+                          {previewLine}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexShrink: 0 }}>
+                      {m.attachments.length > 0 && (
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 3,
+                            fontSize: 11,
+                            color: 'var(--text-tertiary)',
+                          }}
+                        >
+                          <Paperclip size={11.5} />
+                          {m.attachments.length}
+                        </span>
+                      )}
+                      <span
+                        className="tabular-nums"
+                        style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)', whiteSpace: 'nowrap' }}
+                      >
+                        {formatFullDate(m.sentAt)}
+                      </span>
+                      <ChevronDown size={13} style={{ color: 'var(--icon-arrow)' }} />
+                    </div>
+                  </button>
+                );
+              }
+
+              return (
               <article
                 key={m.id}
                 style={{
@@ -1627,6 +1825,9 @@ export const ThreadDetail: React.FC<Props> = ({
                 }}
               >
                 <div
+                  onClick={messages.length > 1 ? () => toggleMessageExpanded(m.id) : undefined}
+                  role={messages.length > 1 ? 'button' : undefined}
+                  title={messages.length > 1 ? 'Click header to collapse message' : undefined}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
@@ -1634,6 +1835,7 @@ export const ThreadDetail: React.FC<Props> = ({
                     gap: 10,
                     marginBottom: 12,
                     minWidth: 0,
+                    cursor: messages.length > 1 ? 'pointer' : 'default',
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
@@ -1724,12 +1926,15 @@ export const ThreadDetail: React.FC<Props> = ({
                       )}
                     </div>
                   </div>
-                  <span
-                    className="tabular-nums"
-                    style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)', flexShrink: 0, whiteSpace: 'nowrap' }}
-                  >
-                    {formatFullDate(m.sentAt)}
-                  </span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    <span
+                      className="tabular-nums"
+                      style={{ font: 'var(--Label-regular)', color: 'var(--text-tertiary)', whiteSpace: 'nowrap' }}
+                    >
+                      {formatFullDate(m.sentAt)}
+                    </span>
+                    {messages.length > 1 && <ChevronUp size={13} style={{ color: 'var(--icon-arrow)' }} />}
+                  </div>
                 </div>
 
                 {/* Native Calendar Invitation Card (.ics) */}
@@ -2041,7 +2246,8 @@ export const ThreadDetail: React.FC<Props> = ({
                   </div>
                 )}
               </article>
-            ))}
+              );
+            })}
           </div>
         </div>
       </div>

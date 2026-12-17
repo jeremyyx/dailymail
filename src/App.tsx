@@ -752,9 +752,18 @@ export function App() {
           wasSyncing = false;
           if (!manualSyncInFlightRef.current) setSyncing(false);
           setAccounts(res.accounts);
+          threadsCacheRef.current.clear();
+          threadDetailCacheRef.current.clear();
           const q = latestQueryRef.current;
           await q.loadThreads(activeAccountId, q.currentViewParam, q.searchQuery, { silent: true });
           void q.loadBriefing(activeAccountId, true);
+          if (q.selectedThreadId) {
+            void api.getThread(q.selectedThreadId).then((r) => {
+              threadDetailCacheRef.current.set(r.thread.id, { thread: r.thread, messages: r.messages });
+              setSelectedThread(r.thread);
+              setSelectedMessages(r.messages);
+            }).catch(() => {});
+          }
           if (curr?.syncError) {
             q.pushToast(curr.syncError);
           } else {
@@ -907,10 +916,19 @@ export function App() {
     setSyncing(true);
     try {
       const res = await api.syncAccount(activeAccountId);
+      threadsCacheRef.current.clear();
+      threadDetailCacheRef.current.clear();
       const latest = latestQueryRef.current;
       await latest.loadThreads(activeAccountId, latest.currentViewParam, latest.searchQuery, { silent: true });
       if (activeNav === 'today') {
         void loadBriefing(activeAccountId, true);
+      }
+      if (latest.selectedThreadId) {
+        void api.getThread(latest.selectedThreadId).then((r) => {
+          threadDetailCacheRef.current.set(r.thread.id, { thread: r.thread, messages: r.messages });
+          setSelectedThread(r.thread);
+          setSelectedMessages(r.messages);
+        }).catch(() => {});
       }
       if (res.syncedCount && res.syncedCount > 0) {
         pushToast(`Synced ${res.syncedCount} new emails`);

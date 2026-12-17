@@ -998,12 +998,18 @@ app.get('/api/threads', (req, res) => {
       const like = `%${searchText}%`;
       const direct = db
         .prepare(
-          `SELECT * FROM threads
-           WHERE ${accWhere} AND is_trashed = 0 AND is_spam = 0
-             AND (subject LIKE ? OR snippet LIKE ? OR ai_summary LIKE ? OR participants_json LIKE ?)
-           ORDER BY last_message_at DESC LIMIT 80`
+          `SELECT * FROM threads t
+           WHERE ${isAllAccounts ? '1=1' : 't.account_id = ?'} AND t.is_trashed = 0 AND t.is_spam = 0
+             AND (
+               t.subject LIKE ? OR t.snippet LIKE ? OR t.ai_summary LIKE ? OR t.participants_json LIKE ?
+               OR EXISTS (
+                 SELECT 1 FROM messages m
+                 WHERE m.thread_id = t.id AND (m.body_text LIKE ? OR m.subject LIKE ? OR m.from_name LIKE ? OR m.from_email LIKE ?)
+               )
+             )
+           ORDER BY t.last_message_at DESC LIMIT 80`
         )
-        .all(...accArgs, like, like, like, like) as unknown as ThreadRow[];
+        .all(...accArgs, like, like, like, like, like, like, like, like) as unknown as ThreadRow[];
       for (const r of direct) baseCandidates.set(r.id, r);
     } else {
       const all = db
