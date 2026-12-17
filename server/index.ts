@@ -1363,12 +1363,13 @@ app.post('/api/threads/bulk-archive', async (req, res) => {
     return;
   }
   const stmt = db.prepare('UPDATE threads SET is_archived = 1, is_unread = 0 WHERE id = ?');
+  let outlookFailed = false;
   for (const tid of threadIds) {
     try {
       await syncOutlookThreadAction(String(tid), outlookBulkActions.get('archive')!);
     } catch {
-      res.status(502).json({ error: 'Outlook could not archive all conversations. Please sync and try again.' });
-      return;
+      outlookFailed = true;
+      continue;
     }
     stmt.run(String(tid));
   }
@@ -1376,6 +1377,10 @@ app.post('/api/threads/bulk-archive', async (req, res) => {
     db.prepare('DELETE FROM briefings WHERE account_id = ?').run(String(accountId));
   } else {
     db.prepare('DELETE FROM briefings').run();
+  }
+  if (outlookFailed) {
+    res.status(502).json({ error: 'Outlook could not archive all conversations. Please sync and try again.' });
+    return;
   }
   res.json({ archived: threadIds.length });
 });
@@ -1388,14 +1393,15 @@ app.post('/api/threads/bulk-action', async (req, res) => {
   }
 
   const outlookAction = outlookBulkActions.get(action);
+  let outlookFailed = false;
   for (const rawId of threadIds) {
     const tid = String(rawId);
     if (outlookAction) {
       try {
         await syncOutlookThreadAction(tid, outlookAction);
       } catch {
-        res.status(502).json({ error: 'Outlook could not update all conversations. Please sync and try again.' });
-        return;
+        outlookFailed = true;
+        continue;
       }
     }
     if (action === 'archive') {
@@ -1432,6 +1438,10 @@ app.post('/api/threads/bulk-action', async (req, res) => {
   }
 
   db.prepare('DELETE FROM briefings').run();
+  if (outlookFailed) {
+    res.status(502).json({ error: 'Outlook could not update all conversations. Please sync and try again.' });
+    return;
+  }
   res.json({ ok: true, affected: threadIds.length });
 });
 
