@@ -200,6 +200,7 @@ export function App() {
   const [rules, setRules] = useState<AiRule[]>([]);
 
   const [organizeStatus, setOrganizeStatus] = useState<OrganizeStatus | null>(null);
+  const [organizePollNonce, setOrganizePollNonce] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const manualSyncInFlightRef = useRef(false);
   const [oauthCaps, setOauthCaps] = useState<OAuthCapabilities | null>(null);
@@ -465,9 +466,9 @@ export function App() {
     [filterHasAttachment, filterUnreadOnly, activeLabelId, makeViewKey, profile?.desktopNotificationsEnabled]
   );
 
-  const loadBriefing = useCallback(async (accId: string, refresh = false) => {
+  const loadBriefing = useCallback(async (accId: string, refresh = false, options?: { silent?: boolean }) => {
     const reqSeq = ++briefingReqSeqRef.current;
-    setLoadingBriefing(true);
+    if (!options?.silent) setLoadingBriefing(true);
     try {
       const res = await api.getBriefing(accId, refresh);
       if (briefingReqSeqRef.current !== reqSeq) return;
@@ -475,7 +476,7 @@ export function App() {
     } catch {
       // ignore
     } finally {
-      if (briefingReqSeqRef.current === reqSeq) setLoadingBriefing(false);
+      if (!options?.silent && briefingReqSeqRef.current === reqSeq) setLoadingBriefing(false);
     }
   }, []);
 
@@ -654,9 +655,20 @@ export function App() {
     return () => clearTimeout(timer);
   }, [selectedThreadId, focusedThreadId, threads]);
 
+  // Keep auxiliary invoice & IM channel counts fresh for onboarding & Today First-Aha banner
+  const refreshAuxCounts = useCallback(async (accId: string) => {
+    const [expRes, chRes] = await Promise.all([
+      api.getExpenses(accId).catch(() => ({ expenses: [] })),
+      api.getNotificationChannels().catch(() => ({ channels: [] })),
+    ]);
+    setExpenseCount(expRes.expenses.length);
+    setHasImChannel(chRes.channels.some((c) => c.enabled));
+  }, []);
+
   // Keep latest state in a ref so background status pollers don't re-fire on every tab/thread click
   const latestQueryRef = useRef({
     accountId: activeAccountId,
+    activeNav,
     currentViewParam,
     searchQuery,
     selectedThreadId,
@@ -664,11 +676,15 @@ export function App() {
     syncing,
     loadThreads,
     loadBriefing,
+    loadCommitments,
+    loadScheduled,
     loadRules,
+    refreshAuxCounts,
     pushToast,
   });
   latestQueryRef.current = {
     accountId: activeAccountId,
+    activeNav,
     currentViewParam,
     searchQuery,
     selectedThreadId,
@@ -676,7 +692,10 @@ export function App() {
     syncing,
     loadThreads,
     loadBriefing,
+    loadCommitments,
+    loadScheduled,
     loadRules,
+    refreshAuxCounts,
     pushToast,
   };
 
@@ -689,16 +708,6 @@ export function App() {
     if (!activeAccountId) return;
     void loadLabels(activeAccountId);
   }, [activeAccountId, loadLabels]);
-
-  // Keep auxiliary invoice & IM channel counts fresh for onboarding & Today First-Aha banner
-  const refreshAuxCounts = useCallback(async (accId: string) => {
-    const [expRes, chRes] = await Promise.all([
-      api.getExpenses(accId).catch(() => ({ expenses: [] })),
-      api.getNotificationChannels().catch(() => ({ channels: [] })),
-    ]);
-    setExpenseCount(expRes.expenses.length);
-    setHasImChannel(chRes.channels.some((c) => c.enabled));
-  }, []);
 
   useEffect(() => {
     if (!activeAccountId) return;
@@ -726,74 +735,173 @@ export function App() {
     }
   }, [activeAccountId, activeNav, loadBriefing, loadCommitments, loadScheduled]);
 
-  // Poll account syncStatus when backend is actively syncing (only re-binds when account changes)
+  // Continuously watch backend background auto-sync (supports both "All inboxes" and single mailbox)
   useEffect(() => {
-    if (!activeAccountId || activeAccountId === 'all') {
+    if (!activeAccountId) {
       if (!manualSyncInFlightRef.current) setSyncing(false);
       return;
     }
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let inFlight = false;
     let wasSyncing = false;
-    let consecutiveErrors = 0;
+    let seededBaseline = false;
+    let hiddenAt: number | null = null;
+    let lastCheckedAt = 0;
+    const knownSyncedAt = new Map<string, string | null>();
+    const knownErrors = new Map<string, string | null>();
+    let lastAccountSignature = '';
 
-    const checkSync = async () => {
+    const IDLE_POLL_MS = 15_000;
+    const ACTIVE_POLL_MS = 1_500;
+
+    const scheduleNext = (delayMs: number) => {
+      if (!alive) return;
+      if (timer) clearTimeout(timer);
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      timer = setTimeout(() => {
+        void checkSync(false);
+      }, delayMs);
+    };
+
+    const refreshCurrentViews = async () => {
+      const q = latestQueryRef.current;
+      threadsCacheRef.current.clear();
+      threadDetailCacheRef.current.clear();
+      await q.loadThreads(activeAccountId, q.currentViewParam, q.searchQuery, { silent: true });
+      if (!alive) return;
+      void q.loadBriefing(activeAccountId, false, { silent: true });
+      void q.loadCommitments(activeAccountId);
+      if (q.activeNav === 'scheduled') {
+        void q.loadScheduled(activeAccountId);
+      }
+      void q.refreshAuxCounts(activeAccountId);
+      const openedId = latestQueryRef.current.selectedThreadId;
+      if (openedId) {
+        void api
+          .getThread(openedId)
+          .then((r) => {
+            threadDetailCacheRef.current.set(r.thread.id, { thread: r.thread, messages: r.messages });
+            if (latestQueryRef.current.selectedThreadId === openedId) {
+              setSelectedThread(r.thread);
+              setSelectedMessages(r.messages);
+            }
+          })
+          .catch(() => {});
+      }
+      // Wake organize poller in case background auto-sync triggered AI triage for new emails
+      setOrganizePollNonce((n) => n + 1);
+    };
+
+    const checkSync = async (forceRefreshAfterLongHide: boolean) => {
+      if (!alive || inFlight) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      inFlight = true;
+      lastCheckedAt = Date.now();
       try {
         const res = await api.getAccounts();
         if (!alive) return;
-        consecutiveErrors = 0;
-        const curr = res.accounts.find((a) => a.id === activeAccountId);
-        if (curr?.syncStatus === 'syncing') {
+
+        const relevant =
+          activeAccountId === 'all'
+            ? res.accounts.filter((a) => a.isActive && a.provider !== 'demo')
+            : res.accounts.filter((a) => a.id === activeAccountId);
+
+        const nextSignature = res.accounts
+          .map((a) => `${a.id}:${a.syncStatus}:${a.lastSyncedAt || ''}:${a.syncError || ''}:${a.isActive ? 1 : 0}`)
+          .join('|');
+        if (nextSignature !== lastAccountSignature) {
+          lastAccountSignature = nextSignature;
+          setAccounts(res.accounts);
+        }
+
+        let syncAdvanced = false;
+        let newSyncError: string | null = null;
+        for (const acc of relevant) {
+          const prevTs = knownSyncedAt.get(acc.id);
+          const nextTs = acc.lastSyncedAt ?? null;
+          if (seededBaseline && nextTs && nextTs !== prevTs) {
+            syncAdvanced = true;
+          }
+          knownSyncedAt.set(acc.id, nextTs);
+
+          const prevErr = knownErrors.get(acc.id) ?? null;
+          const nextErr = acc.syncError ?? null;
+          if (seededBaseline && nextErr && nextErr !== prevErr) {
+            newSyncError = nextErr;
+          }
+          knownErrors.set(acc.id, nextErr);
+        }
+        seededBaseline = true;
+
+        const anySyncing = relevant.some((a) => a.syncStatus === 'syncing');
+
+        if (anySyncing) {
           wasSyncing = true;
           setSyncing(true);
-          setAccounts(res.accounts);
-          timer = setTimeout(checkSync, 1500);
-        } else if (wasSyncing) {
-          wasSyncing = false;
-          if (!manualSyncInFlightRef.current) setSyncing(false);
-          setAccounts(res.accounts);
-          threadsCacheRef.current.clear();
-          threadDetailCacheRef.current.clear();
-          const q = latestQueryRef.current;
-          await q.loadThreads(activeAccountId, q.currentViewParam, q.searchQuery, { silent: true });
-          void q.loadBriefing(activeAccountId, true);
-          if (q.selectedThreadId) {
-            void api.getThread(q.selectedThreadId).then((r) => {
-              threadDetailCacheRef.current.set(r.thread.id, { thread: r.thread, messages: r.messages });
-              setSelectedThread(r.thread);
-              setSelectedMessages(r.messages);
-            }).catch(() => {});
-          }
-          if (curr?.syncError) {
-            q.pushToast(curr.syncError);
-          } else {
-            q.pushToast('Emails synced');
-          }
-        } else {
-          // Reconcile stale syncing UI if effect re-mounted after account switch or backend finished
-          if (!manualSyncInFlightRef.current) setSyncing(false);
+          scheduleNext(ACTIVE_POLL_MS);
+          return;
         }
+
+        const finishedSync = wasSyncing;
+        wasSyncing = false;
+        if (!manualSyncInFlightRef.current) setSyncing(false);
+
+        if ((finishedSync || syncAdvanced || forceRefreshAfterLongHide) && !manualSyncInFlightRef.current) {
+          await refreshCurrentViews();
+          if (newSyncError) {
+            latestQueryRef.current.pushToast(newSyncError);
+          }
+        }
+
+        scheduleNext(IDLE_POLL_MS);
       } catch {
         if (!alive) return;
-        consecutiveErrors++;
-        if (wasSyncing && consecutiveErrors < 3) {
-          timer = setTimeout(checkSync, 2000);
-        } else if (!manualSyncInFlightRef.current) {
+        if (!manualSyncInFlightRef.current) {
           wasSyncing = false;
           setSyncing(false);
         }
+        scheduleNext(IDLE_POLL_MS);
+      } finally {
+        inFlight = false;
       }
     };
 
-    void checkSync();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now();
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        return;
+      }
+      const awayMs = hiddenAt ? Date.now() - hiddenAt : 0;
+      hiddenAt = null;
+      void checkSync(awayMs >= 30_000);
+    };
+
+    const onWindowFocus = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastCheckedAt >= 5_000) {
+        void checkSync(false);
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onWindowFocus);
+    void checkSync(false);
+
     return () => {
       alive = false;
       if (timer) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onWindowFocus);
       if (!manualSyncInFlightRef.current) setSyncing(false);
     };
   }, [activeAccountId]);
 
-  // Poll organize job status while running (only re-binds when account changes)
+  // Poll organize job status while running (re-checks on account switch or after background sync)
   useEffect(() => {
     if (!activeAccountId) return;
     let active = true;
@@ -812,15 +920,24 @@ export function App() {
           timer = setTimeout(poll, 1400);
         } else if (wasRunning) {
           wasRunning = false;
+          threadsCacheRef.current.clear();
+          threadDetailCacheRef.current.clear();
           void q.loadThreads(activeAccountId, q.currentViewParam, q.searchQuery, { silent: true });
-          void q.loadBriefing(activeAccountId, true);
+          void q.loadBriefing(activeAccountId, false, { silent: true });
+          void q.loadCommitments(activeAccountId);
           void q.loadRules();
-          if (q.selectedThreadId) {
-            void api.getThread(q.selectedThreadId).then((r) => {
-              threadDetailCacheRef.current.set(r.thread.id, { thread: r.thread, messages: r.messages });
-              setSelectedThread(r.thread);
-              setSelectedMessages(r.messages);
-            });
+          const openedId = latestQueryRef.current.selectedThreadId;
+          if (openedId) {
+            void api
+              .getThread(openedId)
+              .then((r) => {
+                threadDetailCacheRef.current.set(r.thread.id, { thread: r.thread, messages: r.messages });
+                if (latestQueryRef.current.selectedThreadId === openedId) {
+                  setSelectedThread(r.thread);
+                  setSelectedMessages(r.messages);
+                }
+              })
+              .catch(() => {});
           }
           if (status.error) {
             q.pushToast(status.error);
@@ -841,7 +958,7 @@ export function App() {
       active = false;
       if (timer) clearTimeout(timer);
     };
-  }, [activeAccountId]);
+  }, [activeAccountId, organizePollNonce]);
 
   const handleRunOrganize = useCallback(
     async (forceAll = false) => {
