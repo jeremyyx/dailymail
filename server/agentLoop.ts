@@ -689,6 +689,39 @@ function toolProposeBatchEmailAction(
 // Main 40-Step ReAct Agent Loop
 // ============================================================================
 
+function defaultToolStatusLabel(toolName: string, isZh: boolean): string {
+  const enMap: Record<string, string> = {
+    search_emails: 'Scanning inbox emails...',
+    read_threads: 'Reading email details...',
+    list_commitments: 'Checking follow-ups & commitments...',
+    list_expenses: 'Checking expenses & receipts...',
+    get_calendar_availability: 'Checking calendar availability...',
+    list_im_channels: 'Checking connected IM channels...',
+    list_rules: 'Checking automation rules...',
+    list_labels: 'Checking labels...',
+    send_im_message: 'Sending IM notification...',
+    send_im_brief: 'Sending daily brief...',
+    create_rule: 'Creating automation rule...',
+    propose_batch_email_action: 'Preparing review checklist...',
+  };
+  const zhMap: Record<string, string> = {
+    search_emails: '正在扫描收件箱邮件…',
+    read_threads: '正在阅读邮件详情…',
+    list_commitments: '正在查看待办与跟进事项…',
+    list_expenses: '正在查看报销与发票记录…',
+    get_calendar_availability: '正在查看日程空闲时间…',
+    list_im_channels: '正在检查已连接的 IM 通道…',
+    list_rules: '正在查看自动化规则…',
+    list_labels: '正在查看邮件标签…',
+    send_im_message: '正在发送 IM 通知…',
+    send_im_brief: '正在发送每日简报…',
+    create_rule: '正在创建自动化规则…',
+    propose_batch_email_action: '正在生成待确认清单…',
+  };
+  if (isZh) return zhMap[toolName] || `调用工具 ${toolName}`;
+  return enMap[toolName] || `Running ${toolName}...`;
+}
+
 function compactHistory(messages: ChatMessage[]): ChatMessage[] {
   // Keep system + original user prompt + last 8 turns verbatim; compact older tool observations
   if (messages.length <= 12) return messages;
@@ -730,10 +763,15 @@ export async function runEmailAgentLoop(options: AgentRunOptions): Promise<Agent
       ? connectedChannels.map((c) => `${c.name} (id=${c.id}, provider=${c.provider})`).join('; ')
       : 'none connected';
 
+  const languageDirective = isZh
+    ? 'Write ALL user-facing fields ("status", "answer", "title", "reason", "message") in Simplified Chinese to match the user.'
+    : 'Write ALL user-facing fields ("status", "answer", "title", "reason", "message") strictly in the SAME language as the user\'s message (e.g., English). Never output Chinese or another language unless the user writes in it.';
+
   const systemPrompt = `You are Daily Mail's local autonomous Email Agent (running 100% locally on Tiiny AI hardware). Today is ${todayStr}.
 Connected IM channels: ${channelsOverview}.
 
-You solve the user's request by calling tools step by step (up to ${maxSteps} steps), then returning a clear, concise final answer in the SAME language as the user.
+You solve the user's request by calling tools step by step (up to ${maxSteps} steps), then returning a clear, concise final answer.
+LANGUAGE RULE: ${languageDirective}
 
 Available Tools (call ONE tool per step):
 1. search_emails — args: {"query"?: string, "category"?: "priority"|"waiting"|"fyi"|"digest", "sender"?: string, "unreadOnly"?: boolean, "hasAttachment"?: boolean, "hasUnsubscribe"?: boolean, "includeArchived"?: boolean, "limit"?: number (up to 80), "offset"?: number}
@@ -751,7 +789,7 @@ Available Tools (call ONE tool per step):
 10. send_im_brief — args: {"provider"?: "feishu"|"slack"|"teams"|"telegram", "channelId"?: string, "kind"?: "morning"|"evening"}
     Immediately sends today's live Morning/Evening Brief. ONLY call when explicitly asked.
 11. create_rule — args: {"name": string, "instruction": string, "actionType": "notify"|"categorize"|"archive"|"star"|"highlight"|"extract", "targetCategory"?: "priority"|"fyi"|"digest", "provider"?: "feishu"|"slack"|"teams"|"telegram", "notifyChannelId"?: string}
-    Creates an ongoing automatic rule for FUTURE incoming emails (e.g. "收到邓白氏邮件第一时间发飞书通知我").
+    Creates an ongoing automatic rule for FUTURE incoming emails (e.g. "Whenever an email from D&B arrives, notify me immediately on Slack/Feishu").
 12. propose_batch_email_action — args: {"action": "trash"|"archive"|"mark_read"|"mark_unread"|"star"|"snooze"|"label", "title"?: string, "labelName"?: string, "snoozeHours"?: number, "suggestMuteSenders"?: boolean, "items": [{"threadId": string, "selected": boolean, "reason": string}]}
     ALWAYS use this tool when the user asks to delete, clean up, archive, mark read/unread, star, snooze, or label emails in bulk!
     Safety rule for promotions/ads cleanup:
@@ -760,25 +798,25 @@ Available Tools (call ONE tool per step):
     - NEVER invent threadIds; ONLY use exact threadId values returned by search_emails/read_threads.
 
 CRITICAL RULES:
-- If the user is merely asking ABOUT emails from Feishu/Slack/D&B (e.g. "飞书最近给我发了什么邮件？", "Slack 上个月有发发票吗？"), DO NOT call send_im_message or create_rule — just call search_emails and answer!
-- If the user asks to send a simple greeting ("通过飞书跟我说hello"), call send_im_message directly on Step 1 — no need to search emails first.
-- If the user asks to create a future notification rule ("收到邓白氏邮件发飞书通知我"), call create_rule directly on Step 1.
+- If the user is merely asking ABOUT emails from Feishu/Slack/D&B (e.g. "What emails did Feishu send me recently?", "Did Slack send an invoice last month?"), DO NOT call send_im_message or create_rule — just call search_emails and answer!
+- If the user asks to send a simple greeting ("Say hello to me on Slack/Feishu"), call send_im_message directly on Step 1 — no need to search emails first.
+- If the user asks to create a future notification rule ("Notify me on Slack whenever D&B emails me"), call create_rule directly on Step 1.
 - Never claim "I cannot delete/archive emails" — you CAN via propose_batch_email_action, which gives the user a 1-click checkable confirmation card with Undo!
 - When you have staged a propose_batch_email_action card, keep your final "answer" to 1-2 crisp sentences (do NOT draw a Markdown table or repeat all emails, because the interactive card already displays every email with checkboxes and reasons).
 
 Output Format — ALWAYS output ONLY raw valid JSON (no prose before or after, no markdown fences) in ONE of these two exact shapes:
 
 Shape A (call a tool — use this until you have all facts & actions done):
-{"tool": "search_emails", "args": {"limit": 80}, "status": "正在扫描收件箱…"}
+{"tool": "search_emails", "args": {"limit": 80}, "status": "Scanning inbox emails..."}
 
 Shape B (finish and answer the user):
 {"final": true, "answer": "Clear, concise Markdown answer in the user's language", "citedThreadIds": ["exact threadId values referenced, or []"]}
 
 Example:
-User: "帮我梳理所有广告邮件并一键删除"
-Step 1 output: {"tool": "search_emails", "args": {"limit": 80}, "status": "正在扫描收件箱中的广告与营销邮件…"}
-Step 2 output (after reviewing results): {"tool": "propose_batch_email_action", "args": {"action": "trash", "title": "清理广告与营销邮件", "suggestMuteSenders": true, "items": [{"threadId": "thr-1", "selected": true, "reason": "营销订阅邮件"}, {"threadId": "thr-2", "selected": false, "reason": "含发票信息，默认保留"}]}, "status": "正在生成可勾选清理清单…"}
-Step 3 output: {"final": true, "answer": "已为你梳理收件箱，勾选了 1 封广告邮件待移入回收站，并保留了 1 封发票邮件。", "citedThreadIds": ["thr-1", "thr-2"]}`;
+User: "Find all promotional emails and delete them in one click"
+Step 1 output: {"tool": "search_emails", "args": {"limit": 80}, "status": "Scanning inbox for promotional and marketing emails..."}
+Step 2 output (after reviewing results): {"tool": "propose_batch_email_action", "args": {"action": "trash", "title": "Clean up promotional emails", "suggestMuteSenders": true, "items": [{"threadId": "thr-1", "selected": true, "reason": "Marketing newsletter"}, {"threadId": "thr-2", "selected": false, "reason": "Contains an invoice — kept unchecked by default"}]}, "status": "Preparing review checklist..."}
+Step 3 output: {"final": true, "answer": "Scanned your inbox, pre-selected 1 promotional email to move to Trash, and kept 1 invoice email unchecked.", "citedThreadIds": ["thr-1", "thr-2"]}`;
 
   const priorTurns: ChatMessage[] = Array.isArray(options.history)
     ? options.history
@@ -883,9 +921,11 @@ Step 3 output: {"final": true, "answer": "已为你梳理收件箱，勾选了 1
 
     const toolName = String(parsed.tool || '').trim();
     const toolArgs = parsed.args && typeof parsed.args === 'object' ? parsed.args : {};
+    const rawStatus = String(parsed.status || '').trim();
     const statusLabel =
-      String(parsed.status || '').trim() ||
-      (isZh ? `调用工具 ${toolName}` : `Running ${toolName}`);
+      rawStatus && (isZh || !/[\u4e00-\u9fff]/.test(rawStatus))
+        ? rawStatus
+        : defaultToolStatusLabel(toolName, isZh);
 
     if (!toolName) {
       // If model emitted plain prose (e.g. "I'll scan the inbox first") instead of JSON, nudge once to output JSON!

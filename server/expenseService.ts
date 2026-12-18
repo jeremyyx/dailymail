@@ -721,22 +721,22 @@ export function prepareFinanceReimbursementPack(params: {
 
   const itemLines = selected.map(
     (e, idx) =>
-      `${idx + 1}. [${e.expenseDate}] ${e.merchant} (${e.category}) — ${e.currency} ${e.amount.toFixed(2)}${e.invoiceNumber ? ` · 发票号/Ref: ${e.invoiceNumber}` : ''}${e.notes ? ` · ${e.notes}` : ''}`
+      `${idx + 1}. [${e.expenseDate}] ${e.merchant} (${e.category}) — ${e.currency} ${e.amount.toFixed(2)}${e.invoiceNumber ? ` · Ref: ${e.invoiceNumber}` : ''}${e.notes ? ` · ${e.notes}` : ''}`
   );
 
-  const sender = params.senderName || 'Jeremy';
-  const suggestedSubject = `报销申请 · ${monthTag} 差旅及办公费用明细（共 ${selected.length} 笔 · ${totalsSummary}）`;
-  const suggestedBody = `财务团队，您好：
+  const sender = params.senderName || 'Team';
+  const suggestedSubject = `Expense Reimbursement · ${monthTag} (${selected.length} items · ${totalsSummary})`;
+  const suggestedBody = `Hi Finance Team,
 
-附上 ${monthTag} 报销汇总压缩包（${zipFilename}），内含 Excel 可直接打开的明细表 CSV 及全部 ${files.length - 1} 份电子发票原件。
+Attached is the ${monthTag} reimbursement package (${zipFilename}), containing an Excel-ready CSV summary and all ${files.length - 1} original invoice files.
 
-本次报销汇总（共 ${selected.length} 笔）：
-合计金额：${totalsSummary}
+Summary (${selected.length} items):
+Total: ${totalsSummary}
 
-费用明细：
+Itemized breakdown:
 ${itemLines.join('\n')}
 
-所有发票均已通过本地 AI 核对金额、日期与发票号，请查收审批。如有需要补充的信息请随时告诉我！
+All receipts were verified locally on-device for amount, date, tax/VAT, and invoice number. Please let me know if you need anything else.
 
 Best,
 ${sender}`;
