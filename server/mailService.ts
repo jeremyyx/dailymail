@@ -668,6 +668,10 @@ async function syncGmailOAuthAccount(
   return { syncedCount, newThreads: newThreadIds };
 }
 
+const outlookFolders = ['archive', 'deleteditems', 'junkemail', 'sentitems'] as const;
+type OutlookFolder = typeof outlookFolders[number];
+type OutlookExcludedFolder = Exclude<OutlookFolder, 'sentitems'>;
+
 async function syncOutlookOAuthAccount(
   account: AccountRow,
   accessToken: string
@@ -676,48 +680,69 @@ async function syncOutlookOAuthAccount(
   const limit = Math.max(10, Math.min(account.sync_limit || 50, 100));
   const sinceIso = new Date(Date.now() - days * 24 * 3600 * 1000).toISOString();
 
-  const url =
-    `https://graph.microsoft.com/v1.0/me/messages?` +
-    `$top=${limit}&$orderby=receivedDateTime desc&` +
-    `$filter=receivedDateTime ge ${sinceIso}&` +
-    `$select=id,conversationId,internetMessageId,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments`;
-
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  if (!res.ok) {
-    throw new Error(`Microsoft Graph error (${res.status}): ${await res.text()}`);
-  }
-
-  const data = (await res.json()) as {
-    value?: Array<{
-      id: string;
-      conversationId?: string;
-      internetMessageId?: string;
-      subject?: string;
-      bodyPreview?: string;
-      body?: { content?: string; contentType?: string };
-      from?: { emailAddress?: { name?: string; address?: string } };
-      toRecipients?: Array<{ emailAddress?: { name?: string; address?: string } }>;
-      ccRecipients?: Array<{ emailAddress?: { name?: string; address?: string } }>;
-      receivedDateTime?: string;
-      isRead?: boolean;
-      flag?: { flagStatus?: string };
-      hasAttachments?: boolean;
-    }>;
+  // Overlap the previous scan so changes during pagination are seen on the next sync.
+  const syncStartedAt = new Date(Date.now() - 60_000).toISOString();
+  const messagesUrl = 'https://graph.microsoft.com/v1.0/me/messages';
+  const foldersById = new Map(await Promise.all(
+    outlookFolders.map(async (folder) => {
+      const url = new URL(`https://graph.microsoft.com/v1.0/me/mailFolders/${folder}?$select=id`);
+      const response = await fetchOutlookSyncPage(url, accessToken);
+      if (response.status === 404 && folder === 'archive') return [undefined, folder] as const;
+      const data = await readOutlookSyncResponse<{ id: string }>(response);
+      if (!data.id) throw new Error(`Microsoft Graph did not return the ${folder} folder ID.`);
+      return [data.id, folder] as const;
+    }),
+  ));
+  const folderForMessage = (message: OutlookMessageLocation) => {
+    if (!message.parentFolderId) throw new Error('Microsoft Graph did not return the message folder ID.');
+    return foldersById.get(message.parentFolderId);
   };
 
-  const items = (data.value || []).reverse();
+  const filter = [`receivedDateTime ge ${sinceIso}`, 'isDraft eq false'];
+  for (const [id, folder] of foldersById) {
+    if (id && folder !== 'sentitems') filter.push(`parentFolderId ne '${id}'`);
+  }
+  const url =
+    `${messagesUrl}?` +
+    `$top=${limit}&$orderby=receivedDateTime desc&` +
+    `$filter=${encodeURIComponent(filter.join(' and '))}&` +
+    `$select=id,conversationId,parentFolderId,internetMessageId,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,isDraft,hasAttachments`;
+
+  type OutlookMessage = OutlookMessageLocation & {
+    subject?: string;
+    bodyPreview?: string;
+    body?: { content?: string; contentType?: string };
+    from?: { emailAddress?: { name?: string; address?: string } };
+    toRecipients?: Array<{ emailAddress?: { name?: string; address?: string } }>;
+    ccRecipients?: Array<{ emailAddress?: { name?: string; address?: string } }>;
+    receivedDateTime?: string;
+    hasAttachments?: boolean;
+  };
+  const items: OutlookMessage[] = [];
+  for await (const page of outlookMessagePages<OutlookMessage>(url, accessToken)) {
+    for (const message of page) {
+      const folder = folderForMessage(message);
+      if (message.isDraft || (folder && folder !== 'sentitems')) continue;
+      items.push(message);
+      if (items.length === limit) break;
+    }
+    if (items.length === limit) break;
+  }
+  items.reverse();
   const newThreadIds = new Set<string>();
   let syncedCount = 0;
 
-  for (const m of items) {
-    const localMsgId = `ms-msg-${m.id}`;
-    const existingMsg = db.prepare('SELECT id FROM messages WHERE id = ?').get(localMsgId);
-    if (existingMsg) continue;
+  const existingMessage = db.prepare(
+    'SELECT 1 FROM messages WHERE thread_id = ? AND (id = ? OR outlook_immutable_id = ?)'
+  );
+  const pending = items.filter(m => !existingMessage.get(outlookThreadId(account.id, m), `ms-msg-${m.id}`, m.id));
+  const changes = await readOutlookThreadChanges(account, accessToken, pending, folderForMessage);
 
-    const convKey = m.conversationId || m.id;
-    const localThreadId = `ms-${account.id}-${crypto.createHash('sha1').update(convKey).digest('hex').slice(0, 16)}`;
+  for (const m of pending) {
+    const localMsgId = `ms-msg-${m.id}`;
+    const localThreadId = outlookThreadId(account.id, m);
+    // The metadata pass may have matched an older cache entry to this immutable ID.
+    if (existingMessage.get(localThreadId, localMsgId, m.id)) continue;
 
     const subject = (m.subject || '(No subject)').trim();
     const fromEmail = (m.from?.emailAddress?.address || 'unknown@unknown').toLowerCase();
@@ -735,7 +760,8 @@ async function syncOutlookOAuthAccount(
     let bodyHtml = isHtml ? m.body?.content || null : null;
     const bodyText = isHtml ? stripHtml(bodyHtml || '') : (m.body?.content || m.bodyPreview || '').trim();
     const sentAt = m.receivedDateTime || new Date().toISOString();
-    const isFromMe = fromEmail === account.email.toLowerCase();
+    const isSent = folderForMessage(m) === 'sentitems';
+    const isFromMe = isSent || fromEmail === account.email.toLowerCase();
     const isUnread = m.isRead === false;
     const isStarred = m.flag?.flagStatus === 'flagged';
     const snippet = (m.bodyPreview || bodyText).replace(/\s+/g, ' ').trim().slice(0, 140);
@@ -760,7 +786,7 @@ async function syncOutlookOAuthAccount(
         sentAt,
         isUnread ? 1 : 0,
         isStarred ? 1 : 0,
-        isFromMe ? 1 : 0
+        isSent ? 1 : 0
       );
     } else {
       db.prepare(`
@@ -782,7 +808,7 @@ async function syncOutlookOAuthAccount(
     if (m.hasAttachments) {
       try {
         const aRes = await fetch(`https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(m.id)}/attachments`, {
-          headers: { Authorization: `Bearer ${accessToken}` },
+          headers: { Authorization: `Bearer ${accessToken}`, Prefer: 'IdType="ImmutableId"' },
         });
         if (aRes.ok) {
           const aData = (await aRes.json()) as {
@@ -831,14 +857,15 @@ async function syncOutlookOAuthAccount(
 
     db.prepare(`
       INSERT INTO messages (
-        id, thread_id, account_id, message_id_header,
+        id, thread_id, account_id, outlook_immutable_id, message_id_header,
         from_name, from_email, to_json, cc_json, subject, body_text, body_html,
         calendar_invite_json, sent_at, is_from_me, attachments_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       localMsgId,
       localThreadId,
       account.id,
+      m.id,
       m.internetMessageId || m.id,
       fromName,
       fromEmail,
@@ -867,7 +894,206 @@ async function syncOutlookOAuthAccount(
     syncedCount++;
   }
 
+  reconcileOutlookThreads(account.id, changes);
+  db.prepare('UPDATE accounts SET outlook_folder_sync_at = ? WHERE id = ?').run(syncStartedAt, account.id);
   return { syncedCount, newThreads: Array.from(newThreadIds) };
+}
+
+function outlookThreadId(accountId: string, message: OutlookMessageLocation): string {
+  const key = message.conversationId || message.id;
+  return `ms-${accountId}-${crypto.createHash('sha1').update(key).digest('hex').slice(0, 16)}`;
+}
+
+type OutlookThreadState = {
+  folder: OutlookExcludedFolder | null;
+  unread?: boolean;
+  starred?: boolean;
+  sentOnly?: boolean;
+};
+
+async function readOutlookThreadChanges(
+  account: AccountRow,
+  accessToken: string,
+  items: OutlookMessageLocation[],
+  folderForMessage: (m: OutlookMessageLocation) => OutlookFolder | undefined,
+): Promise<Map<string, OutlookThreadState>> {
+  const changes = new Map<string, OutlookThreadState>();
+  const conversations = new Set<string>();
+  const legacyIds = new Map<string, Map<string, string | null>>();
+  const metadata = (query: string) => outlookMessagePages<OutlookMessageLocation>(
+    `https://graph.microsoft.com/v1.0/me/messages?$select=id,conversationId,parentFolderId,internetMessageId,isDraft,isRead,flag&$top=500&$filter=${encodeURIComponent(query)}`,
+    accessToken,
+  );
+
+  // A changed message alone cannot tell us whether a sibling remains unread or flagged.
+  function collect(m: OutlookMessageLocation) {
+    if (m.isDraft) return;
+    const id = outlookThreadId(account.id, m);
+    const folder = folderForMessage(m);
+    if (m.internetMessageId) {
+      const headers = legacyIds.get(id) ?? new Map<string, string | null>();
+      const previous = headers.get(m.internetMessageId);
+      headers.set(m.internetMessageId, previous === undefined || previous === m.id ? m.id : null);
+      legacyIds.set(id, headers);
+    }
+    const state = changes.get(id) ?? { folder: null };
+    changes.set(id, state);
+    if (folder && folder !== 'sentitems') {
+      if (state.sentOnly !== undefined) return;
+      if (!state.folder || folder === 'archive' || (folder === 'junkemail' && state.folder === 'deleteditems')) {
+        state.folder = folder;
+      }
+      return;
+    }
+    state.sentOnly = (state.sentOnly ?? true) && folder === 'sentitems';
+    state.folder = null;
+    state.unread ||= m.isRead === false;
+    state.starred ||= m.flag?.flagStatus === 'flagged';
+  }
+
+  const cached = db.prepare('SELECT 1 FROM threads WHERE id = ? AND account_id = ?');
+  for (const m of items) {
+    if (m.conversationId) conversations.add(m.conversationId);
+    else collect(m);
+  }
+  let query: string | undefined;
+  if (account.outlook_folder_sync_at) {
+    query = `lastModifiedDateTime ge ${account.outlook_folder_sync_at}`;
+  } else {
+    const first = db.prepare(`
+      SELECT MIN(sent_at) AS oldest FROM messages WHERE account_id = ? AND id LIKE 'ms-msg-%'
+    `).get(account.id);
+    if (first?.oldest) query = `receivedDateTime ge ${first.oldest}`;
+  }
+  if (query) {
+    for await (const page of metadata(query)) {
+      for (const m of page) {
+        if (!cached.get(outlookThreadId(account.id, m), account.id)) continue;
+        if (m.conversationId) conversations.add(m.conversationId);
+        else collect(m);
+      }
+    }
+  }
+  const ids = [...conversations];
+  const batchSize = 20;
+  for (let i = 0; i < ids.length; i += batchSize) {
+    const filter = ids.slice(i, i + batchSize).map(id => `conversationId eq '${id.replaceAll("'", "''")}'`).join(' or ');
+    for await (const page of metadata(filter)) {
+      for (const m of page) collect(m);
+    }
+  }
+  upgradeOutlookMessageIds(legacyIds);
+  return changes;
+}
+
+// Only migrate unambiguous matches after every page succeeds. Keep local IDs for attachments and search.
+function upgradeOutlookMessageIds(legacyIds: Map<string, Map<string, string | null>>): void {
+  if (!legacyIds.size) return;
+  const upgrade = db.prepare(`
+    UPDATE messages SET outlook_immutable_id = ?
+    WHERE thread_id = ? AND message_id_header = ? AND outlook_immutable_id IS NULL AND id LIKE 'ms-msg-%'
+    AND (SELECT COUNT(*) FROM messages WHERE thread_id = ? AND message_id_header = ? AND id LIKE 'ms-msg-%') = 1
+  `);
+  for (const [threadId, headers] of legacyIds) {
+    for (const [header, graphId] of headers) {
+      if (graphId) upgrade.run(graphId, threadId, header, threadId, header);
+    }
+  }
+}
+
+function reconcileOutlookThreads(accountId: string, changes: Map<string, OutlookThreadState>): void {
+  if (!changes.size) return;
+  const read = db.prepare(`
+    SELECT is_archived, is_trashed, is_spam, outlook_sync_applied_flag, is_unread, is_starred, is_sent_only
+    FROM threads WHERE id = ? AND account_id = ?
+  `);
+  const update = db.prepare(`
+    UPDATE threads SET is_archived = ?, is_trashed = ?, is_spam = ?, outlook_sync_applied_flag = ?,
+      is_unread = ?, is_starred = ?, is_sent_only = ? WHERE id = ?
+  `);
+  db.exec('BEGIN');
+  try {
+    let changed = false;
+    for (const [threadId, state] of changes) {
+      const { folder } = state;
+      const current = read.get(threadId, accountId) as {
+        is_unread: number;
+        is_starred: number;
+        is_sent_only: number;
+        is_archived: number;
+        is_trashed: number;
+        is_spam: number;
+        outlook_sync_applied_flag: OutlookExcludedFolder | null;
+      } | undefined;
+      if (!current) continue;
+
+      const archivedLocally = current.is_archived === 1 && current.outlook_sync_applied_flag !== 'archive';
+      const trashedLocally = current.is_trashed === 1 && current.outlook_sync_applied_flag !== 'deleteditems';
+      const spamLocally = current.is_spam === 1 && current.outlook_sync_applied_flag !== 'junkemail';
+      const isSpam = spamLocally || folder === 'junkemail' ? 1 : 0;
+      const isArchived = archivedLocally || folder === 'archive' ? 1 : 0;
+      const isTrashed = trashedLocally || folder === 'deleteditems' ? 1 : 0;
+      const folderAlreadyAppliedLocally = (folder === 'archive' && archivedLocally) ||
+        (folder === 'deleteditems' && trashedLocally) || (folder === 'junkemail' && spamLocally);
+      const syncAppliedFlag = folderAlreadyAppliedLocally ? null : folder;
+      const unread = Number(state.unread ?? current.is_unread);
+      const starred = Number(state.starred ?? current.is_starred);
+      const sentOnly = Number(state.sentOnly ?? current.is_sent_only);
+      if (current.is_unread === unread && current.is_starred === starred && current.is_sent_only === sentOnly &&
+        current.is_archived === isArchived && current.is_trashed === isTrashed && current.is_spam === isSpam &&
+        current.outlook_sync_applied_flag === syncAppliedFlag) continue;
+
+      update.run(isArchived, isTrashed, isSpam, syncAppliedFlag, unread, starred, sentOnly, threadId);
+      changed = true;
+    }
+    if (changed) db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(accountId);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+type OutlookMessageLocation = {
+  id: string;
+  internetMessageId?: string;
+  conversationId?: string;
+  parentFolderId: string;
+  isDraft?: boolean;
+  isRead?: boolean;
+  flag?: { flagStatus?: string };
+};
+
+async function fetchOutlookSyncPage(url: URL, accessToken: string): Promise<Response> {
+  return fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}`, Prefer: 'IdType="ImmutableId"' },
+    redirect: 'error',
+    signal: AbortSignal.timeout(20_000),
+  });
+}
+
+async function readOutlookSyncResponse<T>(response: Response): Promise<T> {
+  if (!response.ok) {
+    throw new Error(`Microsoft Graph error (${response.status}): ${await response.text()}`);
+  }
+  return response.json() as Promise<T>;
+}
+
+async function* outlookMessagePages<T>(firstPage: string, accessToken: string): AsyncGenerator<T[]> {
+  const graphOrigin = new URL(firstPage).origin;
+  const visitedPages = new Set<string>();
+  let nextPage = firstPage;
+  while (nextPage) {
+    const pageUrl = new URL(nextPage);
+    if (pageUrl.origin !== graphOrigin || visitedPages.has(pageUrl.href)) {
+      throw new Error('Microsoft Graph returned an invalid message pagination link.');
+    }
+    visitedPages.add(pageUrl.href);
+    const response = await fetchOutlookSyncPage(pageUrl, accessToken);
+    const page = await readOutlookSyncResponse<{ value: T[]; '@odata.nextLink'?: string }>(response);
+    yield page.value;
+    nextPage = page['@odata.nextLink'] || '';
+  }
 }
 
 function parseCloudAddress(raw: string): { name: string; email: string } {
@@ -2252,10 +2478,48 @@ export async function respondToCalendarInvite(params: {
   return updated;
 }
 
+type ThreadFlagAction = { read?: boolean; starred?: boolean; archived?: boolean; trashed?: boolean; spam?: boolean };
+
+export const outlookBulkActions: ReadonlyMap<string, ThreadFlagAction> = new Map([
+  ['archive', { archived: true, read: true }], ['unarchive', { archived: false }],
+  ['trash', { trashed: true, read: true }], ['restore', { trashed: false, spam: false, archived: false }],
+  ['spam', { spam: true, read: true }], ['notSpam', { spam: false }],
+  ['markRead', { read: true }], ['markUnread', { read: false }],
+  ['star', { starred: true }], ['unstar', { starred: false }],
+]);
+
+const pendingOutlookActions = new Map<string, { action: ThreadFlagAction; result: Promise<void> }>();
+
+// Wait for the original move before sending Undo, even if the first request is still in flight.
+export async function syncOutlookThreadAction(threadId: string, action: ThreadFlagAction): Promise<boolean> {
+  const account = db.prepare(`
+    SELECT a.id FROM accounts a JOIN threads t ON t.account_id = a.id
+    WHERE t.id = ? AND a.provider = 'outlook' AND a.auth_type = 'oauth2' AND a.two_way_sync = 1
+  `).get(threadId);
+  if (!account) return false;
+  const previous = pendingOutlookActions.get(threadId);
+  // Undo depends on a successful move. Independent actions can still run after a failure.
+  const undo = (previous?.action.trashed && action.trashed === false) ||
+    (previous?.action.archived && action.archived === false) ||
+    (previous?.action.spam && action.spam === false);
+  const ready = previous?.result ?? Promise.resolve();
+  const result = (undo ? ready : ready.catch(() => {})).then(() =>
+    syncThreadFlagToServerIfEnabled(String(account.id), threadId, action)
+  );
+  const pending = { action, result };
+  pendingOutlookActions.set(threadId, pending);
+  try {
+    await result;
+    return true;
+  } finally {
+    if (pendingOutlookActions.get(threadId) === pending) pendingOutlookActions.delete(threadId);
+  }
+}
+
 export async function syncThreadFlagToServerIfEnabled(
   accountId: string,
   threadId: string,
-  action: { read?: boolean; starred?: boolean; archived?: boolean; trashed?: boolean }
+  action: ThreadFlagAction
 ): Promise<void> {
   const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId) as unknown as AccountRow | undefined;
   if (!account || !account.two_way_sync) {
@@ -2324,44 +2588,45 @@ export async function syncThreadFlagToServerIfEnabled(
     }
 
     if (account.auth_type === 'oauth2' && account.provider === 'outlook' && auth.accessToken) {
-      const msgs = db.prepare('SELECT id FROM messages WHERE thread_id = ?').all(threadId) as unknown as Array<{
-        id: string;
-      }>;
-      for (const m of msgs) {
-        if (!m.id.startsWith('ms-msg-')) continue;
-        const graphId = m.id.slice('ms-msg-'.length);
-        const patch: Record<string, unknown> = {};
-        if (action.read !== undefined) patch.isRead = action.read;
-        if (action.starred !== undefined) patch.flag = { flagStatus: action.starred ? 'flagged' : 'notFlagged' };
-        if (Object.keys(patch).length > 0) {
-          await fetch(`https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(graphId)}`, {
-            method: 'PATCH',
+      const messages = db.prepare(`
+        SELECT DISTINCT COALESCE(outlook_immutable_id, substr(id, 8)) AS graphId
+        FROM messages WHERE account_id = ? AND thread_id = ? AND id LIKE 'ms-msg-%'
+      `).all(accountId, threadId) as Array<{ graphId: string }>;
+      let destination: OutlookExcludedFolder | 'inbox' | undefined;
+      if (action.trashed) destination = 'deleteditems';
+      else if (action.archived) destination = 'archive';
+      else if (action.spam) destination = 'junkemail';
+      else if (action.trashed === false || action.archived === false || action.spam === false) {
+        // A stale Undo must not pull mail out of a custom folder after a failed move.
+        const thread = db.prepare('SELECT is_trashed, is_archived, is_spam FROM threads WHERE id = ?').get(threadId);
+        if ((action.trashed === false && thread?.is_trashed) ||
+            (action.archived === false && thread?.is_archived) ||
+            (action.spam === false && thread?.is_spam)) destination = 'inbox';
+      }
+
+      const patch: Record<string, unknown> = {};
+      if (action.read !== undefined) patch.isRead = action.read;
+      if (action.starred !== undefined) patch.flag = { flagStatus: action.starred ? 'flagged' : 'notFlagged' };
+      for (const { graphId } of messages) {
+        const url = `https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(graphId)}`;
+        const send = async (method: 'PATCH' | 'POST', body: object) => {
+          const response = await fetch(method === 'POST' ? url + '/move' : url, {
+            method,
             headers: {
               Authorization: `Bearer ${auth.accessToken}`,
               'Content-Type': 'application/json',
+              Prefer: 'IdType="ImmutableId"',
             },
-            body: JSON.stringify(patch),
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(20_000),
           });
-        }
-        if (action.trashed === true) {
-          await fetch(`https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(graphId)}/move`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${auth.accessToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ destinationId: 'deleteditems' }),
-          });
-        } else if (action.archived === true) {
-          await fetch(`https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(graphId)}/move`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${auth.accessToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ destinationId: 'archive' }),
-          });
-        }
+          if (!response.ok) throw new Error(`Microsoft Graph ${method} failed (${response.status})`);
+        };
+        if (Object.keys(patch).length) await send('PATCH', patch);
+        if (destination) await send('POST', { destinationId: destination });
+      }
+      if (destination && messages.length) {
+        reconcileOutlookThreads(accountId, new Map([[threadId, { folder: destination === 'inbox' ? null : destination }]]));
       }
       return;
     }
@@ -2390,6 +2655,7 @@ export async function syncThreadFlagToServerIfEnabled(
       await client.logout().catch(() => {});
     }
   } catch (err) {
+    if (account.provider === 'outlook' && account.auth_type === 'oauth2') throw err;
     console.warn('[Two-way sync warning]', err instanceof Error ? err.message : err);
   }
 }

@@ -61,6 +61,8 @@ import {
   sendEmailMessage,
   syncMailAccount,
   syncThreadFlagToServerIfEnabled,
+  outlookBulkActions,
+  syncOutlookThreadAction,
   testImapSmtpConnection,
 } from './mailService.ts';
 import {
@@ -1186,6 +1188,23 @@ app.patch('/api/threads/:id', async (req, res) => {
     snoozedUntil,
   } = req.body || {};
 
+  const flags = {
+    read: isUnread !== undefined ? !isUnread : undefined,
+    starred: isStarred,
+    archived: isArchived,
+    trashed: isTrashed,
+    spam: isSpam,
+  };
+  let syncedInOutlook = false;
+  if (Object.values(flags).some(value => value !== undefined)) {
+    try {
+      syncedInOutlook = await syncOutlookThreadAction(thread.id, flags);
+    } catch {
+      res.status(502).json({ error: 'Outlook could not update the conversation. Please sync and try again.' });
+      return;
+    }
+  }
+
   db.prepare(`
     UPDATE threads
     SET is_unread = COALESCE(?, is_unread),
@@ -1234,13 +1253,8 @@ app.patch('/api/threads/:id', async (req, res) => {
     db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(thread.account_id);
   }
 
-  if (isUnread !== undefined || isStarred !== undefined || isArchived !== undefined || isTrashed !== undefined) {
-    void syncThreadFlagToServerIfEnabled(thread.account_id, thread.id, {
-      read: isUnread !== undefined ? !isUnread : undefined,
-      starred: isStarred,
-      archived: isArchived,
-      trashed: isTrashed,
-    });
+  if (!syncedInOutlook && (isUnread !== undefined || isStarred !== undefined || isArchived !== undefined || isTrashed !== undefined)) {
+    void syncThreadFlagToServerIfEnabled(thread.account_id, thread.id, flags);
   }
 
   const updated = db.prepare('SELECT * FROM threads WHERE id = ?').get(thread.id) as unknown as ThreadRow;
@@ -1342,31 +1356,54 @@ app.post('/api/threads/:id/rsvp', async (req, res) => {
   }
 });
 
-app.post('/api/threads/bulk-archive', (req, res) => {
+app.post('/api/threads/bulk-archive', async (req, res) => {
   const { accountId, threadIds } = req.body || {};
   if (!Array.isArray(threadIds) || threadIds.length === 0) {
     res.json({ archived: 0 });
     return;
   }
   const stmt = db.prepare('UPDATE threads SET is_archived = 1, is_unread = 0 WHERE id = ?');
-  for (const tid of threadIds) stmt.run(String(tid));
+  let outlookFailed = false;
+  for (const tid of threadIds) {
+    try {
+      await syncOutlookThreadAction(String(tid), outlookBulkActions.get('archive')!);
+    } catch {
+      outlookFailed = true;
+      continue;
+    }
+    stmt.run(String(tid));
+  }
   if (accountId && accountId !== 'all') {
     db.prepare('DELETE FROM briefings WHERE account_id = ?').run(String(accountId));
   } else {
     db.prepare('DELETE FROM briefings').run();
   }
+  if (outlookFailed) {
+    res.status(502).json({ error: 'Outlook could not archive all conversations. Please sync and try again.' });
+    return;
+  }
   res.json({ archived: threadIds.length });
 });
 
-app.post('/api/threads/bulk-action', (req, res) => {
+app.post('/api/threads/bulk-action', async (req, res) => {
   const { threadIds, action, category, snoozedUntil } = req.body || {};
   if (!Array.isArray(threadIds) || threadIds.length === 0 || !action) {
     res.status(400).json({ error: 'threadIds and action are required.' });
     return;
   }
 
+  const outlookAction = outlookBulkActions.get(action);
+  let outlookFailed = false;
   for (const rawId of threadIds) {
     const tid = String(rawId);
+    if (outlookAction) {
+      try {
+        await syncOutlookThreadAction(tid, outlookAction);
+      } catch {
+        outlookFailed = true;
+        continue;
+      }
+    }
     if (action === 'archive') {
       db.prepare('UPDATE threads SET is_archived = 1, is_unread = 0, snoozed_until = NULL WHERE id = ?').run(tid);
     } else if (action === 'unarchive') {
@@ -1401,6 +1438,10 @@ app.post('/api/threads/bulk-action', (req, res) => {
   }
 
   db.prepare('DELETE FROM briefings').run();
+  if (outlookFailed) {
+    res.status(502).json({ error: 'Outlook could not update all conversations. Please sync and try again.' });
+    return;
+  }
   res.json({ ok: true, affected: threadIds.length });
 });
 

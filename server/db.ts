@@ -363,6 +363,10 @@ function ensureColumn(table: string, column: string, definition: string): void {
 
 ensureColumn('threads', 'is_trashed', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'is_spam', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('accounts', 'outlook_folder_sync_at', 'TEXT');
+ensureColumn('messages', 'outlook_immutable_id', 'TEXT');
+// Records which flag Outlook sync set so a server-side restore preserves local actions.
+ensureColumn('threads', 'outlook_sync_applied_flag', 'TEXT');
 ensureColumn('threads', 'unsubscribed', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'remind_if_no_reply_at', 'TEXT');
 ensureColumn('threads', 'ai_suggested_event_json', 'TEXT');
@@ -404,6 +408,7 @@ export interface AccountRow {
   sync_days: number;
   sync_limit: number;
   two_way_sync: number;
+  outlook_folder_sync_at?: string | null;
   last_synced_at: string | null;
   sync_status: string;
   sync_error: string | null;
