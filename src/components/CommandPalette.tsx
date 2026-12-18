@@ -124,8 +124,8 @@ function formatSessionTime(iso: string): string {
 }
 
 const STARTER_QUESTIONS = [
-  '帮我梳理所有广告邮件并一键删除',
-  'When I receive a quote or urgent request from a client, notify me on Feishu',
+  'Find all promotional emails and clean them up',
+  'When I receive a quote or urgent request from a client, notify me on Slack',
   'Which emails still need a reply from me?',
   'Send today’s priority summary to Slack',
 ];

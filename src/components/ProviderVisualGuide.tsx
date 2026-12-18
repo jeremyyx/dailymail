@@ -694,7 +694,7 @@ function buildSteps(
         actionLabel: isQq ? 'Open QQ Mail' : 'Open 163 Mail',
         actionUrl: isQq ? 'https://mail.qq.com' : 'https://mail.163.com',
         renderVisual: () => (
-          <MiniWindow urlBar={isQq ? 'mail.qq.com · 设置 → 账户' : 'mail.163.com · 设置 → IMAP'}>
+          <MiniWindow urlBar={isQq ? 'mail.qq.com · Settings → Account' : 'mail.163.com · Settings → IMAP'}>
             <HighlightBox>
               <div>
                 <div style={{ fontSize: 12, fontWeight: 600 }}>IMAP / SMTP Service</div>
@@ -709,10 +709,10 @@ function buildSteps(
       },
       {
         title: 'Copy the 16-char Authorization Code',
-        description: 'Copy the generated authorization code (授权码) and paste it into the Password field on the left.',
+        description: 'Copy the generated authorization code and paste it into the Password field on the left.',
         tip: 'Do NOT enter your regular account login password — only the IMAP authorization code works.',
         renderVisual: () => (
-          <MiniWindow urlBar={isQq ? 'mail.qq.com · 授权码' : 'mail.163.com · 授权密码'}>
+          <MiniWindow urlBar={isQq ? 'mail.qq.com · Authorization Code' : 'mail.163.com · Auth Password'}>
             <HighlightBox>
               <code style={{ fontFamily: 'var(--font-family-code)', fontSize: 12, fontWeight: 700 }}>
                 k9m2p4q8r1s5t7w3

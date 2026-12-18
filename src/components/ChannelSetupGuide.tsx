@@ -313,27 +313,27 @@ const CHANNEL_GUIDES: Record<NotificationProvider, { estTime: string; steps: Ste
     estTime: '~20s',
     steps: [
       {
-        title: '在飞书群中添加「自定义机器人」',
-        description: '打开任意飞书群（或建一个仅自己的单人群）→ 右上角「··· 群设置」→「群机器人」→「添加机器人」→ 选择「自定义机器人」，名称填 Daily Mail。',
-        actionLabel: '打开飞书 Web',
+        title: 'Add a Custom Bot to your Feishu / Lark group',
+        description: 'Open any group chat (or create a solo group) → click “··· Group Settings” → Bots → Add Bot → choose Custom Bot and name it Daily Mail.',
+        actionLabel: 'Open Feishu Web',
         actionUrl: 'https://www.feishu.cn/messenger/',
-        urlBar: 'feishu.cn → 群设置 → 群机器人',
+        urlBar: 'feishu.cn → Group Settings → Bots',
         renderMock: () => (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <div>
-              <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>群机器人 · 添加机器人</div>
-              <div style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>选择「自定义机器人 (Custom Bot)」</div>
+              <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Group Bots · Add Bot</div>
+              <div style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>Select Custom Bot</div>
             </div>
             <div style={{ ...HIGHLIGHT_BOX, padding: '3px 9px', fontWeight: 600, color: 'var(--blue)' }}>
-              + 自定义机器人
+              + Custom Bot
             </div>
           </div>
         ),
       },
       {
-        title: '复制 Webhook 地址',
-        description: '点击添加后，在配置弹窗中复制「Webhook 地址」，粘贴到下方输入框。',
-        urlBar: '飞书自定义机器人 → Webhook 地址',
+        title: 'Copy the Webhook URL',
+        description: 'After adding the bot, copy the Webhook URL from the setup dialog and paste it below.',
+        urlBar: 'Custom Bot → Webhook URL',
         renderMock: () => (
           <div style={{ ...HIGHLIGHT_BOX, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <code style={{ fontSize: 10.5, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -350,19 +350,19 @@ const CHANNEL_GUIDES: Record<NotificationProvider, { estTime: string; steps: Ste
                 flexShrink: 0,
               }}
             >
-              复制
+              Copy
             </span>
           </div>
         ),
       },
       {
-        title: '（可选）开启签名校验保护安全',
-        description: '如勾选了飞书「签名校验」，请将生成的密钥粘贴到下方 Signing Secret；未勾选则留空保存即可，点 Send test 立即验证飞书卡片。',
-        urlBar: '飞书安全设置 · HMAC-SHA256',
+        title: 'Optional: enable Signature Verification',
+        description: 'If Signature Verification is enabled on your bot, paste the secret into Signing Secret below; otherwise leave it blank and click Send test.',
+        urlBar: 'Bot Security · HMAC-SHA256',
         renderMock: () => (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <div style={{ color: 'var(--text-secondary)' }}>
-              <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>签名校验</span> · 自动本地计算 HMAC 签名
+              <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Signature Verification</span> · Signed locally via HMAC
             </div>
             <span
               style={{
@@ -374,7 +374,7 @@ const CHANNEL_GUIDES: Record<NotificationProvider, { estTime: string; steps: Ste
                 fontWeight: 600,
               }}
             >
-              可选
+              Optional
             </span>
           </div>
         ),

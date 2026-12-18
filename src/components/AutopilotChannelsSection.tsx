@@ -60,12 +60,12 @@ const PROVIDER_META: Record<
     setupHint: 'Create a bot via @BotFather, send /start to your bot, then click "Detect Chat ID". Supports /brief & Archive buttons locally.',
   },
   feishu: {
-    label: 'Feishu / 飞书',
+    label: 'Feishu / Lark',
     short: 'Feishu',
     badgeBg: 'rgba(0, 136, 255, 0.12)',
     badgeColor: '#0070E0',
     placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx',
-    setupHint: '飞书群设置 → 群机器人 → 添加自定义机器人，复制 Webhook 地址（可选签名校验密钥）。',
+    setupHint: 'Group Settings → Bots → Add Custom Bot, then copy the Webhook URL (optional signing secret).',
   },
 };
 
@@ -739,7 +739,7 @@ export const AutopilotChannelsSection: React.FC<Props> = ({ onToast }) => {
                 {form.provider === 'feishu' && (
                   <div>
                     <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>
-                      Signing Secret (optional · 飞书签名校验密钥)
+                      Signing Secret (optional)
                     </label>
                     <input
                       className="input input-compact"
