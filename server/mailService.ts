@@ -646,6 +646,8 @@ async function syncGmailOAuthAccount(
             is_unread = ?,
             is_starred = ?,
             is_archived = ?,
+            is_trashed = CASE WHEN ? = 1 THEN 0 ELSE is_trashed END,
+            snoozed_until = CASE WHEN ? = 1 THEN NULL ELSE snoozed_until END,
             is_sent_only = ?,
             ai_triaged = 0
         WHERE id = ?
@@ -658,6 +660,8 @@ async function syncGmailOAuthAccount(
         isUnread ? 1 : 0,
         isStarred ? 1 : 0,
         inInbox ? 0 : 1,
+        inInbox ? 1 : 0,
+        inInbox ? 1 : 0,
         allFromMe ? 1 : 0,
         localThreadId
       );
@@ -793,12 +797,31 @@ async function syncOutlookOAuthAccount(
         UPDATE threads
         SET message_count = message_count + 1,
             snippet = CASE WHEN ? > last_message_at THEN ? ELSE snippet END,
+            is_archived = CASE WHEN ? = 0 AND ? > last_message_at THEN 0 ELSE is_archived END,
+            is_trashed = CASE WHEN ? = 0 AND ? > last_message_at THEN 0 ELSE is_trashed END,
+            snoozed_until = CASE WHEN ? = 0 AND ? > last_message_at THEN NULL ELSE snoozed_until END,
             last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END,
             is_unread = CASE WHEN ? = 1 THEN 1 ELSE is_unread END,
             is_starred = CASE WHEN ? = 1 THEN 1 ELSE is_starred END,
+            is_sent_only = CASE WHEN ? = 0 THEN 0 ELSE is_sent_only END,
             ai_triaged = 0
         WHERE id = ?
-      `).run(sentAt, snippet, sentAt, sentAt, isUnread ? 1 : 0, isStarred ? 1 : 0, localThreadId);
+      `).run(
+        sentAt,
+        snippet,
+        isSent ? 1 : 0,
+        sentAt,
+        isSent ? 1 : 0,
+        sentAt,
+        isSent ? 1 : 0,
+        sentAt,
+        sentAt,
+        sentAt,
+        isUnread ? 1 : 0,
+        isStarred ? 1 : 0,
+        isSent ? 1 : 0,
+        localThreadId
+      );
     }
 
     const cidMap = new Map<string, string>();
@@ -1212,12 +1235,28 @@ async function syncOutlookCloudAccount(
         UPDATE threads
         SET message_count = message_count + 1,
             snippet = CASE WHEN ? > last_message_at THEN ? ELSE snippet END,
+            is_archived = CASE WHEN ? > last_message_at THEN 0 ELSE is_archived END,
+            is_trashed = CASE WHEN ? > last_message_at THEN 0 ELSE is_trashed END,
+            snoozed_until = CASE WHEN ? > last_message_at THEN NULL ELSE snoozed_until END,
             last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END,
             is_unread = CASE WHEN ? = 1 THEN 1 ELSE is_unread END,
             is_starred = CASE WHEN ? = 1 THEN 1 ELSE is_starred END,
+            is_sent_only = CASE WHEN ? = 0 THEN 0 ELSE is_sent_only END,
             ai_triaged = 0
         WHERE id = ?
-      `).run(sentAt, snippet, sentAt, sentAt, isUnread ? 1 : 0, isStarred ? 1 : 0, localThreadId);
+      `).run(
+        sentAt,
+        snippet,
+        sentAt,
+        sentAt,
+        sentAt,
+        sentAt,
+        sentAt,
+        isUnread ? 1 : 0,
+        isStarred ? 1 : 0,
+        isFromMe ? 1 : 0,
+        localThreadId
+      );
     }
 
     db.prepare(`
@@ -1659,13 +1698,28 @@ async function syncImapMessages(
         UPDATE threads
         SET message_count = message_count + 1,
             snippet = CASE WHEN ? > last_message_at THEN ? ELSE snippet END,
+            is_archived = CASE WHEN ? > last_message_at THEN 0 ELSE is_archived END,
+            is_trashed = CASE WHEN ? > last_message_at THEN 0 ELSE is_trashed END,
+            snoozed_until = CASE WHEN ? > last_message_at THEN NULL ELSE snoozed_until END,
             last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END,
             is_unread = CASE WHEN ? = 1 THEN 1 ELSE is_unread END,
             is_starred = CASE WHEN ? = 1 THEN 1 ELSE is_starred END,
             is_sent_only = CASE WHEN ? = 0 THEN 0 ELSE is_sent_only END,
             ai_triaged = 0
         WHERE id = ?
-      `).run(sentAt, snippet, sentAt, sentAt, isUnread ? 1 : 0, isStarred ? 1 : 0, isFromMe ? 1 : 0, threadId);
+      `).run(
+        sentAt,
+        snippet,
+        sentAt,
+        sentAt,
+        sentAt,
+        sentAt,
+        sentAt,
+        isUnread ? 1 : 0,
+        isStarred ? 1 : 0,
+        isFromMe ? 1 : 0,
+        threadId
+      );
     }
 
     // Save real attachment payloads & rewrite cid: inline image URLs

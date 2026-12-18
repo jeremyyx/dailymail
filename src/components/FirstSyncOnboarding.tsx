@@ -32,6 +32,7 @@ interface Props {
   initialFocus: OnboardingFocusId[];
   onFinish: (opts: {
     summaryLanguage: 'auto' | 'en' | 'zh';
+    autoSyncIntervalSec: number;
     focus: OnboardingFocusId[];
   }) => Promise<void> | void;
   onSkip: () => void;
@@ -81,8 +82,13 @@ export const FirstSyncOnboarding: React.FC<Props> = ({
   onFinish,
   onSkip,
 }) => {
+  const initialInterval = profile?.autoSyncIntervalSec ?? 90;
   const [summaryLanguage, setSummaryLanguage] = useState<'auto' | 'en' | 'zh'>(
     profile?.summaryLanguage || 'auto'
+  );
+  const [autoFetchEnabled, setAutoFetchEnabled] = useState<boolean>(initialInterval > 0);
+  const [autoFetchInterval, setAutoFetchInterval] = useState<60 | 90 | 300>(
+    initialInterval === 60 || initialInterval === 300 ? initialInterval : 90
   );
   const [selectedFocus, setSelectedFocus] = useState<OnboardingFocusId[]>(
     initialFocus.length > 0 ? initialFocus : ['noise', 'commitments']
@@ -95,6 +101,15 @@ export const FirstSyncOnboarding: React.FC<Props> = ({
       setSummaryLanguage(profile.summaryLanguage);
     }
   }, [profile?.summaryLanguage]);
+
+  useEffect(() => {
+    if (profile?.autoSyncIntervalSec !== undefined) {
+      setAutoFetchEnabled(profile.autoSyncIntervalSec > 0);
+      if (profile.autoSyncIntervalSec === 60 || profile.autoSyncIntervalSec === 90 || profile.autoSyncIntervalSec === 300) {
+        setAutoFetchInterval(profile.autoSyncIntervalSec);
+      }
+    }
+  }, [profile?.autoSyncIntervalSec]);
 
   // Unlock primary CTA quickly even if a huge mailbox is still triaging in background
   useEffect(() => {
@@ -145,7 +160,11 @@ export const FirstSyncOnboarding: React.FC<Props> = ({
     if (submitting) return;
     setSubmitting(true);
     try {
-      await onFinish({ summaryLanguage, focus: selectedFocus });
+      await onFinish({
+        summaryLanguage,
+        autoSyncIntervalSec: autoFetchEnabled ? autoFetchInterval : 0,
+        focus: selectedFocus,
+      });
     } finally {
       setSubmitting(false);
     }
@@ -485,7 +504,107 @@ export const FirstSyncOnboarding: React.FC<Props> = ({
               </div>
             </div>
 
-            {/* Question 2: Primary Workflows */}
+            {/* Question 2: Periodic Background Auto-Fetch (checked by default, user in control) */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+                padding: '11px 13px',
+                borderRadius: 'var(--radius-10)',
+                border: autoFetchEnabled
+                  ? '1px solid var(--border-default)'
+                  : '1px solid var(--border-subtle)',
+                background: 'var(--fill-bg)',
+              }}
+            >
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={autoFetchEnabled}
+                onClick={() => setAutoFetchEnabled((v) => !v)}
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 10,
+                  background: 'transparent',
+                  border: 'none',
+                  padding: 0,
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                  flex: '1 1 240px',
+                  minWidth: 0,
+                }}
+              >
+                <span
+                  style={{
+                    width: 17,
+                    height: 17,
+                    marginTop: 1,
+                    borderRadius: 5,
+                    border: autoFetchEnabled ? 'none' : '1.5px solid var(--border-strong, var(--border-default))',
+                    background: autoFetchEnabled ? 'var(--blue)' : 'var(--fill-container)',
+                    color: 'var(--icon-primary-inverse)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                    transition: 'background-color 140ms ease, border-color 140ms ease',
+                  }}
+                >
+                  {autoFetchEnabled && <Check size={11.5} strokeWidth={2.8} />}
+                </span>
+                <span style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                  <span style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>
+                    Auto-fetch new emails
+                  </span>
+                  <span style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>
+                    {autoFetchEnabled
+                      ? `Checks automatically every ${autoFetchInterval === 60 ? '1 min' : autoFetchInterval === 300 ? '5 min' : '90s'} · Turn off anytime in Settings`
+                      : 'Manual only — emails fetch only when you click Sync'}
+                  </span>
+                </span>
+              </button>
+
+              {autoFetchEnabled ? (
+                <div className="segment-control" aria-label="Auto-fetch frequency">
+                  {(
+                    [
+                      { v: 60 as const, label: '1m' },
+                      { v: 90 as const, label: '90s' },
+                      { v: 300 as const, label: '5m' },
+                    ]
+                  ).map((opt) => (
+                    <button
+                      key={opt.v}
+                      type="button"
+                      className={`segment-item ${autoFetchInterval === opt.v ? 'selected' : ''}`}
+                      onClick={() => setAutoFetchInterval(opt.v)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: 520,
+                    color: 'var(--text-tertiary)',
+                    padding: '4px 9px',
+                    borderRadius: 'var(--radius-6)',
+                    background: 'var(--fill-container)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  Manual only
+                </span>
+              )}
+            </div>
+
+            {/* Question 3: Primary Workflows */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
                 <span style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>

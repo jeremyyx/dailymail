@@ -1053,8 +1053,8 @@ export const InboxView: React.FC<Props> = ({
                         )}
                       </div>
 
-                      {/* High-utility inline chips: 2FA copy button, labels & snooze first; mailbox badge anchored last so the column stays flush-aligned */}
-                      {(t.otpCode || t.labels.length > 0 || t.snoozedUntil || (showAccountBadges && threadAccount)) && (
+                      {/* High-utility inline chips: 2FA copy button, labels, archived/snooze first; mailbox badge anchored last so the column stays flush-aligned */}
+                      {(t.otpCode || t.labels.length > 0 || t.snoozedUntil || (t.isArchived && split !== 'archived') || (showAccountBadges && threadAccount)) && (
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                           {t.otpCode && (
                             <button
@@ -1112,6 +1112,27 @@ export const InboxView: React.FC<Props> = ({
                             >
                               <Clock size={11} />
                               <span>{formatShortTime(t.snoozedUntil)}</span>
+                            </span>
+                          )}
+
+                          {t.isArchived && split !== 'archived' && (
+                            <span
+                              title="This thread is archived — hover and click Archive to move back to Inbox"
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                height: 19,
+                                padding: '0 6px',
+                                borderRadius: 'var(--radius-6)',
+                                border: '1px solid var(--border-subtle)',
+                                background: 'var(--fill-bg)',
+                                fontSize: 11,
+                                fontWeight: 500,
+                                color: 'var(--text-tertiary)',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              Archived
                             </span>
                           )}
 

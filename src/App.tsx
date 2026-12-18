@@ -1941,7 +1941,7 @@ export function App() {
           expenseCount={expenseCount}
           commitmentCount={commitments?.totalOpen || 0}
           initialFocus={onboardingFocus}
-          onFinish={async ({ summaryLanguage, focus }) => {
+          onFinish={async ({ summaryLanguage, autoSyncIntervalSec, focus }) => {
             setOnboardingFocus(focus);
             try {
               localStorage.setItem(ONBOARDING_FOCUS_KEY, JSON.stringify(focus));
@@ -1951,6 +1951,9 @@ export function App() {
             const patch: Partial<PersonalProfile> = {};
             if (profile && summaryLanguage !== profile.summaryLanguage) {
               patch.summaryLanguage = summaryLanguage;
+            }
+            if (!profile || autoSyncIntervalSec !== profile.autoSyncIntervalSec) {
+              patch.autoSyncIntervalSec = autoSyncIntervalSec;
             }
             if (profile && focus.includes('expenses') && !profile.autoCollectExpenses) {
               patch.autoCollectExpenses = true;
