@@ -2148,6 +2148,105 @@ async function syncImapMessages(
         throw batchErr;
       }
     }
+
+    // Repair any previously synced messages whose HTML was hard-truncated at the old 400,000-char cap
+    // (caused by mailparser inlining cid: screenshots as giant base64 strings).
+    const truncatedCandidates: Array<{ id: string; threadId: string; uid: number }> = [];
+    if (folder === 'sent') {
+      const prefix = `imap-sent-${account.id}-`;
+      const rows = db
+        .prepare(
+          'SELECT id, thread_id FROM messages WHERE account_id = ? AND id LIKE ? AND LENGTH(body_html) = 400000 LIMIT 6'
+        )
+        .all(account.id, `${prefix}%`) as unknown as Array<{ id: string; thread_id: string }>;
+      for (const r of rows) {
+        const parsedUid = Number(r.id.slice(prefix.length));
+        if (Number.isFinite(parsedUid)) {
+          truncatedCandidates.push({ id: r.id, threadId: r.thread_id, uid: parsedUid });
+        }
+      }
+    } else {
+      const rows = db
+        .prepare(
+          'SELECT id, thread_id, external_uid FROM messages WHERE account_id = ? AND external_uid IS NOT NULL AND LENGTH(body_html) = 400000 LIMIT 6'
+        )
+        .all(account.id) as unknown as Array<{ id: string; thread_id: string; external_uid: number }>;
+      for (const r of rows) {
+        truncatedCandidates.push({ id: r.id, threadId: r.thread_id, uid: r.external_uid });
+      }
+    }
+
+    for (const cand of truncatedCandidates) {
+      if (Date.now() - startedAt > MAX_TOTAL_MS - 15_000) break;
+      if (!db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id)) break;
+      try {
+        const activeImap = await ensureMailboxOpen(mailboxPath);
+        resetInactivity();
+        const fetched = await activeImap.fetchOne(
+          String(cand.uid),
+          { uid: true, source: true },
+          { uid: true }
+        );
+        resetInactivity();
+        if (!fetched || typeof fetched !== 'object' || !fetched.source) continue;
+
+        const parsed = await simpleParser(Buffer.from(fetched.source), { keepCidLinks: true });
+        let repairedHtml = typeof parsed.html === 'string' ? parsed.html : null;
+        if (!repairedHtml) continue;
+
+        db.prepare('DELETE FROM attachments WHERE message_id = ?').run(cand.id);
+        const cidMap = new Map<string, string>();
+        const attMeta: Array<{ filename: string; contentType: string; size: number }> = [];
+        for (const a of (parsed.attachments || []).slice(0, 50)) {
+          const fname = a.filename || 'attachment';
+          const ctype = a.contentType || 'application/octet-stream';
+          const buf = Buffer.isBuffer(a.content) ? a.content : Buffer.from(a.content || '');
+          if (buf.length === 0 || buf.length > 15 * 1024 * 1024) continue;
+          const rawCid = a.cid || a.contentId || null;
+          const isInline = Boolean(a.contentDisposition === 'inline' || a.related || rawCid);
+          const saved = saveAttachmentBuffer({
+            accountId: account.id,
+            messageId: cand.id,
+            threadId: cand.threadId,
+            filename: fname,
+            contentType: ctype,
+            content: buf,
+            contentId: rawCid,
+            isInline: isInline && !fname.toLowerCase().endsWith('.ics'),
+          });
+          if (rawCid) {
+            const cleanCid = rawCid.replace(/^<|>$/g, '').trim();
+            cidMap.set(cleanCid, saved.id);
+            cidMap.set(cleanCid.toLowerCase(), saved.id);
+          }
+          if (!saved.is_inline) {
+            attMeta.push({ filename: fname, contentType: ctype, size: buf.length });
+          }
+        }
+
+        repairedHtml = extractInlineDataImages(rewriteInlineCidUrls(repairedHtml, cidMap), {
+          accountId: account.id,
+          messageId: cand.id,
+          threadId: cand.threadId,
+        });
+        if (!repairedHtml) continue;
+
+        db.prepare('UPDATE messages SET body_html = ?, attachments_json = ? WHERE id = ?').run(
+          repairedHtml.slice(0, 2_000_000),
+          JSON.stringify(attMeta),
+          cand.id
+        );
+        syncedCount++;
+        console.log(
+          `[IMAP sync] Repaired truncated HTML for ${cand.id} (${repairedHtml.length} chars, ${Math.floor(cidMap.size / 2)} cid images)`
+        );
+      } catch (repErr) {
+        console.warn(
+          `[IMAP sync] Truncated HTML repair skipped for ${cand.id}:`,
+          repErr instanceof Error ? repErr.message : repErr
+        );
+      }
+    }
   };
 
   try {
