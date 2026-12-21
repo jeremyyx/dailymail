@@ -329,7 +329,20 @@ export interface PersonalProfile {
   internalDomains: string[];
   autoAnalyzeAttachments: boolean;
   autoCollectExpenses: boolean;
+  autoMemoryEnabled?: boolean;
   theme: 'system' | 'light' | 'dark';
+}
+
+export interface MemoryItem {
+  id: string;
+  category: 'contact' | 'preference' | 'fact';
+  scopeKey: string;
+  content: string;
+  evidenceQuote: string | null;
+  sourceThreadId: string | null;
+  source: 'auto' | 'explicit';
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface ThreadLabel {
@@ -528,6 +541,7 @@ export interface AskInboxResponse {
   }>;
   action?: AskInboxAction | null;
   proposal?: AgentBatchProposal | null;
+  usedMemories?: MemoryItem[];
   steps?: AgentStepEvent[];
   aborted?: boolean;
 }

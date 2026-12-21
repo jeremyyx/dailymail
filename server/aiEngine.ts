@@ -20,6 +20,13 @@ import type { ParsedCalendarInvite } from './icsParser.ts';
 import { computeFreeSlots } from './calendarService.ts';
 import { tryAutoCollectThreadExpense } from './expenseService.ts';
 import {
+  isEligibleForAutoMemory,
+  recallMemoriesForQuery,
+  recallMemoriesForThread,
+  validateAndSaveExtractedMemory,
+  type SerializedMemory,
+} from './memoryService.ts';
+import {
   listNotificationChannels,
   notifyCustomRuleMatch,
   notifyRealtimeContractRedFlag,
@@ -716,6 +723,12 @@ interface TriageResult {
     location?: string;
   } | null;
   commitments?: ExtractedCommitment[];
+  extractedMemory?: {
+    category?: 'contact' | 'preference' | 'fact';
+    scopeKey?: string;
+    content?: string;
+    evidenceQuote?: string;
+  } | null;
 }
 
 function persistThreadCommitments(
@@ -904,6 +917,16 @@ interface CompactBatchTriageItem {
     counterpartyEmail?: string;
   }>;
   commitments?: ExtractedCommitment[];
+  mem?: {
+    c?: 'contact' | 'preference' | 'fact';
+    category?: 'contact' | 'preference' | 'fact';
+    s?: string;
+    scopeKey?: string;
+    t?: string;
+    content?: string;
+    q?: string;
+    evidenceQuote?: string;
+  } | null;
 }
 
 function normalizeCompactTriageItem(raw: CompactBatchTriageItem): Partial<TriageResult> {
@@ -927,6 +950,16 @@ function normalizeCompactTriageItem(raw: CompactBatchTriageItem): Partial<Triage
         }))
       : undefined;
 
+  const rawMem = raw.mem && typeof raw.mem === 'object' ? raw.mem : null;
+  const extractedMemory = rawMem
+    ? {
+        category: rawMem.category || rawMem.c,
+        scopeKey: rawMem.scopeKey ?? rawMem.s,
+        content: rawMem.content || rawMem.t,
+        evidenceQuote: rawMem.evidenceQuote || rawMem.q,
+      }
+    : null;
+
   return {
     category: raw.category || raw.cat,
     urgency: raw.urgency || raw.urg,
@@ -940,6 +973,7 @@ function normalizeCompactTriageItem(raw: CompactBatchTriageItem): Partial<Triage
     matchedRuleIds: raw.matchedRuleIds || raw.rules,
     suggestedEvent: raw.suggestedEvent ?? raw.event ?? null,
     commitments: rawCmts,
+    extractedMemory,
   };
 }
 
@@ -1251,6 +1285,20 @@ function persistTriageResult(
     db.prepare('UPDATE threads SET commitments_scanned = 1 WHERE id = ?').run(thread.id);
   }
 
+  // Lightweight zero-extra-call auto-memory extraction (strictly guardrailed by verbatim evidence check)
+  if (profile.auto_memory_enabled !== 0 && parsed.extractedMemory) {
+    const effectiveThread: ThreadRow = {
+      ...thread,
+      ai_category: category,
+      is_archived: shouldArchive ? 1 : 0,
+      is_spam: shouldSpam ? 1 : 0,
+    };
+    if (isEligibleForAutoMemory(effectiveThread, messages)) {
+      validateAndSaveExtractedMemory(parsed.extractedMemory, effectiveThread, messages);
+    }
+  }
+  db.prepare('UPDATE threads SET memory_scanned = 1 WHERE id = ?').run(thread.id);
+
   if (!shouldSpam) {
     if (!shouldArchive) {
       void (async () => {
@@ -1337,9 +1385,10 @@ Categories:
 - "fyi": Informational notice/update/alert needing no reply.
 - "digest": Newsletters, receipts, bills, promos, automated digests.
 
-Return ONLY valid JSON (OMIT optional keys brief/actions/dates/rules/event/cmts when empty!):
+Return ONLY valid JSON (OMIT optional keys brief/actions/dates/rules/event/cmts/mem when empty!):
 - cmts: ALWAYS extract concrete unfulfilled promises in human emails (never newsletters/promos/OTPs): dir="made_by_me" when USER promised to send/deliver something, or dir="waiting_on_them" when the other person promised to send/sign/stamp/return something to USER (e.g. "will return signed NDA Monday" / "周五前盖章回传").
-{"cat":"priority"|"waiting"|"fyi"|"digest","urg":"high"|"normal"|"low","reply":true|false,"sum":"1 crisp sentence <=100 chars","brief":["optional 2 short bullets if multi-message or detailed"],"actions":[{"text":"task","dueDate":"Dec 12"}],"dates":[{"label":"milestone","date":"Dec 12","type":"deadline"|"event"|"bill"}],"rules":["matching rule id"],"event":{"title":"meeting title","durationMin":30,"preferredTimeHint":"Thu 2pm"},"cmts":[{"dir":"made_by_me"|"waiting_on_them","sum":"5-12 word unfulfilled promise","quote":"<=70 chars","due":"YYYY-MM-DD"}]}`;
+- mem (OMIT for 90%+ of emails): ONLY if a real human email clearly states a durable sender role/company from their signature or a lasting project/user fact (NEVER prices, OTPs, meeting times, promos, or transient updates), include {"c":"contact"|"fact","s":"sender email or empty","t":"<=80 char durable fact","q":"exact verbatim substring copied from email"}.
+{"cat":"priority"|"waiting"|"fyi"|"digest","urg":"high"|"normal"|"low","reply":true|false,"sum":"1 crisp sentence <=100 chars","brief":["optional 2 short bullets if multi-message or detailed"],"actions":[{"text":"task","dueDate":"Dec 12"}],"dates":[{"label":"milestone","date":"Dec 12","type":"deadline"|"event"|"bill"}],"rules":["matching rule id"],"event":{"title":"meeting title","durationMin":30,"preferredTimeHint":"Thu 2pm"},"cmts":[{"dir":"made_by_me"|"waiting_on_them","sum":"5-12 word unfulfilled promise","quote":"<=70 chars","due":"YYYY-MM-DD"}],"mem":{"c":"contact","s":"sender@example.com","t":"durable role/company","q":"exact verbatim quote"}}`;
 
   const raw = await callAi(
     [
@@ -1442,8 +1491,9 @@ ${rulesBlock}
 
 Categories: "priority" (human mail needing attention/reply), "waiting" (latest sent by USER awaiting reply), "fyi" (info/notice needing no reply), "digest" (newsletters, receipts, bills, promos).
 Commitment rule (cmts): ALWAYS extract concrete unfulfilled promises in human emails (never newsletters/promos/OTPs): use dir="made_by_me" when USER promised to send/do something, and dir="waiting_on_them" when the other person promised to send/sign/stamp/return something to USER (e.g. "will return signed NDA by Monday" / "周五前盖章回传").
+Memory rule (mem — OMIT for 90%+ of emails): ONLY if a human email explicitly states a durable sender role/company in signature or a lasting project fact (NEVER prices, dates, promos, OTPs), add "mem":{"c":"contact"|"fact","s":"sender email or empty","t":"<=80 char fact","q":"exact verbatim substring from email"}.
 
-Schema per item (OMIT brief, actions, dates, rules, event, cmts whenever empty/null to stay fast!):
+Schema per item (OMIT brief, actions, dates, rules, event, cmts, mem whenever empty/null to stay fast!):
 {"i":0,"cat":"priority"|"waiting"|"fyi"|"digest","urg":"high"|"normal"|"low","reply":true|false,"sum":"1 crisp sentence <=95 chars","brief":["optional max 2 short bullets ONLY for complex/multi-message threads"],"actions":[{"text":"task","dueDate":"Dec 12"}],"dates":[{"label":"event/deadline","date":"Dec 12","type":"deadline"|"event"|"bill"}],"rules":["matching rule id"],"event":{"title":"meeting title","durationMin":30},"cmts":[{"dir":"made_by_me"|"waiting_on_them","sum":"unfulfilled human promise","due":"YYYY-MM-DD"}]}
 
 ${itemsBlock}`;
@@ -1587,7 +1637,7 @@ export async function generateDraftForThread(
     tone?: 'shorter' | 'warmer' | 'more_formal' | 'direct';
     existingDraft?: string;
   } = {}
-): Promise<string> {
+): Promise<{ draft: string; usedMemories: SerializedMemory[] }> {
   const thread = db.prepare('SELECT * FROM threads WHERE id = ?').get(threadId) as ThreadRow | undefined;
   if (!thread) throw new Error('Thread not found');
 
@@ -1597,7 +1647,8 @@ export async function generateDraftForThread(
 
   const profile = getProfileRow();
   const styleExamples = getSentStyleExamples(thread.account_id);
-  const systemPrompt = buildPersonaSystemBlock(profile, styleExamples);
+  const { usedMemories, promptBlock: memoryBlock } = recallMemoriesForThread(thread, messages, 5);
+  const systemPrompt = `${buildPersonaSystemBlock(profile, styleExamples)}${memoryBlock}`;
 
   const threadText = messages
     .map(
@@ -1661,7 +1712,7 @@ export async function generateDraftForThread(
     threadId
   );
 
-  return cleaned;
+  return { draft: cleaned, usedMemories };
 }
 
 export async function composeNewEmailWithAi(params: {
@@ -1669,10 +1720,14 @@ export async function composeNewEmailWithAi(params: {
   to: string;
   subject: string;
   instruction: string;
-}): Promise<{ subject: string; body: string }> {
+}): Promise<{ subject: string; body: string; usedMemories: SerializedMemory[] }> {
   const profile = getProfileRow();
   const styleExamples = getSentStyleExamples(params.accountId);
-  const systemPrompt = buildPersonaSystemBlock(profile, styleExamples);
+  const { usedMemories, promptBlock: memoryBlock } = recallMemoriesForQuery(
+    `${params.to} ${params.subject} ${params.instruction}`,
+    4
+  );
+  const systemPrompt = `${buildPersonaSystemBlock(profile, styleExamples)}${memoryBlock}`;
 
   const looksLikeScheduling =
     /\b(meet|meeting|call|chat|schedule|available|availability|slot|calendar|sync|coffee|demo|kickoff)\b|约时间|约个|会议|有空|方便|聊聊|日程/i.test(
@@ -1705,6 +1760,7 @@ export async function composeNewEmailWithAi(params: {
   return {
     subject: parsed.subject?.trim() || params.subject || 'Quick note',
     body: parsed.body?.trim() || raw,
+    usedMemories,
   };
 }
 

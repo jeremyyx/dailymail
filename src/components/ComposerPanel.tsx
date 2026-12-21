@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Bell,
   Bold,
+  Brain,
   Calendar,
   ChevronDown,
   ChevronUp,
@@ -26,7 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { FreeSlot, MailAttachment, MailMessage, MailThread, ReplySnippet } from '../types';
+import type { FreeSlot, MailAttachment, MailMessage, MailThread, MemoryItem, ReplySnippet } from '../types';
 import { findExternalRecipients, isRecipientExternal } from '../utils/externalGuard';
 import { RecipientInput, type RecipientChip } from './RecipientInput';
 
@@ -151,7 +152,14 @@ export const ComposerPanel: React.FC<Props> = ({
   const [remindDays, setRemindDays] = useState<number | null>(null);
 
   const [generating, setGenerating] = useState(false);
+  const [usedMemories, setUsedMemories] = useState<MemoryItem[]>([]);
+  const [memoriesExpanded, setMemoriesExpanded] = useState(false);
   const [sending, setSending] = useState(false);
+
+  useEffect(() => {
+    setUsedMemories([]);
+    setMemoriesExpanded(false);
+  }, [thread.id]);
   const [draftSavedHint, setDraftSavedHint] = useState(false);
   const [poppedOut, setPoppedOut] = useState(false);
   const [manualHeight, setManualHeight] = useState<number | null>(null);
@@ -440,6 +448,8 @@ export const ComposerPanel: React.FC<Props> = ({
         existingDraft: options.tone ? draft : undefined,
       });
       setDraft(res.draft);
+      setUsedMemories(res.usedMemories || []);
+      setMemoriesExpanded(false);
       onDraftChanged(res.thread);
       if (options.shorthand) setShorthand('');
     } catch (err) {
@@ -1148,6 +1158,84 @@ export const ComposerPanel: React.FC<Props> = ({
       </div>
 
       {/* Attached files & pasted screenshot thumbnails */}
+      {usedMemories.length > 0 && (
+        <div
+          style={{
+            padding: '0 14px 8px 14px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setMemoriesExpanded((v) => !v)}
+            style={{
+              alignSelf: 'flex-start',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '2px 8px',
+              borderRadius: 'var(--radius-6)',
+              border: '1px solid var(--border-subtle)',
+              background: 'var(--fill-bg)',
+              color: 'var(--text-tertiary)',
+              fontSize: 11.5,
+              cursor: 'pointer',
+            }}
+          >
+            <Brain size={11.5} />
+            <span>
+              Used {usedMemories.length} memor{usedMemories.length === 1 ? 'y' : 'ies'}
+            </span>
+            {memoriesExpanded ? <ChevronUp size={11.5} /> : <ChevronDown size={11.5} />}
+          </button>
+          {memoriesExpanded && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {usedMemories.map((m) => (
+                <div
+                  key={m.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    padding: '5px 8px',
+                    borderRadius: 'var(--radius-6)',
+                    border: '1px solid var(--border-subtle)',
+                    background: 'var(--fill-bg)',
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {m.scopeKey ? <strong style={{ fontWeight: 550 }}>{m.scopeKey}: </strong> : null}
+                    {m.content}
+                  </span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 20, height: 20, flexShrink: 0, color: 'var(--text-tertiary)' }}
+                    title="Delete memory (won’t be re-learned)"
+                    onClick={async () => {
+                      setUsedMemories((prev) => prev.filter((x) => x.id !== m.id));
+                      try {
+                        await api.deleteMemory(m.id);
+                        onToast('Memory deleted — won’t be re-learned');
+                      } catch {
+                        onToast('Could not delete memory');
+                      }
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {attachments.length > 0 && (
         <div style={{ padding: '0 14px 8px 14px', display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
           {attachments.map((att) => {

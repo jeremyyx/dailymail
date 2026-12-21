@@ -125,6 +125,13 @@ import {
   prepareFinanceReimbursementPack,
   scanAccountExpenses,
 } from './expenseService.ts';
+import {
+  deleteMemoryItem,
+  listMemories,
+  saveMemoryItem,
+  updateMemoryItem,
+  type MemoryCategory,
+} from './memoryService.ts';
 import { buildIcsMeetingRequest, parseIcsContent } from './icsParser.ts';
 
 ensureDefaults();
@@ -1704,14 +1711,14 @@ app.post('/api/threads/:id/triage', async (req, res) => {
 app.post('/api/threads/:id/draft', async (req, res) => {
   try {
     const { intent, shorthand, tone, existingDraft } = req.body || {};
-    const draft = await generateDraftForThread(req.params.id, {
+    const { draft, usedMemories } = await generateDraftForThread(req.params.id, {
       intent,
       shorthand,
       tone,
       existingDraft,
     });
     const updated = db.prepare('SELECT * FROM threads WHERE id = ?').get(req.params.id) as unknown as ThreadRow;
-    res.json({ draft, thread: serializeThread(updated) });
+    res.json({ draft, usedMemories, thread: serializeThread(updated) });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Draft generation failed' });
   }
@@ -2089,6 +2096,7 @@ app.patch('/api/profile', (req, res) => {
     internalDomains,
     autoAnalyzeAttachments,
     autoCollectExpenses,
+    autoMemoryEnabled,
     theme,
   } = req.body || {};
 
@@ -2123,6 +2131,7 @@ app.patch('/api/profile', (req, res) => {
         internal_domains = COALESCE(?, internal_domains),
         auto_analyze_attachments = COALESCE(?, auto_analyze_attachments),
         auto_collect_expenses = COALESCE(?, auto_collect_expenses),
+        auto_memory_enabled = COALESCE(?, auto_memory_enabled),
         theme = COALESCE(?, theme)
     WHERE id = 'default'
   `).run(
@@ -2141,6 +2150,7 @@ app.patch('/api/profile', (req, res) => {
     internalDomainsStr,
     autoAnalyzeAttachments !== undefined ? (autoAnalyzeAttachments ? 1 : 0) : null,
     autoCollectExpenses !== undefined ? (autoCollectExpenses ? 1 : 0) : null,
+    autoMemoryEnabled !== undefined ? (autoMemoryEnabled ? 1 : 0) : null,
     theme !== undefined ? String(theme) : null
   );
 
@@ -2150,6 +2160,59 @@ app.patch('/api/profile', (req, res) => {
 
   const row = db.prepare('SELECT * FROM profile WHERE id = ?').get('default') as unknown as ProfileRow;
   res.json({ profile: serializeProfile(row) });
+});
+
+// =========================================================================
+// Lightweight Personal Email Memory API (auto-learned + explicit + tombstone)
+// =========================================================================
+app.get('/api/memories', (req, res) => {
+  const catRaw = String(req.query.category || '').trim().toLowerCase();
+  const category: MemoryCategory | undefined =
+    catRaw === 'contact' || catRaw === 'preference' || catRaw === 'fact' ? catRaw : undefined;
+  const q = String(req.query.q || '').trim() || undefined;
+  res.json({ memories: listMemories({ category, q }) });
+});
+
+app.post('/api/memories', (req, res) => {
+  const { category, scopeKey, content } = req.body || {};
+  if (!String(content || '').trim()) {
+    res.status(400).json({ error: 'Memory content is required' });
+    return;
+  }
+  const cat: MemoryCategory =
+    category === 'contact' || category === 'preference' || category === 'fact' ? category : 'fact';
+  const saved = saveMemoryItem({
+    category: cat,
+    scopeKey: String(scopeKey || ''),
+    content: String(content),
+    source: 'explicit',
+  });
+  if (!saved) {
+    res.status(400).json({ error: 'Could not save memory' });
+    return;
+  }
+  res.status(201).json({ memory: saved });
+});
+
+app.patch('/api/memories/:id', (req, res) => {
+  const { category, scopeKey, content } = req.body || {};
+  const cat: MemoryCategory | undefined =
+    category === 'contact' || category === 'preference' || category === 'fact' ? category : undefined;
+  const updated = updateMemoryItem(req.params.id, {
+    category: cat,
+    scopeKey: scopeKey !== undefined ? String(scopeKey) : undefined,
+    content: content !== undefined ? String(content) : undefined,
+  });
+  if (!updated) {
+    res.status(404).json({ error: 'Memory not found' });
+    return;
+  }
+  res.json({ memory: updated });
+});
+
+app.delete('/api/memories/:id', (req, res) => {
+  const ok = deleteMemoryItem(req.params.id);
+  res.json({ ok });
 });
 
 // =========================================================================

@@ -28,6 +28,7 @@ import {
 import { api } from '../api';
 import { AutopilotChannelsSection } from './AutopilotChannelsSection';
 import { CalendarQuickConnect } from './CalendarQuickConnect';
+import { MemorySection } from './MemorySection';
 import type {
   AiModelInfo,
   AiProviderConfig,
@@ -712,6 +713,13 @@ export const SettingsView: React.FC<Props> = ({
 
         {/* Autopilot Push & Scheduled Briefs (Slack, Teams, Telegram, Feishu) */}
         <AutopilotChannelsSection onToast={onToast} />
+
+        {/* Lightweight Personal Email Memory */}
+        <MemorySection
+          autoMemoryEnabled={form.autoMemoryEnabled !== false}
+          onToggleAutoMemory={(next) => saveProfile({ autoMemoryEnabled: next }, true)}
+          onToast={onToast}
+        />
 
         {/* Calendar & Real Availability */}
         <section>

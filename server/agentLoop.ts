@@ -23,6 +23,14 @@ import {
 } from './notificationService.ts';
 import { computeFreeSlots, getUpcomingCalendarEvents } from './calendarService.ts';
 import { listExpenses } from './expenseService.ts';
+import {
+  forgetMemoriesMatching,
+  listMemories,
+  recallMemoriesForQuery,
+  saveMemoryItem,
+  type MemoryCategory,
+  type SerializedMemory,
+} from './memoryService.ts';
 import { syncThreadFlagToServerIfEnabled } from './mailService.ts';
 
 export type BatchEmailActionType =
@@ -79,6 +87,7 @@ export interface AgentRunResult {
   }>;
   action?: AskInboxAction | null;
   proposal?: AgentBatchProposal | null;
+  usedMemories?: SerializedMemory[];
   steps: AgentStepEvent[];
   aborted?: boolean;
 }
@@ -703,6 +712,9 @@ function defaultToolStatusLabel(toolName: string, isZh: boolean): string {
     send_im_brief: 'Sending daily brief...',
     create_rule: 'Creating automation rule...',
     propose_batch_email_action: 'Preparing review checklist...',
+    save_memory: 'Saving personal memory...',
+    forget_memory: 'Removing memory...',
+    list_memories: 'Checking saved memories...',
   };
   const zhMap: Record<string, string> = {
     search_emails: '正在扫描收件箱邮件…',
@@ -717,6 +729,9 @@ function defaultToolStatusLabel(toolName: string, isZh: boolean): string {
     send_im_brief: '正在发送每日简报…',
     create_rule: '正在创建自动化规则…',
     propose_batch_email_action: '正在生成待确认清单…',
+    save_memory: '正在保存个人记忆…',
+    forget_memory: '正在删除指定记忆…',
+    list_memories: '正在查看已保存的记忆…',
   };
   if (isZh) return zhMap[toolName] || `调用工具 ${toolName}`;
   return enMap[toolName] || `Running ${toolName}...`;
@@ -763,12 +778,18 @@ export async function runEmailAgentLoop(options: AgentRunOptions): Promise<Agent
       ? connectedChannels.map((c) => `${c.name} (id=${c.id}, provider=${c.provider})`).join('; ')
       : 'none connected';
 
+  const { usedMemories: recalledMemories, promptBlock: memoryPromptBlock } = recallMemoriesForQuery(
+    options.question,
+    6
+  );
+  const touchedMemories: SerializedMemory[] = [...recalledMemories];
+
   const languageDirective = isZh
     ? 'Write ALL user-facing fields ("status", "answer", "title", "reason", "message") in Simplified Chinese to match the user.'
     : 'Write ALL user-facing fields ("status", "answer", "title", "reason", "message") strictly in the SAME language as the user\'s message (e.g., English). Never output Chinese or another language unless the user writes in it.';
 
   const systemPrompt = `You are Daily Mail's local autonomous Email Agent (running 100% locally on Tiiny AI hardware). Today is ${todayStr}.
-Connected IM channels: ${channelsOverview}.
+Connected IM channels: ${channelsOverview}.${memoryPromptBlock}
 
 You solve the user's request by calling tools step by step (up to ${maxSteps} steps), then returning a clear, concise final answer.
 LANGUAGE RULE: ${languageDirective}
@@ -796,6 +817,12 @@ Available Tools (call ONE tool per step):
     - Set "selected": true ONLY for genuine ads, marketing promos, or newsletters.
     - For borderline items (invoices/receipts with unsubscribe links, real business/colleague/client emails, security alerts), either omit them OR include them with "selected": false and a clear reason explaining why you kept them unchecked by default.
     - NEVER invent threadIds; ONLY use exact threadId values returned by search_emails/read_threads.
+13. save_memory — args: {"content": string, "category"?: "contact"|"preference"|"fact", "scopeKey"?: string}
+    ONLY call when the user explicitly asks you to remember a preference, contact detail, or lasting fact (e.g. "Remember that I prefer concise replies", "记住 James Yan 负责认证对接").
+14. forget_memory — args: {"query": string}
+    ONLY call when the user explicitly asks you to forget or remove a saved memory.
+15. list_memories — args: {}
+    Lists all saved personal email memories.
 
 CRITICAL RULES:
 - If the user is merely asking ABOUT emails from Feishu/Slack/D&B (e.g. "What emails did Feishu send me recently?", "Did Slack send an invoice last month?"), DO NOT call send_im_message or create_rule — just call search_emails and answer!
@@ -915,6 +942,7 @@ Step 3 output: {"final": true, "answer": "Scanned your inbox, pre-selected 1 pro
         citations,
         action: ctx.lastAction,
         proposal: ctx.proposal,
+        usedMemories: touchedMemories,
         steps,
       };
     }
@@ -1027,6 +1055,38 @@ Step 3 output: {"final": true, "answer": "Scanned your inbox, pre-selected 1 pro
         case 'propose_batch_email_action':
           toolResult = toolProposeBatchEmailAction(toolArgs, ctx);
           break;
+        case 'save_memory': {
+          const content = String(toolArgs.content || '').trim();
+          const catRaw = String(toolArgs.category || 'fact').toLowerCase();
+          const category: MemoryCategory =
+            catRaw === 'contact' || catRaw === 'preference' ? catRaw : 'fact';
+          const scopeKey = String(toolArgs.scopeKey || '').trim().toLowerCase();
+          const saved = saveMemoryItem({ content, category, scopeKey, source: 'explicit' });
+          if (saved && !touchedMemories.some((m) => m.id === saved.id)) {
+            touchedMemories.unshift(saved);
+          }
+          toolResult = saved
+            ? { summary: `Saved memory: ${saved.content.slice(0, 60)}`, data: { ok: true, memory: saved } }
+            : { summary: 'Could not save memory', data: { ok: false, error: 'Memory content was empty or invalid.' } };
+          break;
+        }
+        case 'forget_memory': {
+          const q = String(toolArgs.query || '').trim();
+          const removed = forgetMemoriesMatching(q);
+          toolResult = {
+            summary: removed > 0 ? `Removed ${removed} matching memor${removed === 1 ? 'y' : 'ies'}` : 'No matching memories found',
+            data: { ok: true, removed },
+          };
+          break;
+        }
+        case 'list_memories': {
+          const items = listMemories();
+          toolResult = {
+            summary: `${items.length} saved memor${items.length === 1 ? 'y' : 'ies'}`,
+            data: { memories: items.slice(0, 30) },
+          };
+          break;
+        }
         default:
           toolResult = {
             summary: `Unknown tool: ${toolName}`,

@@ -4,6 +4,7 @@ import {
   Archive,
   ArrowUpRight,
   BellRing,
+  Brain,
   Calendar,
   CheckCircle2,
   ChevronDown,
@@ -1427,6 +1428,100 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                               <ArrowUpRight size={13} style={{ color: 'var(--icon-secondary)', flexShrink: 0 }} />
                             </button>
                           ))}
+                        </div>
+                      )}
+                      {ex.result.usedMemories && ex.result.usedMemories.length > 0 && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 5,
+                            paddingTop: 6,
+                            borderTop: '1px solid var(--border-subtle)',
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              font: 'var(--Label-Emphasized)',
+                              color: 'var(--text-tertiary)',
+                            }}
+                          >
+                            <Brain size={11.5} />
+                            <span>Memory ({ex.result.usedMemories.length})</span>
+                          </div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                            {ex.result.usedMemories.map((m) => (
+                              <span
+                                key={m.id}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 5,
+                                  padding: '3px 7px',
+                                  borderRadius: 'var(--radius-6)',
+                                  border: '1px solid var(--border-subtle)',
+                                  background: 'var(--fill-bg)',
+                                  fontSize: 11.5,
+                                  color: 'var(--text-secondary)',
+                                  maxWidth: '100%',
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                    maxWidth: 320,
+                                  }}
+                                  title={m.content}
+                                >
+                                  {m.scopeKey ? `${m.scopeKey}: ` : ''}
+                                  {m.content}
+                                </span>
+                                <button
+                                  type="button"
+                                  title="Delete memory (won’t be re-learned)"
+                                  style={{
+                                    border: 'none',
+                                    background: 'transparent',
+                                    padding: 0,
+                                    cursor: 'pointer',
+                                    color: 'var(--text-tertiary)',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                  }}
+                                  onClick={async () => {
+                                    setSessions((prev) =>
+                                      prev.map((sess) => ({
+                                        ...sess,
+                                        exchanges: sess.exchanges.map((item) =>
+                                          item.result?.usedMemories
+                                            ? {
+                                                ...item,
+                                                result: {
+                                                  ...item.result,
+                                                  usedMemories: item.result.usedMemories.filter((x) => x.id !== m.id),
+                                                },
+                                              }
+                                            : item
+                                        ),
+                                      }))
+                                    );
+                                    try {
+                                      await api.deleteMemory(m.id);
+                                    } catch {
+                                      // ignore
+                                    }
+                                  }}
+                                >
+                                  <X size={11} />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
                         </div>
                       )}
                     </div>

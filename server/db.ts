@@ -351,6 +351,23 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_notif_logs_channel_time ON notification_logs(channel_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_notif_logs_dedupe ON notification_logs(channel_id, dedupe_key);
+
+  CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    category TEXT NOT NULL DEFAULT 'fact',
+    scope_key TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    evidence_quote TEXT,
+    source_thread_id TEXT,
+    source TEXT NOT NULL DEFAULT 'auto',
+    status TEXT NOT NULL DEFAULT 'active',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_memories_status_scope ON memories(status, category, scope_key);
+  CREATE INDEX IF NOT EXISTS idx_memories_fp ON memories(fingerprint);
 `);
 
 // Safe idempotent column migrations for pre-existing local databases
@@ -371,6 +388,7 @@ ensureColumn('threads', 'unsubscribed', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'remind_if_no_reply_at', 'TEXT');
 ensureColumn('threads', 'ai_suggested_event_json', 'TEXT');
 ensureColumn('threads', 'commitments_scanned', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('threads', 'memory_scanned', 'INTEGER NOT NULL DEFAULT 0');
 
 ensureColumn('messages', 'bcc_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('messages', 'list_unsubscribe', 'TEXT');
@@ -383,6 +401,7 @@ ensureColumn('profile', 'desktop_notifications_enabled', 'INTEGER NOT NULL DEFAU
 ensureColumn('profile', 'internal_domains', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('profile', 'auto_analyze_attachments', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('profile', 'auto_collect_expenses', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('profile', 'auto_memory_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('expenses', 'notes', 'TEXT');
 ensureColumn('expenses', 'ai_verified', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('expenses', 'net_amount', 'REAL');
@@ -574,7 +593,22 @@ export interface ProfileRow {
   internal_domains: string;
   auto_analyze_attachments: number;
   auto_collect_expenses: number;
+  auto_memory_enabled: number;
   theme: string;
+}
+
+export interface MemoryRow {
+  id: string;
+  category: string;
+  scope_key: string;
+  content: string;
+  evidence_quote: string | null;
+  source_thread_id: string | null;
+  source: string;
+  status: string;
+  fingerprint: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface LabelRow {
@@ -1253,6 +1287,21 @@ export function serializeProfile(row: ProfileRow) {
       .filter(Boolean),
     autoAnalyzeAttachments: row.auto_analyze_attachments !== 0,
     autoCollectExpenses: row.auto_collect_expenses !== 0,
+    autoMemoryEnabled: row.auto_memory_enabled !== 0,
     theme: row.theme as 'system' | 'light' | 'dark',
+  };
+}
+
+export function serializeMemory(row: MemoryRow) {
+  return {
+    id: row.id,
+    category: (row.category || 'fact') as 'contact' | 'preference' | 'fact',
+    scopeKey: row.scope_key || '',
+    content: row.content,
+    evidenceQuote: row.evidence_quote || null,
+    sourceThreadId: row.source_thread_id || null,
+    source: (row.source || 'auto') as 'auto' | 'explicit',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }

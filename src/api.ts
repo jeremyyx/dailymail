@@ -21,6 +21,7 @@ import type {
   MailAttachment,
   MailMessage,
   MailThread,
+  MemoryItem,
   NotificationChannel,
   NotificationLogItem,
   NotificationProvider,
@@ -282,7 +283,7 @@ export const api = {
       existingDraft?: string;
     } = {}
   ) =>
-    request<{ draft: string; thread: MailThread }>(`/api/threads/${id}/draft`, {
+    request<{ draft: string; usedMemories?: MemoryItem[]; thread: MailThread }>(`/api/threads/${id}/draft`, {
       method: 'POST',
       body: JSON.stringify(options),
     }),
@@ -332,9 +333,38 @@ export const api = {
     request<{ ok: boolean; cancelled: ScheduledSend }>(`/api/scheduled/${id}/cancel`, { method: 'POST' }),
 
   composeWithAi: (payload: { accountId: string; to: string; subject: string; instruction: string }) =>
-    request<{ subject: string; body: string }>('/api/ai/compose', {
+    request<{ subject: string; body: string; usedMemories?: MemoryItem[] }>('/api/ai/compose', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  // Lightweight Personal Email Memory
+  getMemories: (opts?: { category?: 'contact' | 'preference' | 'fact'; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts?.category) qs.set('category', opts.category);
+    if (opts?.q) qs.set('q', opts.q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ memories: MemoryItem[] }>(`/api/memories${suffix}`);
+  },
+
+  createMemory: (payload: { category: 'contact' | 'preference' | 'fact'; scopeKey?: string; content: string }) =>
+    request<{ memory: MemoryItem }>('/api/memories', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateMemory: (
+    id: string,
+    payload: { category?: 'contact' | 'preference' | 'fact'; scopeKey?: string; content?: string }
+  ) =>
+    request<{ memory: MemoryItem }>(`/api/memories/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteMemory: (id: string) =>
+    request<{ ok: boolean }>(`/api/memories/${id}`, {
+      method: 'DELETE',
     }),
 
   getBriefing: (accountId: string, refresh = false) =>
