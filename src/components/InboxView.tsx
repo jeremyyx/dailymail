@@ -75,6 +75,7 @@ interface Props {
     category?: string
   ) => void;
   onRunOrganize: (forceAll?: boolean) => void;
+  onOpenPerson?: (email: string, name?: string) => void;
   onToast: (msg: string, actionLabel?: string, onAction?: () => void) => void;
 }
 
@@ -219,6 +220,7 @@ export const InboxView: React.FC<Props> = ({
   onBulkArchive,
   onBulkAction,
   onRunOrganize,
+  onOpenPerson,
   onToast,
 }) => {
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
@@ -401,6 +403,7 @@ export const InboxView: React.FC<Props> = ({
       onTrash={onTrash}
       onSpam={onSpam}
       onSnooze={onSnooze}
+      onOpenPerson={onOpenPerson}
       onToast={onToast}
     />
   );

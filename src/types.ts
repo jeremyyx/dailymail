@@ -67,6 +67,8 @@ export interface MailAccount {
   syncDays: number;
   syncLimit: number;
   twoWaySync: boolean;
+  signature?: string;
+  signatureEnabled?: boolean;
   lastSyncedAt: string | null;
   syncStatus: string;
   syncError: string | null;
@@ -343,6 +345,51 @@ export interface MemoryItem {
   source: 'auto' | 'explicit';
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PersonProfileData {
+  email: string;
+  name: string;
+  domain: string;
+  stats: {
+    totalThreads: number;
+    receivedCount: number;
+    sentCount: number;
+    firstSeenAt: string | null;
+    lastSeenAt: string | null;
+  };
+  behaviorHint: {
+    email: string;
+    sentCount: number;
+    dominantLanguage: 'en' | 'zh' | null;
+    commonGreeting: string | null;
+    typicalBrevity: 'brief' | 'detailed' | null;
+  } | null;
+  preference: SenderPreference | null;
+  memories: MemoryItem[];
+  commitments: CommitmentItem[];
+  attachments: Array<{
+    id: string;
+    threadId: string;
+    threadSubject: string;
+    filename: string;
+    contentType: string;
+    size: number;
+    aiSummary: string | null;
+    createdAt: string;
+    downloadUrl: string;
+  }>;
+  recentThreads: Array<{
+    id: string;
+    accountId: string;
+    subject: string;
+    snippet: string;
+    lastMessageAt: string;
+    messageCount: number;
+    isUnread: boolean;
+    isArchived: boolean;
+    aiCategory: string;
+  }>;
 }
 
 export interface ThreadLabel {

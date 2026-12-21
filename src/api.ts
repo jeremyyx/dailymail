@@ -27,6 +27,7 @@ import type {
   NotificationProvider,
   OAuthCapabilities,
   OrganizeStatus,
+  PersonProfileData,
   PersonalProfile,
   ProviderPreset,
   ReplySnippet,
@@ -114,7 +115,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  updateAccount: (id: string, patch: Partial<Pick<MailAccount, 'name' | 'syncDays' | 'syncLimit' | 'twoWaySync'>>) =>
+  updateAccount: (
+    id: string,
+    patch: Partial<Pick<MailAccount, 'name' | 'syncDays' | 'syncLimit' | 'twoWaySync' | 'signature' | 'signatureEnabled'>>
+  ) =>
     request<{ account: MailAccount }>(`/api/accounts/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
@@ -366,6 +370,12 @@ export const api = {
     request<{ ok: boolean }>(`/api/memories/${id}`, {
       method: 'DELETE',
     }),
+
+  getPersonProfile: (email: string, name?: string) => {
+    const qs = new URLSearchParams({ email });
+    if (name) qs.set('name', name);
+    return request<{ person: PersonProfileData }>(`/api/people/profile?${qs.toString()}`);
+  },
 
   getBriefing: (accountId: string, refresh = false) =>
     request<{ briefing: BriefingData }>(

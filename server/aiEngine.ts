@@ -672,7 +672,30 @@ function getSentStyleExamples(accountId: string): string {
     .join('\n\n');
 }
 
-function buildPersonaSystemBlock(profile: ProfileRow, styleExamples: string): string {
+function resolveAccountSignOff(accountId: string | null | undefined, profile: ProfileRow): {
+  signOff: string;
+  hasDedicatedSignature: boolean;
+  accountEmail?: string;
+} {
+  if (accountId) {
+    const acc = db
+      .prepare('SELECT email, signature, signature_enabled FROM accounts WHERE id = ?')
+      .get(accountId) as { email?: string; signature?: string; signature_enabled?: number } | undefined;
+    if (acc) {
+      if (acc.signature_enabled !== 0 && acc.signature?.trim()) {
+        return { signOff: acc.signature.trim(), hasDedicatedSignature: true, accountEmail: acc.email };
+      }
+      return { signOff: profile.sign_off, hasDedicatedSignature: false, accountEmail: acc.email };
+    }
+  }
+  return { signOff: profile.sign_off, hasDedicatedSignature: false };
+}
+
+function buildPersonaSystemBlock(
+  profile: ProfileRow,
+  styleExamples: string,
+  accountSignOff?: { signOff: string; hasDedicatedSignature: boolean; accountEmail?: string }
+): string {
   const styleDesc: Record<string, string> = {
     concise: 'Concise, clear, modern, zero fluff, respects the reader’s time.',
     warm: 'Warm, approachable, friendly yet clear and organized.',
@@ -680,11 +703,15 @@ function buildPersonaSystemBlock(profile: ProfileRow, styleExamples: string): st
     formal: 'Polite, structured, and professionally formal.',
   };
 
+  const signOffInstruction = accountSignOff?.hasDedicatedSignature
+    ? `Sending mailbox (${accountSignOff.accountEmail || 'active account'}) automatically appends this signature block on send:\n${accountSignOff.signOff}\nEnd your reply naturally with a short closing line (e.g. "Best," or "Thanks,") — do NOT repeat the full multi-line title/company signature block in the body.`
+    : `Preferred sign-off:\n${accountSignOff?.signOff || profile.sign_off}`;
+
   return [
     `You are the personal email AI for ${profile.display_name}.`,
     `About the user: ${profile.role_bio}`,
     `Preferred writing style: ${styleDesc[profile.writing_style] || styleDesc.concise}`,
-    `Preferred sign-off:\n${profile.sign_off}`,
+    signOffInstruction,
     profile.custom_facts ? `Personal context & facts (use only when relevant):\n${profile.custom_facts}` : '',
     styleExamples
       ? `Samples of how ${profile.display_name} actually writes (mirror their rhythm, brevity, and greeting style):\n${styleExamples}`
@@ -1647,8 +1674,9 @@ export async function generateDraftForThread(
 
   const profile = getProfileRow();
   const styleExamples = getSentStyleExamples(thread.account_id);
+  const accountSignOff = resolveAccountSignOff(thread.account_id, profile);
   const { usedMemories, promptBlock: memoryBlock } = recallMemoriesForThread(thread, messages, 5);
-  const systemPrompt = `${buildPersonaSystemBlock(profile, styleExamples)}${memoryBlock}`;
+  const systemPrompt = `${buildPersonaSystemBlock(profile, styleExamples, accountSignOff)}${memoryBlock}`;
 
   const threadText = messages
     .map(
@@ -1723,11 +1751,12 @@ export async function composeNewEmailWithAi(params: {
 }): Promise<{ subject: string; body: string; usedMemories: SerializedMemory[] }> {
   const profile = getProfileRow();
   const styleExamples = getSentStyleExamples(params.accountId);
+  const accountSignOff = resolveAccountSignOff(params.accountId, profile);
   const { usedMemories, promptBlock: memoryBlock } = recallMemoriesForQuery(
     `${params.to} ${params.subject} ${params.instruction}`,
     4
   );
-  const systemPrompt = `${buildPersonaSystemBlock(profile, styleExamples)}${memoryBlock}`;
+  const systemPrompt = `${buildPersonaSystemBlock(profile, styleExamples, accountSignOff)}${memoryBlock}`;
 
   const looksLikeScheduling =
     /\b(meet|meeting|call|chat|schedule|available|availability|slot|calendar|sync|coffee|demo|kickoff)\b|约时间|约个|会议|有空|方便|聊聊|日程/i.test(

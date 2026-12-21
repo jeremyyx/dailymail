@@ -1359,12 +1359,207 @@ body.is-resizing-composer iframe {
   }
 }
 
+/* People Drawer — Floating Contact Card (Minimal Swiss / Apple Sheet) */
+.people-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  background: rgba(15, 23, 42, 0.12);
+  display: flex;
+  justify-content: flex-end;
+  padding: 12px;
+  opacity: 1;
+  transition: opacity 160ms ease;
+
+  @starting-style {
+    opacity: 0;
+  }
+}
+
+[data-theme="dark"] .people-drawer-backdrop {
+  background: rgba(0, 0, 0, 0.36);
+}
+
+.people-drawer-sheet {
+  width: 388px;
+  max-width: calc(100vw - 24px);
+  height: 100%;
+  background: var(--fill-container);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-16);
+  box-shadow: var(--shadow-floating-double);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  opacity: 1;
+  transform: translateX(0);
+  transition: opacity 180ms var(--ease-out), transform 220ms var(--ease-drawer);
+
+  @starting-style {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+}
+
+.people-drawer-section {
+  padding: 15px 18px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.people-drawer-section:first-child {
+  border-top: none;
+}
+
+.people-drawer-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
+}
+
+.people-drawer-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  color: var(--text-secondary);
+}
+
+.people-drawer-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  width: calc(100% + 16px);
+  margin: 0 -8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-8);
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.people-drawer-row:hover {
+  background: var(--fill-hover);
+}
+
+.people-drawer-row.is-current {
+  background: var(--blue-05);
+}
+
+[data-theme="dark"] .people-drawer-row.is-current {
+  background: var(--blue-10);
+}
+
+.people-drawer-row.is-current::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 7px;
+  bottom: 7px;
+  width: 2.5px;
+  border-radius: 99px;
+  background: var(--blue);
+}
+
+.people-drawer-memory-note {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-10);
+  background: var(--fill-bg);
+  transition: background-color 140ms ease;
+}
+
+.people-drawer-memory-note .people-drawer-hover-action {
+  opacity: 0.45;
+  transition: opacity 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.people-drawer-memory-note:hover .people-drawer-hover-action,
+.people-drawer-memory-note:focus-within .people-drawer-hover-action {
+  opacity: 1;
+}
+
+.people-drawer-file-badge {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-8);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.people-drawer-file-badge.pdf {
+  background: rgba(239, 68, 68, 0.1);
+  color: #dc2626;
+}
+
+.people-drawer-file-badge.doc {
+  background: rgba(37, 99, 235, 0.1);
+  color: #2563eb;
+}
+
+.people-drawer-file-badge.xls {
+  background: rgba(22, 163, 74, 0.1);
+  color: #16a34a;
+}
+
+.people-drawer-file-badge.img {
+  background: rgba(147, 51, 234, 0.1);
+  color: #9333ea;
+}
+
+.people-drawer-file-badge.other {
+  background: var(--fill-bg);
+  color: var(--text-secondary);
+}
+
+[data-theme="dark"] .people-drawer-file-badge.pdf {
+  background: rgba(248, 113, 113, 0.16);
+  color: #f87171;
+}
+
+[data-theme="dark"] .people-drawer-file-badge.doc {
+  background: rgba(96, 165, 250, 0.16);
+  color: #60a5fa;
+}
+
+[data-theme="dark"] .people-drawer-file-badge.xls {
+  background: rgba(74, 222, 128, 0.16);
+  color: #4ade80;
+}
+
+[data-theme="dark"] .people-drawer-file-badge.img {
+  background: rgba(192, 132, 252, 0.16);
+  color: #c084fc;
+}
+
 /* Accessibility — Apple WWDC §14 Reduced Motion & Reduced Transparency */
 @media (prefers-reduced-motion: reduce) {
   .modal-panel,
   .popover-menu,
   .toast-item,
-  .inbox-peek-drawer {
+  .inbox-peek-drawer,
+  .people-drawer-sheet,
+  .people-drawer-backdrop {
     transform: none !important;
     transition: opacity 140ms ease !important;
   }

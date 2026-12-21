@@ -182,6 +182,10 @@ export const SettingsView: React.FC<Props> = ({
     }
   };
 
+  const [editingSigAccountId, setEditingSigAccountId] = useState<string | null>(null);
+  const [sigDraft, setSigDraft] = useState('');
+  const [savingSig, setSavingSig] = useState(false);
+
   const toggleTwoWay = async (acc: MailAccount) => {
     try {
       await api.updateAccount(acc.id, { twoWaySync: !acc.twoWaySync });
@@ -385,6 +389,171 @@ export const SettingsView: React.FC<Props> = ({
                       <span className="tiiny-switch-thumb" />
                     </button>
                   </label>
+                </div>
+
+                {/* Row 3: Per-account independent signature */}
+                <div
+                  style={{
+                    paddingLeft: 39,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        minWidth: 0,
+                        fontSize: 12,
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      <Pencil size={12} style={{ color: 'var(--text-tertiary)', flexShrink: 0 }} />
+                      <span style={{ fontWeight: 520 }}>Signature:</span>
+                      <span
+                        style={{
+                          color: acc.signature?.trim() ? 'var(--text-primary)' : 'var(--text-tertiary)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          maxWidth: 260,
+                        }}
+                      >
+                        {acc.signature?.trim()
+                          ? acc.signature.trim().split('\n')[0]
+                          : 'Using global sign-off'}
+                      </span>
+                      {acc.signature?.trim() && acc.signatureEnabled === false && (
+                        <span className="pill pill-neutral" style={{ fontSize: 10 }}>
+                          Paused
+                        </span>
+                      )}
+                    </div>
+
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                      {acc.signature?.trim() && (
+                        <button
+                          type="button"
+                          className={`tiiny-switch ${acc.signatureEnabled !== false ? 'on' : ''}`}
+                          title={acc.signatureEnabled !== false ? 'Disable signature for this mailbox' : 'Enable signature for this mailbox'}
+                          onClick={async () => {
+                            const next = acc.signatureEnabled === false;
+                            await api.updateAccount(acc.id, { signatureEnabled: next });
+                            onAccountsChanged();
+                            onToast(next ? `Enabled signature for ${acc.email}` : `Paused signature for ${acc.email}`);
+                          }}
+                          role="switch"
+                          aria-checked={acc.signatureEnabled !== false}
+                        >
+                          <span className="tiiny-switch-thumb" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-xs"
+                        style={{ height: 24, fontSize: 11.5 }}
+                        onClick={() => {
+                          if (editingSigAccountId === acc.id) {
+                            setEditingSigAccountId(null);
+                          } else {
+                            setEditingSigAccountId(acc.id);
+                            setSigDraft(acc.signature || '');
+                          }
+                        }}
+                      >
+                        {editingSigAccountId === acc.id
+                          ? 'Close'
+                          : acc.signature?.trim()
+                            ? 'Edit signature'
+                            : 'Add signature'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {editingSigAccountId === acc.id && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                        padding: 10,
+                        borderRadius: 'var(--radius-8)',
+                        background: 'var(--fill-bg)',
+                        border: '1px solid var(--border-subtle)',
+                      }}
+                    >
+                      <textarea
+                        className="textarea"
+                        rows={4}
+                        style={{ fontSize: 12.5, lineHeight: 1.5 }}
+                        placeholder={`Jeremy Song\nFounder & CEO, Tiiny AI\n${acc.email} · https://tiiny.ai`}
+                        value={sigDraft}
+                        onChange={(e) => setSigDraft(e.target.value)}
+                      />
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                          Auto-appended when replying or composing from {acc.email} (URLs auto-link)
+                        </span>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          {acc.signature?.trim() && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              disabled={savingSig}
+                              onClick={async () => {
+                                setSavingSig(true);
+                                try {
+                                  await api.updateAccount(acc.id, { signature: '', signatureEnabled: true });
+                                  setSigDraft('');
+                                  setEditingSigAccountId(null);
+                                  onAccountsChanged();
+                                  onToast(`Cleared signature for ${acc.email}`);
+                                } finally {
+                                  setSavingSig(false);
+                                }
+                              }}
+                            >
+                              Clear
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-solid btn-xs"
+                            disabled={savingSig}
+                            onClick={async () => {
+                              setSavingSig(true);
+                              try {
+                                await api.updateAccount(acc.id, {
+                                  signature: sigDraft.trim(),
+                                  signatureEnabled: true,
+                                });
+                                setEditingSigAccountId(null);
+                                onAccountsChanged();
+                                onToast(`Saved signature for ${acc.email}`);
+                              } catch (err) {
+                                onToast(err instanceof Error ? err.message : 'Could not save signature');
+                              } finally {
+                                setSavingSig(false);
+                              }
+                            }}
+                          >
+                            {savingSig ? 'Saving…' : 'Save signature'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             ))}

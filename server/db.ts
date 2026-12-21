@@ -381,6 +381,8 @@ function ensureColumn(table: string, column: string, definition: string): void {
 ensureColumn('threads', 'is_trashed', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('threads', 'is_spam', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('accounts', 'outlook_folder_sync_at', 'TEXT');
+ensureColumn('accounts', 'signature', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('accounts', 'signature_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('messages', 'outlook_immutable_id', 'TEXT');
 // Records which flag Outlook sync set so a server-side restore preserves local actions.
 ensureColumn('threads', 'outlook_sync_applied_flag', 'TEXT');
@@ -427,6 +429,8 @@ export interface AccountRow {
   sync_days: number;
   sync_limit: number;
   two_way_sync: number;
+  signature?: string;
+  signature_enabled?: number;
   outlook_folder_sync_at?: string | null;
   last_synced_at: string | null;
   sync_status: string;
@@ -818,6 +822,8 @@ export function serializeAccount(row: AccountRow) {
     syncDays: row.sync_days,
     syncLimit: row.sync_limit,
     twoWaySync: Boolean(row.two_way_sync),
+    signature: row.signature || '',
+    signatureEnabled: row.signature_enabled !== 0,
     lastSyncedAt: row.last_synced_at,
     syncStatus: row.sync_status,
     syncError: row.sync_error,

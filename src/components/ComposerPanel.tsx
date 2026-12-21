@@ -11,12 +11,14 @@ import {
   CornerDownRight,
   Forward,
   Italic,
+  Link2,
   List,
   Maximize2,
   MessageSquareText,
   Minimize2,
   Paperclip,
   PenLine,
+  Quote,
   RefreshCw,
   Reply,
   ReplyAll,
@@ -27,7 +29,8 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { FreeSlot, MailAttachment, MailMessage, MailThread, MemoryItem, ReplySnippet } from '../types';
+import type { FreeSlot, MailAccount, MailAttachment, MailMessage, MailThread, MemoryItem, ReplySnippet } from '../types';
+import { composeEmailPayload, resolveAccountSignature } from '../utils/emailHtml';
 import { findExternalRecipients, isRecipientExternal } from '../utils/externalGuard';
 import { RecipientInput, type RecipientChip } from './RecipientInput';
 
@@ -36,6 +39,7 @@ export type ComposerMode = 'reply' | 'replyAll' | 'forward';
 interface Props {
   thread: MailThread;
   messages: MailMessage[];
+  account?: MailAccount | null;
   accountEmail: string;
   internalDomains?: string[];
   undoSendSeconds: number;
@@ -44,36 +48,6 @@ interface Props {
   onQueuedSend: (scheduledId: string, recipientLabel: string, isScheduledLater: boolean) => void;
   onDraftChanged: (thread: MailThread) => void;
   onToast: (msg: string, actionLabel?: string, onAction?: () => void) => void;
-}
-
-function markdownToSimpleHtml(text: string): string {
-  const escaped = text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-  const withInline = escaped
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/\*(.+?)\*/g, '<em>$1</em>');
-  const lines = withInline.split('\n');
-  let html = '';
-  let inList = false;
-  for (const line of lines) {
-    if (/^[-•]\s+/.test(line)) {
-      if (!inList) {
-        html += '<ul>';
-        inList = true;
-      }
-      html += `<li>${line.replace(/^[-•]\s+/, '')}</li>`;
-    } else {
-      if (inList) {
-        html += '</ul>';
-        inList = false;
-      }
-      html += line ? `<p>${line}</p>` : '<br/>';
-    }
-  }
-  if (inList) html += '</ul>';
-  return html;
 }
 
 function getSchedulePresets(): Array<{ label: string; iso: string }> {
@@ -112,6 +86,7 @@ function readFileAsBase64(file: File): Promise<string> {
 export const ComposerPanel: React.FC<Props> = ({
   thread,
   messages,
+  account,
   accountEmail,
   internalDomains = [],
   undoSendSeconds,
@@ -154,11 +129,21 @@ export const ComposerPanel: React.FC<Props> = ({
   const [generating, setGenerating] = useState(false);
   const [usedMemories, setUsedMemories] = useState<MemoryItem[]>([]);
   const [memoriesExpanded, setMemoriesExpanded] = useState(false);
+  const [includeSignature, setIncludeSignature] = useState(true);
+  const [sigPreviewOpen, setSigPreviewOpen] = useState(false);
+  const [includeQuote, setIncludeQuote] = useState(true);
+  const [quotePreviewOpen, setQuotePreviewOpen] = useState(false);
   const [sending, setSending] = useState(false);
+
+  const accountSignature = resolveAccountSignature(account);
 
   useEffect(() => {
     setUsedMemories([]);
     setMemoriesExpanded(false);
+    setIncludeSignature(true);
+    setSigPreviewOpen(false);
+    setIncludeQuote(true);
+    setQuotePreviewOpen(false);
   }, [thread.id]);
   const [draftSavedHint, setDraftSavedHint] = useState(false);
   const [poppedOut, setPoppedOut] = useState(false);
@@ -617,8 +602,18 @@ export const ComposerPanel: React.FC<Props> = ({
             ? thread.subject
             : `Re: ${thread.subject}`;
       const latestMsg = messages[messages.length - 1];
-      const hasFormatting = /\*\*|\*|^[-•]\s+/m.test(draft);
-      const bodyHtml = hasFormatting ? markdownToSimpleHtml(draft.trim()) : null;
+      const shouldAppendQuote =
+        mode === 'forward'
+          ? includeQuote && !draft.includes('---------- Forwarded message')
+          : includeQuote && Boolean(latestMsg);
+      const { bodyText, bodyHtml } = composeEmailPayload({
+        body: draft,
+        signature: accountSignature,
+        includeSignature,
+        quotedMessage: latestMsg || null,
+        includeQuote: shouldAppendQuote,
+        mode,
+      });
 
       const res = await api.queueSend({
         accountId: thread.accountId,
@@ -626,7 +621,7 @@ export const ComposerPanel: React.FC<Props> = ({
         cc: ccList,
         bcc: bccList,
         subject,
-        bodyText: draft.trim(),
+        bodyText,
         bodyHtml,
         threadId: mode === 'forward' ? null : thread.id,
         inReplyTo: mode === 'forward' ? null : latestMsg?.messageIdHeader || null,
@@ -1158,6 +1153,183 @@ export const ComposerPanel: React.FC<Props> = ({
       </div>
 
       {/* Attached files & pasted screenshot thumbnails */}
+      {(accountSignature || (mode !== 'forward' && messages.length > 0)) && (
+        <div
+          style={{
+            padding: '0 14px 8px 14px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {accountSignature && (
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '2px 8px',
+                  borderRadius: 'var(--radius-6)',
+                  border: '1px solid var(--border-subtle)',
+                  background: includeSignature ? 'var(--fill-bg)' : 'transparent',
+                  color: includeSignature ? 'var(--text-secondary)' : 'var(--text-tertiary)',
+                  fontSize: 11.5,
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!includeSignature) {
+                      setIncludeSignature(true);
+                    } else {
+                      setSigPreviewOpen((v) => !v);
+                    }
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    padding: 0,
+                    cursor: 'pointer',
+                    color: 'inherit',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    fontSize: 11.5,
+                  }}
+                  title={includeSignature ? 'Preview signature' : 'Re-enable signature'}
+                >
+                  <PenLine size={11} />
+                  <span>
+                    {includeSignature
+                      ? `Signature · ${accountSignature.split('\n')[0].slice(0, 28)}`
+                      : '+ Add signature'}
+                  </span>
+                </button>
+                {includeSignature && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIncludeSignature(false);
+                      setSigPreviewOpen(false);
+                    }}
+                    title="Omit signature on this reply"
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      padding: 0,
+                      cursor: 'pointer',
+                      color: 'var(--text-tertiary)',
+                      display: 'inline-flex',
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </span>
+            )}
+
+            {mode !== 'forward' && messages.length > 0 && (
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '2px 8px',
+                  borderRadius: 'var(--radius-6)',
+                  border: '1px solid var(--border-subtle)',
+                  background: includeQuote ? 'var(--fill-bg)' : 'transparent',
+                  color: includeQuote ? 'var(--text-secondary)' : 'var(--text-tertiary)',
+                  fontSize: 11.5,
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!includeQuote) {
+                      setIncludeQuote(true);
+                    } else {
+                      setQuotePreviewOpen((v) => !v);
+                    }
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    padding: 0,
+                    cursor: 'pointer',
+                    color: 'inherit',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    fontSize: 11.5,
+                  }}
+                  title={includeQuote ? 'Preview quoted original message' : 'Include quoted original message'}
+                >
+                  <Quote size={11} />
+                  <span>{includeQuote ? '··· Quoted reply' : '+ Include quoted reply'}</span>
+                </button>
+                {includeQuote && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIncludeQuote(false);
+                      setQuotePreviewOpen(false);
+                    }}
+                    title="Send without quoting original email"
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      padding: 0,
+                      cursor: 'pointer',
+                      color: 'var(--text-tertiary)',
+                      display: 'inline-flex',
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </span>
+            )}
+          </div>
+
+          {accountSignature && includeSignature && sigPreviewOpen && (
+            <div
+              style={{
+                padding: '7px 10px',
+                borderRadius: 'var(--radius-8)',
+                border: '1px solid var(--border-subtle)',
+                background: 'var(--fill-bg)',
+                fontSize: 12,
+                lineHeight: 1.5,
+                color: 'var(--text-secondary)',
+                whiteSpace: 'pre-wrap',
+              }}
+            >
+              {accountSignature}
+            </div>
+          )}
+
+          {mode !== 'forward' && includeQuote && quotePreviewOpen && messages.length > 0 && (
+            <div
+              style={{
+                padding: '7px 10px',
+                borderRadius: 'var(--radius-8)',
+                borderLeft: '2px solid var(--border-default)',
+                background: 'var(--fill-bg)',
+                fontSize: 11.5,
+                lineHeight: 1.45,
+                color: 'var(--text-tertiary)',
+                maxHeight: 110,
+                overflowY: 'auto',
+                whiteSpace: 'pre-wrap',
+              }}
+            >
+              {`On ${new Date(messages[messages.length - 1].sentAt).toLocaleString('en-US')}, ${messages[messages.length - 1].fromName || messages[messages.length - 1].fromEmail} wrote:\n${(messages[messages.length - 1].bodyText || '').slice(0, 420)}${(messages[messages.length - 1].bodyText || '').length > 420 ? '…' : ''}`}
+            </div>
+          )}
+        </div>
+      )}
+
       {usedMemories.length > 0 && (
         <div
           style={{
@@ -1413,6 +1585,24 @@ export const ComposerPanel: React.FC<Props> = ({
             title="Bullet list"
           >
             <List size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 28, height: 28 }}
+            onClick={() => wrapSelection('[', '](https://)')}
+            title="Insert link"
+          >
+            <Link2 size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 28, height: 28 }}
+            onClick={() => wrapSelection('> ', '')}
+            title="Blockquote"
+          >
+            <Quote size={13} />
           </button>
           <button
             type="button"

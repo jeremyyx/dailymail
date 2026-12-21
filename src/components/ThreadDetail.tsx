@@ -77,6 +77,7 @@ interface Props {
   onTrash: (threadId: string) => void;
   onSpam: (threadId: string) => void;
   onSnooze: (threadId: string, snoozedUntil: string | null) => void;
+  onOpenPerson?: (email: string, name?: string) => void;
   onToast: (msg: string, actionLabel?: string, onAction?: () => void) => void;
 }
 
@@ -168,6 +169,7 @@ export const ThreadDetail: React.FC<Props> = ({
   onTrash,
   onSpam,
   onSnooze,
+  onOpenPerson,
   onToast,
 }) => {
   const [briefOpen, setBriefOpen] = useState(false);
@@ -1840,6 +1842,14 @@ export const ThreadDetail: React.FC<Props> = ({
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
                     <div
+                      role={onOpenPerson && m.fromEmail && !m.isFromMe ? 'button' : undefined}
+                      tabIndex={onOpenPerson && m.fromEmail && !m.isFromMe ? 0 : undefined}
+                      onClick={() => {
+                        if (onOpenPerson && m.fromEmail && !m.isFromMe) {
+                          onOpenPerson(m.fromEmail, m.fromName);
+                        }
+                      }}
+                      title={onOpenPerson && m.fromEmail && !m.isFromMe ? `Open contact card for ${m.fromName || m.fromEmail}` : undefined}
                       style={{
                         width: 28,
                         height: 28,
@@ -1852,23 +1862,48 @@ export const ThreadDetail: React.FC<Props> = ({
                         justifyContent: 'center',
                         font: 'var(--Label-Emphasized)',
                         flexShrink: 0,
+                        cursor: onOpenPerson && m.fromEmail && !m.isFromMe ? 'pointer' : 'default',
                       }}
                     >
                       {(m.fromName || m.fromEmail).slice(0, 1).toUpperCase()}
                     </div>
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
-                        <span
-                          style={{
-                            font: 'var(--Title2-Emphasized)',
-                            color: 'var(--text-primary)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {m.fromName || m.fromEmail}
-                        </span>
+                        {onOpenPerson && m.fromEmail && !m.isFromMe ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenPerson(m.fromEmail, m.fromName)}
+                            title={`Open contact card for ${m.fromName || m.fromEmail}`}
+                            style={{
+                              border: 'none',
+                              background: 'transparent',
+                              padding: 0,
+                              cursor: 'pointer',
+                              font: 'var(--Title2-Emphasized)',
+                              color: 'var(--text-primary)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              textDecoration: 'underline',
+                              textDecorationColor: 'var(--border-default)',
+                              textUnderlineOffset: 3,
+                            }}
+                          >
+                            {m.fromName || m.fromEmail}
+                          </button>
+                        ) : (
+                          <span
+                            style={{
+                              font: 'var(--Title2-Emphasized)',
+                              color: 'var(--text-primary)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {m.fromName || m.fromEmail}
+                          </span>
+                        )}
                         {m.fromEmail && m.fromEmail.toLowerCase() !== (m.fromName || '').toLowerCase() && (
                           <span
                             style={{
@@ -2265,6 +2300,7 @@ export const ThreadDetail: React.FC<Props> = ({
           <ComposerPanel
             thread={thread}
             messages={messages}
+            account={threadAccount}
             accountEmail={effectiveAccountEmail}
             internalDomains={internalDomains}
             undoSendSeconds={undoSendSeconds}

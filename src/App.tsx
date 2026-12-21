@@ -30,6 +30,7 @@ import { SettingsView } from './components/SettingsView';
 import { CommandPalette } from './components/CommandPalette';
 import { ConnectModal } from './components/ConnectModal';
 import { ComposeModal } from './components/ComposeModal';
+import { PeopleDrawer } from './components/PeopleDrawer';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { ToastStack, type ToastMessage } from './components/ToastStack';
 
@@ -211,6 +212,7 @@ export function App() {
   const [connectProvider, setConnectProvider] = useState<string | null>('gmail');
   const [connectOAuthSetup, setConnectOAuthSetup] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
+  const [activePerson, setActivePerson] = useState<{ email: string; name?: string } | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingFocus, setOnboardingFocus] = useState<OnboardingFocusId[]>(() => readStoredFocus());
@@ -2277,6 +2279,7 @@ export function App() {
             onBulkArchive={handleBulkArchive}
             onBulkAction={handleBulkAction}
             onRunOrganize={handleRunOrganize}
+            onOpenPerson={(email, name) => setActivePerson({ email, name })}
             onToast={pushToast}
           />
         )}
@@ -2400,10 +2403,20 @@ export function App() {
         open={composeOpen}
         accountId={activeAccount?.id || null}
         accountEmail={activeAccount?.email || ''}
+        accounts={accounts}
         internalDomains={profile?.internalDomains || []}
         undoSendSeconds={undoSendSeconds}
         onClose={() => setComposeOpen(false)}
         onQueuedSend={handleQueuedSend}
+        onToast={pushToast}
+      />
+
+      <PeopleDrawer
+        email={activePerson?.email || null}
+        name={activePerson?.name}
+        currentThreadId={selectedThreadId}
+        onClose={() => setActivePerson(null)}
+        onOpenThread={handleJumpToThread}
         onToast={pushToast}
       />
 

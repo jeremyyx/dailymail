@@ -127,6 +127,7 @@ import {
 } from './expenseService.ts';
 import {
   deleteMemoryItem,
+  getContactBehaviorHint,
   listMemories,
   saveMemoryItem,
   updateMemoryItem,
@@ -492,19 +493,23 @@ app.patch('/api/accounts/:id', (req, res) => {
     return;
   }
 
-  const { name, syncDays, syncLimit, twoWaySync } = req.body || {};
+  const { name, syncDays, syncLimit, twoWaySync, signature, signatureEnabled } = req.body || {};
   db.prepare(`
     UPDATE accounts
     SET name = COALESCE(?, name),
         sync_days = COALESCE(?, sync_days),
         sync_limit = COALESCE(?, sync_limit),
-        two_way_sync = COALESCE(?, two_way_sync)
+        two_way_sync = COALESCE(?, two_way_sync),
+        signature = COALESCE(?, signature),
+        signature_enabled = COALESCE(?, signature_enabled)
     WHERE id = ?
   `).run(
     name !== undefined ? String(name) : null,
     syncDays !== undefined ? Number(syncDays) : null,
     syncLimit !== undefined ? Number(syncLimit) : null,
     twoWaySync !== undefined ? (twoWaySync ? 1 : 0) : null,
+    signature !== undefined ? String(signature).slice(0, 2000) : null,
+    signatureEnabled !== undefined ? (signatureEnabled ? 1 : 0) : null,
     id
   );
 
@@ -1902,6 +1907,170 @@ app.get('/api/contacts', (req, res) => {
   }
   list.sort((a, b) => b.count - a.count || b.lastSeen.localeCompare(a.lastSeen));
   res.json({ contacts: list.slice(0, 12) });
+});
+
+// Lightweight People Drawer profile aggregation (0 new tables, 0 LLM calls)
+app.get('/api/people/profile', (req, res) => {
+  const rawEmail = String(req.query.email || '').trim().toLowerCase();
+  const fallbackName = String(req.query.name || '').trim();
+  if (!rawEmail || !rawEmail.includes('@')) {
+    res.status(400).json({ error: 'Valid email is required' });
+    return;
+  }
+  const domain = rawEmail.split('@')[1] || '';
+  const likeEmail = `%${rawEmail}%`;
+
+  // 1. Recent conversations involving this person (up to 5 shown + total count)
+  const totalThreadsRow = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM threads
+       WHERE LOWER(participants_json) LIKE ? AND is_trashed = 0 AND is_spam = 0`
+    )
+    .get(likeEmail) as { c: number } | undefined;
+
+  const recentThreadRows = db
+    .prepare(
+      `SELECT * FROM threads
+       WHERE LOWER(participants_json) LIKE ? AND is_trashed = 0 AND is_spam = 0
+       ORDER BY last_message_at DESC
+       LIMIT 5`
+    )
+    .all(likeEmail) as unknown as ThreadRow[];
+
+  // 2. Message counts, display name, and first/last interaction timestamps
+  const msgStats = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN LOWER(from_email) = ? AND is_from_me = 0 THEN 1 ELSE 0 END) AS received_count,
+         SUM(CASE WHEN is_from_me = 1 AND (LOWER(to_json) LIKE ? OR LOWER(cc_json) LIKE ?) THEN 1 ELSE 0 END) AS sent_count,
+         MIN(sent_at) AS first_seen,
+         MAX(sent_at) AS last_seen
+       FROM messages
+       WHERE LOWER(from_email) = ? OR LOWER(to_json) LIKE ? OR LOWER(cc_json) LIKE ?`
+    )
+    .get(rawEmail, likeEmail, likeEmail, rawEmail, likeEmail, likeEmail) as
+    | { received_count: number | null; sent_count: number | null; first_seen: string | null; last_seen: string | null }
+    | undefined;
+
+  const nameRow = db
+    .prepare(
+      `SELECT from_name FROM messages
+       WHERE LOWER(from_email) = ? AND from_name IS NOT NULL AND TRIM(from_name) != ''
+       ORDER BY sent_at DESC
+       LIMIT 1`
+    )
+    .get(rawEmail) as { from_name?: string } | undefined;
+
+  const displayName = (nameRow?.from_name || fallbackName || rawEmail.split('@')[0]).trim();
+
+  // 3. Contact & related memories (strictly scoped to this email or domain)
+  const allActiveMemories = listMemories();
+  const memories = allActiveMemories.filter(
+    (m) =>
+      m.scopeKey === rawEmail ||
+      (domain && m.scopeKey === domain) ||
+      (m.category === 'fact' &&
+        (m.content.toLowerCase().includes(rawEmail) ||
+          (displayName.length >= 3 && m.content.toLowerCase().includes(displayName.toLowerCase()))))
+  );
+
+  // 4. Open follow-ups / commitments with this person
+  const openCommitments = db
+    .prepare(
+      `SELECT c.*, t.subject AS thread_subject
+       FROM commitments c
+       LEFT JOIN threads t ON t.id = c.thread_id
+       WHERE c.status = 'open'
+         AND (
+           LOWER(c.counterparty_email) = ?
+           OR c.thread_id IN (
+             SELECT id FROM threads
+             WHERE LOWER(participants_json) LIKE ? AND is_trashed = 0 AND is_spam = 0
+           )
+         )
+       ORDER BY CASE WHEN c.due_date IS NULL THEN 1 ELSE 0 END, c.due_date ASC, c.promised_at DESC
+       LIMIT 8`
+    )
+    .all(rawEmail, likeEmail) as unknown as Array<CommitmentRow & { thread_subject?: string }>;
+
+  // 5. Recent non-inline attachments exchanged with this person
+  const attachmentRows = db
+    .prepare(
+      `SELECT a.id, a.thread_id, a.message_id, a.filename, a.content_type, a.size, a.ai_summary, a.created_at,
+              t.subject AS thread_subject
+       FROM attachments a
+       JOIN threads t ON t.id = a.thread_id
+       WHERE a.is_inline = 0
+         AND t.is_trashed = 0
+         AND t.is_spam = 0
+         AND LOWER(t.participants_json) LIKE ?
+       ORDER BY a.created_at DESC
+       LIMIT 8`
+    )
+    .all(likeEmail) as Array<{
+    id: string;
+    thread_id: string;
+    message_id: string;
+    filename: string;
+    content_type: string;
+    size: number;
+    ai_summary: string | null;
+    created_at: string;
+    thread_subject: string;
+  }>;
+
+  // 6. VIP / Mute sender preference & deterministic communication habit
+  const prefRow = db
+    .prepare(
+      `SELECT * FROM sender_preferences
+       WHERE email_or_domain = ? OR email_or_domain = ?
+       ORDER BY CASE WHEN match_type = 'email' THEN 0 ELSE 1 END
+       LIMIT 1`
+    )
+    .get(rawEmail, domain) as unknown as SenderPreferenceRow | undefined;
+
+  const behaviorHint = getContactBehaviorHint(rawEmail);
+
+  res.json({
+    person: {
+      email: rawEmail,
+      name: displayName,
+      domain,
+      stats: {
+        totalThreads: Number(totalThreadsRow?.c || 0),
+        receivedCount: Number(msgStats?.received_count || 0),
+        sentCount: Number(msgStats?.sent_count || 0),
+        firstSeenAt: msgStats?.first_seen || null,
+        lastSeenAt: msgStats?.last_seen || null,
+      },
+      behaviorHint,
+      preference: prefRow ? serializeSenderPreference(prefRow) : null,
+      memories,
+      commitments: openCommitments.map((c) => serializeCommitment(c, c.thread_subject || '')),
+      attachments: attachmentRows.map((a) => ({
+        id: a.id,
+        threadId: a.thread_id,
+        threadSubject: a.thread_subject,
+        filename: a.filename,
+        contentType: a.content_type,
+        size: a.size,
+        aiSummary: a.ai_summary,
+        createdAt: a.created_at,
+        downloadUrl: `/api/attachments/${a.id}/content`,
+      })),
+      recentThreads: recentThreadRows.map((t) => ({
+        id: t.id,
+        accountId: t.account_id,
+        subject: t.subject,
+        snippet: t.ai_summary || t.snippet,
+        lastMessageAt: t.last_message_at,
+        messageCount: t.message_count,
+        isUnread: Boolean(t.is_unread),
+        isArchived: Boolean(t.is_archived),
+        aiCategory: t.ai_category,
+      })),
+    },
+  });
 });
 
 // Deterministic Sender Preferences (VIP / Always-Category / Mute)
