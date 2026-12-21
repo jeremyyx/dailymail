@@ -249,7 +249,7 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
         doc.documentElement?.scrollHeight || 0,
         44
       );
-      const nextHeight = Math.min(h + 12, 6000);
+      const nextHeight = Math.min(h + 16, 40000);
       iframe.style.height = prevHeight;
       setIframeHeight(nextHeight);
     } catch {
@@ -292,6 +292,7 @@ export const EmailBody: React.FC<Props> = ({ bodyText, bodyHtml }) => {
               if (doc) {
                 doc.querySelectorAll('img').forEach((img) => {
                   img.addEventListener('load', measureIframe, { once: true });
+                  img.addEventListener('error', measureIframe, { once: true });
                 });
                 doc.querySelectorAll('details.tiiny-quote-collapse').forEach((det) => {
                   det.addEventListener('toggle', () => setTimeout(measureIframe, 30));

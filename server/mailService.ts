@@ -124,6 +124,52 @@ export function rewriteInlineCidUrls(
   });
 }
 
+// Extract large inline data:image/...;base64 URIs into local attachment files so rich HTML
+// emails with many screenshots never bloat SQLite or hit HTML truncation limits.
+export function extractInlineDataImages(
+  html: string | null,
+  ctx: { accountId: string; messageId: string; threadId: string }
+): string | null {
+  if (!html || !html.includes('data:image/')) return html;
+  let idx = 0;
+  return html.replace(
+    /data:(image\/(?:png|jpeg|jpg|gif|webp|bmp|svg\+xml));base64,([A-Za-z0-9+/=\s]{256,})/gi,
+    (match, rawMime: string, rawB64: string) => {
+      try {
+        const mime = rawMime.toLowerCase() === 'image/jpg' ? 'image/jpeg' : rawMime.toLowerCase();
+        const cleaned = rawB64.replace(/\s+/g, '');
+        const buf = Buffer.from(cleaned, 'base64');
+        if (buf.length === 0 || buf.length > 15 * 1024 * 1024) return match;
+        const ext =
+          mime === 'image/png'
+            ? 'png'
+            : mime === 'image/jpeg'
+              ? 'jpg'
+              : mime === 'image/gif'
+                ? 'gif'
+                : mime === 'image/webp'
+                  ? 'webp'
+                  : mime === 'image/svg+xml'
+                    ? 'svg'
+                    : 'bin';
+        idx += 1;
+        const saved = saveAttachmentBuffer({
+          accountId: ctx.accountId,
+          messageId: ctx.messageId,
+          threadId: ctx.threadId,
+          filename: `inline-image-${idx}.${ext}`,
+          contentType: mime,
+          content: buf,
+          isInline: true,
+        });
+        return `/api/attachments/${saved.id}/content`;
+      } catch {
+        return match;
+      }
+    }
+  );
+}
+
 function parseListUnsubscribeHeader(raw: unknown): string | null {
   if (!raw) return null;
   const str = Array.isArray(raw) ? raw.join(', ') : String(raw);
@@ -546,7 +592,7 @@ async function syncGmailOAuthAccount(
         let parsedInvite: ParsedCalendarInvite | null = icsRaw ? parseIcsContent(icsRaw) : null;
         const attMeta: Array<{ filename: string; contentType: string; size: number }> = [];
 
-        for (const ap of attachmentParts.slice(0, 10)) {
+        for (const ap of attachmentParts.slice(0, 50)) {
           if (ap.size > 10 * 1024 * 1024) continue;
           let buf: Buffer | null = null;
           if (ap.data) {
@@ -589,7 +635,11 @@ async function syncGmailOAuthAccount(
           }
         }
 
-        const html = rewriteInlineCidUrls(rawHtml, cidMap);
+        const html = extractInlineDataImages(rewriteInlineCidUrls(rawHtml, cidMap), {
+          accountId: account.id,
+          messageId: localMsgId,
+          threadId: localThreadId,
+        });
 
         db.prepare(`
           INSERT INTO messages (
@@ -609,7 +659,7 @@ async function syncGmailOAuthAccount(
           JSON.stringify(ccList),
           msgSubject,
           bodyText.slice(0, 40000),
-          html ? html.slice(0, 400000) : null,
+          html ? html.slice(0, 2_000_000) : null,
           listUnsubscribe,
           parsedInvite ? JSON.stringify(parsedInvite) : null,
           sentAt,
@@ -844,7 +894,7 @@ async function syncOutlookOAuthAccount(
               size?: number;
             }>;
           };
-          for (const att of (aData.value || []).slice(0, 10)) {
+          for (const att of (aData.value || []).slice(0, 50)) {
             if (!att.contentBytes || (att.size || 0) > 10 * 1024 * 1024) continue;
             const buf = Buffer.from(att.contentBytes, 'base64');
             const fname = att.name || 'attachment';
@@ -876,7 +926,11 @@ async function syncOutlookOAuthAccount(
       }
     }
 
-    bodyHtml = rewriteInlineCidUrls(bodyHtml, cidMap);
+    bodyHtml = extractInlineDataImages(rewriteInlineCidUrls(bodyHtml, cidMap), {
+      accountId: account.id,
+      messageId: localMsgId,
+      threadId: localThreadId,
+    });
 
     db.prepare(`
       INSERT INTO messages (
@@ -896,7 +950,7 @@ async function syncOutlookOAuthAccount(
       JSON.stringify(ccList),
       subject,
       bodyText.slice(0, 40000),
-      bodyHtml ? bodyHtml.slice(0, 400000) : null,
+      bodyHtml ? bodyHtml.slice(0, 2_000_000) : null,
       parsedInvite ? JSON.stringify(parsedInvite) : null,
       sentAt,
       isFromMe ? 1 : 0,
@@ -1259,6 +1313,12 @@ async function syncOutlookCloudAccount(
       );
     }
 
+    bodyHtml = extractInlineDataImages(bodyHtml, {
+      accountId: account.id,
+      messageId: localMsgId,
+      threadId: localThreadId,
+    });
+
     db.prepare(`
       INSERT INTO messages (
         id, thread_id, account_id, message_id_header,
@@ -1276,7 +1336,7 @@ async function syncOutlookCloudAccount(
       JSON.stringify(ccList),
       subject,
       bodyText.slice(0, 40000),
-      bodyHtml ? bodyHtml.slice(0, 400000) : null,
+      bodyHtml ? bodyHtml.slice(0, 2_000_000) : null,
       sentAt,
       isFromMe ? 1 : 0
     );
@@ -1444,7 +1504,7 @@ async function syncImapMessages(
   const startedAt = Date.now();
   const MAX_TOTAL_MS = 180_000;
   const INACTIVITY_MS = 22_000;
-  const HUGE_MESSAGE_BYTES = 6 * 1024 * 1024;
+  const HUGE_MESSAGE_BYTES = 15 * 1024 * 1024;
   const MEDIUM_MESSAGE_BYTES = 1.5 * 1024 * 1024;
   const SMALL_BATCH_SIZE = 5;
 
@@ -1534,10 +1594,12 @@ async function syncImapMessages(
       content?: Buffer | Uint8Array | string;
       contentDisposition?: string;
       cid?: string;
+      contentId?: string;
+      related?: boolean;
     }> = [];
 
     if (params.source) {
-      const parsed = await simpleParser(params.source);
+      const parsed = await simpleParser(params.source, { keepCidLinks: true });
       subject = (parsed.subject || '(No subject)').trim();
       const fromAddr = parsed.from?.value?.[0];
       fromEmail = (fromAddr?.address || (isSentFolder ? account.email : 'unknown@unknown')).toLowerCase();
@@ -1727,17 +1789,18 @@ async function syncImapMessages(
     let parsedInvite: ParsedCalendarInvite | null = null;
     const attMeta: Array<{ filename: string; contentType: string; size: number }> = [];
 
-    for (const a of parsedAttachments.slice(0, 12)) {
+    for (const a of parsedAttachments.slice(0, 50)) {
       const fname = a.filename || 'attachment';
       const ctype = a.contentType || 'application/octet-stream';
       const buf = Buffer.isBuffer(a.content) ? a.content : Buffer.from(a.content || '');
-      if (buf.length === 0 || buf.length > 10 * 1024 * 1024) continue;
+      if (buf.length === 0 || buf.length > 15 * 1024 * 1024) continue;
 
       if (!parsedInvite && (ctype.toLowerCase().includes('calendar') || fname.toLowerCase().endsWith('.ics'))) {
         parsedInvite = parseIcsContent(buf.toString('utf8'));
       }
 
-      const isInline = Boolean(a.contentDisposition === 'inline' || a.cid);
+      const rawCid = a.cid || a.contentId || null;
+      const isInline = Boolean(a.contentDisposition === 'inline' || a.related || rawCid);
       const saved = saveAttachmentBuffer({
         accountId: account.id,
         messageId: msgId,
@@ -1745,11 +1808,11 @@ async function syncImapMessages(
         filename: fname,
         contentType: ctype,
         content: buf,
-        contentId: a.cid || null,
+        contentId: rawCid,
         isInline: isInline && !fname.toLowerCase().endsWith('.ics'),
       });
-      if (a.cid) {
-        const cleanCid = a.cid.replace(/^<|>$/g, '').trim();
+      if (rawCid) {
+        const cleanCid = rawCid.replace(/^<|>$/g, '').trim();
         cidMap.set(cleanCid, saved.id);
         cidMap.set(cleanCid.toLowerCase(), saved.id);
       }
@@ -1758,7 +1821,11 @@ async function syncImapMessages(
       }
     }
 
-    bodyHtml = rewriteInlineCidUrls(bodyHtml, cidMap);
+    bodyHtml = extractInlineDataImages(rewriteInlineCidUrls(bodyHtml, cidMap), {
+      accountId: account.id,
+      messageId: msgId,
+      threadId,
+    });
 
     db.prepare(`
       INSERT INTO messages (
@@ -1779,7 +1846,7 @@ async function syncImapMessages(
       JSON.stringify(ccList),
       subject,
       bodyText.slice(0, 40000),
-      bodyHtml ? bodyHtml.slice(0, 400000) : null,
+      bodyHtml ? bodyHtml.slice(0, 2_000_000) : null,
       listUnsubscribe,
       parsedInvite ? JSON.stringify(parsedInvite) : null,
       sentAt,
