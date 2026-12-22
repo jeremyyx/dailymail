@@ -207,8 +207,19 @@ export const PeopleDrawer: React.FC<Props> = ({
     metaParts.push(`${data.stats.totalThreads} thread${data.stats.totalThreads === 1 ? '' : 's'}`);
     metaParts.push(`${data.stats.receivedCount} in · ${data.stats.sentCount} sent`);
     if (data.behaviorHint?.dominantLanguage) {
+      const langMap: Record<string, string> = {
+        en: 'English',
+        zh: 'Chinese',
+        nl: 'Dutch',
+        de: 'German',
+        fr: 'French',
+        es: 'Spanish',
+        ja: 'Japanese',
+        ko: 'Korean',
+      };
+      const langLabel = langMap[data.behaviorHint.dominantLanguage] || data.behaviorHint.dominantLanguage;
       metaParts.push(
-        `Usually ${data.behaviorHint.dominantLanguage === 'zh' ? 'Chinese' : 'English'}${
+        `Usually ${langLabel}${
           data.behaviorHint.commonGreeting ? ` (“${data.behaviorHint.commonGreeting}”)` : ''
         }`
       );

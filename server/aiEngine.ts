@@ -17,6 +17,7 @@ import {
   type ThreadRow,
 } from './db.ts';
 import type { ParsedCalendarInvite } from './icsParser.ts';
+import { detectEmailLanguage, getLanguageLabel, type DetectedLanguageCode } from './language.ts';
 import { computeFreeSlots } from './calendarService.ts';
 import { tryAutoCollectThreadExpense } from './expenseService.ts';
 import {
@@ -654,22 +655,41 @@ export function getProfileRow(): ProfileRow {
   return db.prepare('SELECT * FROM profile WHERE id = ?').get('default') as unknown as ProfileRow;
 }
 
-function getSentStyleExamples(accountId: string): string {
+function getSentStyleExamples(accountId: string, preferredLanguage?: DetectedLanguageCode | null): {
+  text: string;
+  crossLanguageOnly: boolean;
+} {
   const profile = getProfileRow();
-  if (!profile.learn_from_sent) return '';
+  if (!profile.learn_from_sent) return { text: '', crossLanguageOnly: false };
 
   const sentMsgs = db
     .prepare(
       `SELECT subject, body_text FROM messages
        WHERE account_id = ? AND is_from_me = 1
-       ORDER BY sent_at DESC LIMIT 3`
+       ORDER BY sent_at DESC LIMIT 12`
     )
     .all(accountId) as Array<{ subject: string; body_text: string }>;
 
-  if (sentMsgs.length === 0) return '';
-  return sentMsgs
-    .map((m, i) => `Example ${i + 1} (Subject: ${m.subject}):\n${m.body_text.slice(0, 450)}`)
-    .join('\n\n');
+  if (sentMsgs.length === 0) return { text: '', crossLanguageOnly: false };
+
+  let chosen = sentMsgs.slice(0, 3);
+  let crossLanguageOnly = false;
+  if (preferredLanguage) {
+    const sameLang = sentMsgs.filter((m) => detectEmailLanguage(m.body_text) === preferredLanguage);
+    if (sameLang.length > 0) {
+      chosen = sameLang.slice(0, 3);
+    } else {
+      chosen = sentMsgs.slice(0, 2);
+      crossLanguageOnly = true;
+    }
+  }
+
+  return {
+    text: chosen
+      .map((m, i) => `Example ${i + 1} (Subject: ${m.subject}):\n${m.body_text.slice(0, 450)}`)
+      .join('\n\n'),
+    crossLanguageOnly,
+  };
 }
 
 function resolveAccountSignOff(accountId: string | null | undefined, profile: ProfileRow): {
@@ -693,8 +713,9 @@ function resolveAccountSignOff(accountId: string | null | undefined, profile: Pr
 
 function buildPersonaSystemBlock(
   profile: ProfileRow,
-  styleExamples: string,
-  accountSignOff?: { signOff: string; hasDedicatedSignature: boolean; accountEmail?: string }
+  styleExamples: string | { text: string; crossLanguageOnly: boolean },
+  accountSignOff?: { signOff: string; hasDedicatedSignature: boolean; accountEmail?: string },
+  requiredLanguage?: DetectedLanguageCode | null
 ): string {
   const styleDesc: Record<string, string> = {
     concise: 'Concise, clear, modern, zero fluff, respects the reader’s time.',
@@ -703,19 +724,29 @@ function buildPersonaSystemBlock(
     formal: 'Polite, structured, and professionally formal.',
   };
 
+  const samplesText = typeof styleExamples === 'string' ? styleExamples : styleExamples.text;
+  const crossLanguageOnly = typeof styleExamples === 'string' ? false : styleExamples.crossLanguageOnly;
+
   const signOffInstruction = accountSignOff?.hasDedicatedSignature
-    ? `Sending mailbox (${accountSignOff.accountEmail || 'active account'}) automatically appends this signature block on send:\n${accountSignOff.signOff}\nEnd your reply naturally with a short closing line (e.g. "Best," or "Thanks,") — do NOT repeat the full multi-line title/company signature block in the body.`
-    : `Preferred sign-off:\n${accountSignOff?.signOff || profile.sign_off}`;
+    ? `Sending mailbox (${accountSignOff.accountEmail || 'active account'}) automatically appends this signature block on send:\n${accountSignOff.signOff}\nEnd your reply naturally with a short closing line matching the email's language (e.g. "Best," in English, "Met vriendelijke groet," in Dutch) — do NOT repeat the full multi-line title/company signature block in the body.`
+    : `Preferred sign-off:\n${accountSignOff?.signOff || profile.sign_off}\n(If this sign-off is in a different language than the email you are writing, adapt the closing phrase naturally to match the email's language.)`;
+
+  const languageGuard = requiredLanguage
+    ? `CRITICAL LANGUAGE RULE: The target email language is ${getLanguageLabel(requiredLanguage)}. You MUST write the entire email (greeting, body, and closing) strictly in ${getLanguageLabel(requiredLanguage)}. NEVER switch to Dutch, Chinese, or any other language just because the user's bio, sign-off, memories, or writing samples are in another language.`
+    : `CRITICAL LANGUAGE RULE: Always write the entire reply (greeting, body, and closing) strictly in the exact same language as the latest incoming email (English, Dutch, German, French, Spanish, Chinese, Japanese, etc.), ignoring the language of the user's bio, sign-off, or writing samples.`;
+
+  const sampleHeader = crossLanguageOnly
+    ? `Samples of how ${profile.display_name} writes (for brevity and rhythm ONLY — IGNORE the language of these samples and strictly follow the target email language):`
+    : `Samples of how ${profile.display_name} actually writes (mirror their rhythm, brevity, and greeting style — always keep the reply in the incoming email's language):`;
 
   return [
     `You are the personal email AI for ${profile.display_name}.`,
     `About the user: ${profile.role_bio}`,
     `Preferred writing style: ${styleDesc[profile.writing_style] || styleDesc.concise}`,
+    languageGuard,
     signOffInstruction,
     profile.custom_facts ? `Personal context & facts (use only when relevant):\n${profile.custom_facts}` : '',
-    styleExamples
-      ? `Samples of how ${profile.display_name} actually writes (mirror their rhythm, brevity, and greeting style):\n${styleExamples}`
-      : '',
+    samplesText ? `${sampleHeader}\n${samplesText}` : '',
     `Rules: Never use cliché filler like "I hope this email finds you well" or "I trust you are doing great". Sound like a thoughtful real person writing quickly and clearly.`,
   ]
     .filter(Boolean)
@@ -1388,7 +1419,7 @@ export async function triageThread(
       ? 'Write sum, brief, and actions in concise Chinese.'
       : profile.summary_language === 'en'
         ? 'Write sum, brief, and actions in concise English.'
-        : 'Write sum, brief, and actions in the SAME language as the email (Chinese for Chinese, English for English).';
+        : 'Write sum, brief, and actions strictly in the EXACT same language as the email itself (e.g., English for English, Dutch for Dutch, German for German, French for French, Chinese for Chinese).';
 
   const threadText = buildCompactThreadDigest(messages, 1800);
   const rulesBlock =
@@ -1496,7 +1527,7 @@ async function triageThreadsMicroBatch(
       ? 'Write sum, brief, actions in Chinese.'
       : profile.summary_language === 'en'
         ? 'Write sum, brief, actions in English.'
-        : 'Match each email language (Chinese for Chinese, English for English).';
+        : 'Strictly match each email’s exact language (e.g., English for English, Dutch for Dutch, German for German, French for French, Chinese for Chinese).';
 
   const rulesBlock =
     activeRules.length > 0
@@ -1673,10 +1704,18 @@ export async function generateDraftForThread(
     .all(threadId) as unknown as MessageRow[];
 
   const profile = getProfileRow();
-  const styleExamples = getSentStyleExamples(thread.account_id);
+  const latestIncoming = [...messages].reverse().find((m) => !m.is_from_me) || messages[messages.length - 1];
+  const latestTextForLang = latestIncoming
+    ? `${stripQuotedReplyHistory(latestIncoming.body_text || '', 1200)}\n${thread.subject || ''}`
+    : thread.subject || '';
+  const detectedThreadLang = detectEmailLanguage(latestTextForLang);
+  const detectedDraftLang = options.existingDraft ? detectEmailLanguage(options.existingDraft) : null;
+  const targetLang = options.existingDraft && options.tone ? (detectedDraftLang || detectedThreadLang) : detectedThreadLang;
+
+  const styleExamples = getSentStyleExamples(thread.account_id, targetLang);
   const accountSignOff = resolveAccountSignOff(thread.account_id, profile);
   const { usedMemories, promptBlock: memoryBlock } = recallMemoriesForThread(thread, messages, 5);
-  const systemPrompt = `${buildPersonaSystemBlock(profile, styleExamples, accountSignOff)}${memoryBlock}`;
+  const systemPrompt = `${buildPersonaSystemBlock(profile, styleExamples, accountSignOff, targetLang)}${memoryBlock}`;
 
   const threadText = messages
     .map(
@@ -1687,8 +1726,9 @@ export async function generateDraftForThread(
 
   const lastIsFromMe = Boolean(messages[messages.length - 1]?.is_from_me);
 
-  const taskLanguageNote =
-    'Write the reply in the same language as the latest message in the thread (Chinese for Chinese emails, English for English emails), unless the user’s shorthand instruction explicitly uses another language. Use natural plain email prose — do NOT use raw Markdown syntax like **bold** asterisks or # headings.';
+  const taskLanguageNote = targetLang
+    ? `STRICT LANGUAGE REQUIREMENT: Write the entire reply (greeting, body, and sign-off) in ${getLanguageLabel(targetLang)} to match the latest incoming email — ignore the language of the user's profile, memories, or past sent examples unless the user's shorthand instruction explicitly requests a different language. Use natural plain email prose — do NOT use raw Markdown syntax like **bold** asterisks or # headings.`
+    : 'STRICT LANGUAGE REQUIREMENT: Write the entire reply (greeting, body, and sign-off) strictly in the exact same language as the latest incoming message in the thread (any language: English, Dutch, German, French, Spanish, Chinese, etc.), ignoring the language of the user’s profile or writing samples unless the user’s shorthand instruction explicitly requests another language. Use natural plain email prose — do NOT use raw Markdown syntax like **bold** asterisks or # headings.';
 
   const looksLikeScheduling =
     /\b(meet|meeting|call|chat|schedule|available|availability|slot|calendar|sync up|catch up|coffee|demo|kickoff|times? work)\b|约时间|约个|会议|有空|方便|聊聊|日程|几点/i.test(
@@ -1714,7 +1754,7 @@ export async function generateDraftForThread(
       more_formal: 'Make this reply more polished and professionally formal.',
       direct: 'Make this reply crisp, direct, and action-oriented with zero filler.',
     };
-    taskPrompt = `Rewrite the user's current reply draft for the thread below.\nInstruction: ${toneInstructions[options.tone]}\n\nCurrent draft:\n${options.existingDraft}\n\nEmail thread for context:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the rewritten email body (no subject line, no quotes, no commentary).`;
+    taskPrompt = `Rewrite the user's current reply draft for the thread below.\nInstruction: ${toneInstructions[options.tone]}\n${taskLanguageNote}\n\nCurrent draft:\n${options.existingDraft}\n\nEmail thread for context:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the rewritten email body (no subject line, no quotes, no commentary).`;
   } else if (options.shorthand) {
     taskPrompt = `Expand the user's brief shorthand instruction into a complete, natural email reply. ${taskLanguageNote}${calendarBlock}\n\nUser's shorthand instruction: "${options.shorthand}"\n\nEmail thread:\nSubject: ${thread.subject}\n${threadText}\n\nReturn ONLY the ready-to-send email body (no subject line, no meta explanation).`;
   } else if (options.intent) {
@@ -1750,13 +1790,14 @@ export async function composeNewEmailWithAi(params: {
   instruction: string;
 }): Promise<{ subject: string; body: string; usedMemories: SerializedMemory[] }> {
   const profile = getProfileRow();
-  const styleExamples = getSentStyleExamples(params.accountId);
+  const composeLang = detectEmailLanguage(`${params.subject}\n${params.instruction}`);
+  const styleExamples = getSentStyleExamples(params.accountId, composeLang);
   const accountSignOff = resolveAccountSignOff(params.accountId, profile);
   const { usedMemories, promptBlock: memoryBlock } = recallMemoriesForQuery(
     `${params.to} ${params.subject} ${params.instruction}`,
     4
   );
-  const systemPrompt = `${buildPersonaSystemBlock(profile, styleExamples, accountSignOff)}${memoryBlock}`;
+  const systemPrompt = `${buildPersonaSystemBlock(profile, styleExamples, accountSignOff, composeLang)}${memoryBlock}`;
 
   const looksLikeScheduling =
     /\b(meet|meeting|call|chat|schedule|available|availability|slot|calendar|sync|coffee|demo|kickoff)\b|约时间|约个|会议|有空|方便|聊聊|日程/i.test(
@@ -2171,8 +2212,11 @@ export async function generateCommitmentFollowUpDraft(
     .all(thread.id) as unknown as MessageRow[];
 
   const profile = getProfileRow();
-  const styleExamples = getSentStyleExamples(thread.account_id);
-  const systemPrompt = buildPersonaSystemBlock(profile, styleExamples);
+  const latestMsg = messages[messages.length - 1];
+  const followUpLang = detectEmailLanguage(`${stripQuotedReplyHistory(latestMsg?.body_text || '', 1200)}\n${thread.subject || ''}`);
+  const styleExamples = getSentStyleExamples(thread.account_id, followUpLang);
+  const accountSignOff = resolveAccountSignOff(thread.account_id, profile);
+  const systemPrompt = buildPersonaSystemBlock(profile, styleExamples, accountSignOff, followUpLang);
 
   const threadText = messages
     .slice(-4)
@@ -2185,9 +2229,9 @@ export async function generateCommitmentFollowUpDraft(
   const isWaiting = row.direction === 'waiting_on_them';
   const instruction = isWaiting
     ? style === 'direct'
-      ? `Write a crisp, polite, executive follow-up nudging ${row.counterparty_name || 'them'} on their commitment: "${row.summary}"${row.due_label ? ` (originally targeted for ${row.due_label})` : ''}. Ask clearly for a quick ETA or next step. Keep under 70 words. Never use passive-aggressive phrases like "Per my last email" or "Just circling back again".`
-      : `Write a warm, effortless, modern overseas business "Gentle Nudge" following up with ${row.counterparty_name || 'them'} on: "${row.summary}"${row.due_label ? ` (${row.due_label})` : ''}. Make it easy for them to reply (offer to help or clarify if anything is blocking them). Keep it under 75 words. Match the email thread's language (English or Chinese). Never use robotic clichés like "I hope this email finds you well" or "Per my last email".`
-    : `Write a proactive, concise follow-through reply to ${row.counterparty_name || 'them'} fulfilling or updating them on the promise I made: "${row.summary}"${row.due_label ? ` (due ${row.due_label})` : ''}. Leave a clear bracketed placeholder only if a file/number still needs to be pasted. Keep under 85 words and match the email thread's language.`;
+      ? `Write a crisp, polite, executive follow-up nudging ${row.counterparty_name || 'them'} on their commitment: "${row.summary}"${row.due_label ? ` (originally targeted for ${row.due_label})` : ''}. Ask clearly for a quick ETA or next step. Keep under 70 words and strictly match the email thread's language. Never use passive-aggressive phrases like "Per my last email" or "Just circling back again".`
+      : `Write a warm, effortless, modern business "Gentle Nudge" following up with ${row.counterparty_name || 'them'} on: "${row.summary}"${row.due_label ? ` (${row.due_label})` : ''}. Make it easy for them to reply (offer to help or clarify if anything is blocking them). Keep it under 75 words and strictly match the exact language of the email thread (English, Dutch, German, French, Chinese, etc.). Never use robotic clichés like "I hope this email finds you well" or "Per my last email".`
+    : `Write a proactive, concise follow-through reply to ${row.counterparty_name || 'them'} fulfilling or updating them on the promise I made: "${row.summary}"${row.due_label ? ` (due ${row.due_label})` : ''}. Leave a clear bracketed placeholder only if a file/number still needs to be pasted. Keep under 85 words and strictly match the exact language of the email thread.`;
 
   const draft = await callAi(
     [

@@ -91,7 +91,9 @@ import {
   clearOAuthCredentials,
   consumeOAuthState,
   exchangeOAuthCode,
+  getGoogleRedirectUriWarning,
   getOAuthCapabilities,
+  resolveOAuthRedirectOrigin,
   saveOAuthCredentials,
 } from './oauthService.ts';
 import {
@@ -149,8 +151,21 @@ process.on('unhandledRejection', (reason) => {
 });
 
 const app = express();
+app.set('trust proxy', true);
 app.use(cors());
 app.use(express.json({ limit: '20mb' }));
+
+function getRequestOrigin(req: express.Request): string {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim();
+  const proto = forwardedProto || req.protocol || 'http';
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '')
+    .split(',')[0]
+    .trim();
+  const host = forwardedHost || req.get('host') || `127.0.0.1:${config.port}`;
+  return `${proto}://${host}`.replace(/\/+$/, '');
+}
 
 const asyncRoute =
   (handler: (req: express.Request, res: express.Response) => Promise<void>) =>
@@ -276,7 +291,7 @@ app.delete(
 
 // Provider presets & auto-discovery
 app.get('/api/providers', (req, res) => {
-  const origin = `${req.protocol}://${req.get('host')}`;
+  const origin = getRequestOrigin(req);
   res.json({
     providers: getProviderPresets(origin),
     oauth: getOAuthCapabilities(origin),
@@ -290,18 +305,23 @@ app.get('/api/providers/detect', (req, res) => {
 
 // Live OAuth App configuration
 app.get('/api/oauth/config', (req, res) => {
-  const origin = `${req.protocol}://${req.get('host')}`;
+  const origin = getRequestOrigin(req);
   res.json(getOAuthCapabilities(origin));
 });
 
 app.post('/api/oauth/config', (req, res) => {
-  const { provider, clientId, clientSecret } = req.body || {};
+  const { provider, clientId, clientSecret, redirectOrigin } = req.body || {};
   if ((provider !== 'gmail' && provider !== 'outlook') || !clientId?.trim() || !clientSecret?.trim()) {
     res.status(400).json({ error: 'Provider, Client ID, and Client Secret are required.' });
     return;
   }
-  saveOAuthCredentials(provider, clientId.trim(), clientSecret.trim());
-  const origin = `${req.protocol}://${req.get('host')}`;
+  try {
+    saveOAuthCredentials(provider, clientId.trim(), clientSecret.trim(), redirectOrigin);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid OAuth configuration' });
+    return;
+  }
+  const origin = getRequestOrigin(req);
   res.json({ ok: true, oauth: getOAuthCapabilities(origin) });
 });
 
@@ -312,7 +332,7 @@ app.delete('/api/oauth/config/:provider', (req, res) => {
     return;
   }
   clearOAuthCredentials(provider);
-  const origin = `${req.protocol}://${req.get('host')}`;
+  const origin = getRequestOrigin(req);
   res.json({ ok: true, oauth: getOAuthCapabilities(origin) });
 });
 
@@ -581,7 +601,15 @@ app.get('/api/oauth/:provider/start', (req, res) => {
     return;
   }
   try {
-    const callbackUrl = `${req.protocol}://${req.get('host')}/api/oauth/${provider}/callback`;
+    const redirectOrigin = resolveOAuthRedirectOrigin(provider, getRequestOrigin(req));
+    if (provider === 'gmail') {
+      const warning = getGoogleRedirectUriWarning(redirectOrigin);
+      if (warning) {
+        res.status(400).json({ error: warning });
+        return;
+      }
+    }
+    const callbackUrl = `${redirectOrigin}/api/oauth/${provider}/callback`;
     const authUrl = buildOAuthAuthorizeUrl(provider, callbackUrl);
     res.json({ url: authUrl });
   } catch (err) {
@@ -595,7 +623,11 @@ app.get('/api/oauth/:provider/callback', async (req, res) => {
   const state = String(req.query.state || '');
   const errorParam = String(req.query.error || '');
 
-  const returnOrigin = config.isProd ? `${req.protocol}://${req.get('host')}` : config.appUrl;
+  const returnOrigin = config.isProd
+    ? provider === 'gmail' || provider === 'outlook'
+      ? resolveOAuthRedirectOrigin(provider, getRequestOrigin(req))
+      : getRequestOrigin(req)
+    : config.appUrl;
 
   if (errorParam) {
     res.redirect(`${returnOrigin}/?oauth_error=${encodeURIComponent(errorParam)}`);

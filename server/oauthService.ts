@@ -16,6 +16,7 @@ interface StoredOAuthAppRow {
   provider: string;
   client_id: string;
   encrypted_client_secret: string;
+  redirect_origin?: string | null;
   updated_at: string;
 }
 
@@ -28,14 +29,72 @@ function cleanupStates() {
   }
 }
 
+export function normalizeRedirectOrigin(raw?: string | null): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Redirect origin must be a valid URL such as https://mail.example.com');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Redirect origin must start with https:// or http://');
+  }
+  return parsed.origin.replace(/\/+$/, '');
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
+export function isPrivateOrLocalHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || isLoopbackHostname(h)) return false;
+  if (h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.internal') || !h.includes('.')) {
+    return true;
+  }
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  if (a === 10 || a === 127) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale raw IP
+  return false;
+}
+
+export function getGoogleRedirectUriWarning(origin: string): string | undefined {
+  try {
+    const parsed = new URL(origin);
+    if (isLoopbackHostname(parsed.hostname)) return undefined;
+    if (isPrivateOrLocalHostname(parsed.hostname)) {
+      return `Google OAuth rejects private LAN or raw IP redirect URIs (${parsed.origin}). Set a public HTTPS reverse-proxy origin below (or OAUTH_REDIRECT_ORIGIN), or connect Gmail with an App Password instead.`;
+    }
+    if (parsed.protocol !== 'https:') {
+      return `Google OAuth requires HTTPS for non-localhost domains (${parsed.origin}). Put Daily Mail behind an HTTPS reverse proxy (e.g. nginx) and set your https:// origin below.`;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function getOAuthCredentials(provider: OAuthProvider): {
   clientId: string;
   clientSecret: string;
+  redirectOrigin: string;
   source: 'database' | 'env' | 'none';
 } {
   const row = db
     .prepare('SELECT * FROM oauth_apps WHERE provider = ?')
     .get(provider) as unknown as StoredOAuthAppRow | undefined;
+
+  const dbRedirectOrigin = row?.redirect_origin ? row.redirect_origin.trim().replace(/\/+$/, '') : '';
+  const envRedirectOrigin = config.oauth.redirectOrigin;
 
   if (row && row.client_id) {
     const secretObj = decryptSecret<{ clientSecret?: string }>(row.encrypted_client_secret);
@@ -43,6 +102,7 @@ export function getOAuthCredentials(provider: OAuthProvider): {
       return {
         clientId: row.client_id.trim(),
         clientSecret: secretObj.clientSecret.trim(),
+        redirectOrigin: dbRedirectOrigin || envRedirectOrigin,
         source: 'database',
       };
     }
@@ -52,6 +112,7 @@ export function getOAuthCredentials(provider: OAuthProvider): {
     return {
       clientId: config.oauth.googleClientId.trim(),
       clientSecret: config.oauth.googleClientSecret.trim(),
+      redirectOrigin: dbRedirectOrigin || envRedirectOrigin,
       source: 'env',
     };
   }
@@ -60,23 +121,37 @@ export function getOAuthCredentials(provider: OAuthProvider): {
     return {
       clientId: config.oauth.microsoftClientId.trim(),
       clientSecret: config.oauth.microsoftClientSecret.trim(),
+      redirectOrigin: dbRedirectOrigin || envRedirectOrigin,
       source: 'env',
     };
   }
 
-  return { clientId: '', clientSecret: '', source: 'none' };
+  return { clientId: '', clientSecret: '', redirectOrigin: dbRedirectOrigin || envRedirectOrigin, source: 'none' };
 }
 
-export function saveOAuthCredentials(provider: OAuthProvider, clientId: string, clientSecret: string): void {
+export function resolveOAuthRedirectOrigin(provider: OAuthProvider, requestOrigin?: string): string {
+  const creds = getOAuthCredentials(provider);
+  const chosen = creds.redirectOrigin || requestOrigin || `http://127.0.0.1:${config.port}`;
+  return chosen.replace(/\/+$/, '');
+}
+
+export function saveOAuthCredentials(
+  provider: OAuthProvider,
+  clientId: string,
+  clientSecret: string,
+  redirectOrigin?: string
+): void {
   const now = new Date().toISOString();
+  const normalizedOrigin = normalizeRedirectOrigin(redirectOrigin);
   db.prepare(`
-    INSERT INTO oauth_apps (provider, client_id, encrypted_client_secret, updated_at)
-    VALUES (?, ?, ?, ?)
+    INSERT INTO oauth_apps (provider, client_id, encrypted_client_secret, redirect_origin, updated_at)
+    VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(provider) DO UPDATE SET
       client_id = excluded.client_id,
       encrypted_client_secret = excluded.encrypted_client_secret,
+      redirect_origin = excluded.redirect_origin,
       updated_at = excluded.updated_at
-  `).run(provider, clientId.trim(), encryptSecret({ clientSecret: clientSecret.trim() }), now);
+  `).run(provider, clientId.trim(), encryptSecret({ clientSecret: clientSecret.trim() }), normalizedOrigin || null, now);
 }
 
 export function clearOAuthCredentials(provider: OAuthProvider): void {
@@ -84,9 +159,11 @@ export function clearOAuthCredentials(provider: OAuthProvider): void {
 }
 
 export function getOAuthCapabilities(baseOrigin?: string) {
-  const origin = (baseOrigin || `http://127.0.0.1:${config.port}`).replace(/\/+$/, '');
+  const fallbackOrigin = (baseOrigin || `http://127.0.0.1:${config.port}`).replace(/\/+$/, '');
   const gmail = getOAuthCredentials('gmail');
   const outlook = getOAuthCredentials('outlook');
+  const gmailOrigin = (gmail.redirectOrigin || fallbackOrigin).replace(/\/+$/, '');
+  const outlookOrigin = (outlook.redirectOrigin || fallbackOrigin).replace(/\/+$/, '');
   const outlookCloudConfigured = isOutlookCloudConfigured();
   const outlookCustomConfigured = Boolean(outlook.clientId && outlook.clientSecret);
   const outlookMode: 'tiiny_cloud' | 'custom_oauth' | 'none' = outlookCloudConfigured
@@ -103,7 +180,9 @@ export function getOAuthCapabilities(baseOrigin?: string) {
         configured: Boolean(gmail.clientId && gmail.clientSecret),
         source: gmail.source,
         clientIdPreview: gmail.clientId ? `${gmail.clientId.slice(0, 12)}…` : '',
-        redirectUri: `${origin}/api/oauth/gmail/callback`,
+        redirectOrigin: gmail.redirectOrigin,
+        redirectUri: `${gmailOrigin}/api/oauth/gmail/callback`,
+        redirectUriWarning: getGoogleRedirectUriWarning(gmailOrigin),
       },
       outlook: {
         configured: outlookCloudConfigured || outlookCustomConfigured,
@@ -116,7 +195,8 @@ export function getOAuthCapabilities(baseOrigin?: string) {
           : outlook.clientId
             ? `${outlook.clientId.slice(0, 12)}…`
             : '',
-        redirectUri: `${origin}/api/oauth/outlook/callback`,
+        redirectOrigin: outlook.redirectOrigin,
+        redirectUri: `${outlookOrigin}/api/oauth/outlook/callback`,
       },
     },
   };

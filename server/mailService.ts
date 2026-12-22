@@ -443,6 +443,127 @@ function extractGmailParts(payload: Record<string, unknown> | undefined): {
 
 const gmailThreadHistoryCache = new Map<string, string>();
 
+/**
+ * Marks open tasks/commitments on a thread as completed when the user handles
+ * the conversation directly (either inside Daily Mail or externally in Gmail /
+ * Outlook mobile/web). Never opens a nested DB transaction so it is safe to
+ * invoke inside existing transactions (e.g. reconcileOutlookThreads).
+ */
+export function reconcileExternallyHandledThread(
+  threadId: string,
+  reason: 'replied' | 'archived' | 'trashed'
+): boolean {
+  const row = db
+    .prepare(
+      'SELECT account_id, ai_needs_reply, ai_category, ai_action_items_json, ai_draft FROM threads WHERE id = ?'
+    )
+    .get(threadId) as
+    | {
+        account_id: string;
+        ai_needs_reply: number;
+        ai_category: string;
+        ai_action_items_json: string;
+        ai_draft: string | null;
+      }
+    | undefined;
+  if (!row) return false;
+
+  let changed = false;
+  let nextActionItemsJson = row.ai_action_items_json;
+  try {
+    const parsed = JSON.parse(row.ai_action_items_json || '[]');
+    if (Array.isArray(parsed) && parsed.some((item) => item && typeof item === 'object' && !item.done)) {
+      nextActionItemsJson = JSON.stringify(
+        parsed.map((item) => (item && typeof item === 'object' ? { ...item, done: true } : item))
+      );
+      changed = true;
+    }
+  } catch {
+    // keep existing JSON if malformed
+  }
+
+  let nextCategory = row.ai_category;
+  if (reason === 'replied') {
+    if (row.ai_category === 'priority') nextCategory = 'fyi';
+  } else {
+    if (row.ai_category === 'priority' || row.ai_category === 'waiting') nextCategory = 'fyi';
+  }
+
+  if (
+    row.ai_needs_reply !== 0 ||
+    row.ai_draft !== null ||
+    nextCategory !== row.ai_category ||
+    nextActionItemsJson !== row.ai_action_items_json
+  ) {
+    db.prepare(`
+      UPDATE threads
+      SET ai_needs_reply = 0,
+          ai_draft = NULL,
+          ai_category = ?,
+          ai_action_items_json = ?
+      WHERE id = ?
+    `).run(nextCategory, nextActionItemsJson, threadId);
+    changed = true;
+  }
+
+  const now = new Date().toISOString();
+  const cmtResult =
+    reason === 'trashed'
+      ? db
+          .prepare("UPDATE commitments SET status = 'done', updated_at = ? WHERE thread_id = ? AND status = 'open'")
+          .run(now, threadId)
+      : db
+          .prepare(
+            "UPDATE commitments SET status = 'done', updated_at = ? WHERE thread_id = ? AND status = 'open' AND direction = 'made_by_me'"
+          )
+          .run(now, threadId);
+  if (cmtResult.changes > 0) {
+    changed = true;
+  }
+
+  if (changed) {
+    db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(row.account_id);
+  }
+  return changed;
+}
+
+export interface GmailLabelSummary {
+  isUnread: boolean;
+  isStarred: boolean;
+  inInbox: boolean;
+  isTrashed: boolean;
+  isSpam: boolean;
+  isArchived: boolean;
+}
+
+export function deriveGmailLabelsFromMessages(
+  messages: Array<{ labelIds?: string[] }>
+): GmailLabelSummary {
+  let isUnread = false;
+  let isStarred = false;
+  let inInbox = false;
+  let allTrash = messages.length > 0;
+  let anyTrash = false;
+  let anySpam = false;
+
+  for (const m of messages) {
+    const labels = m.labelIds || [];
+    if (labels.includes('UNREAD')) isUnread = true;
+    if (labels.includes('STARRED')) isStarred = true;
+    const msgTrash = labels.includes('TRASH');
+    const msgSpam = labels.includes('SPAM');
+    if (msgTrash) anyTrash = true;
+    else allTrash = false;
+    if (msgSpam) anySpam = true;
+    if (labels.includes('INBOX') && !msgTrash && !msgSpam) inInbox = true;
+  }
+
+  const isTrashed = !inInbox && (allTrash || anyTrash);
+  const isSpam = !inInbox && !isTrashed && anySpam;
+  const isArchived = !inInbox && !isTrashed && !isSpam;
+  return { isUnread, isStarred, inInbox, isTrashed, isSpam, isArchived };
+}
+
 async function syncGmailOAuthAccount(
   account: AccountRow,
   accessToken: string
@@ -450,9 +571,10 @@ async function syncGmailOAuthAccount(
   const days = account.sync_days || 30;
   const maxResults = Math.max(10, Math.min(account.sync_limit || 50, 100));
   const query = `newer_than:${days}d`;
+  const includeSpamTrash = account.two_way_sync === 1 ? '&includeSpamTrash=true' : '';
 
   const listRes = await fetch(
-    `https://gmail.googleapis.com/gmail/v1/users/me/threads?q=${encodeURIComponent(query)}&maxResults=${maxResults}`,
+    `https://gmail.googleapis.com/gmail/v1/users/me/threads?q=${encodeURIComponent(query)}&maxResults=${maxResults}${includeSpamTrash}`,
     { headers: { Authorization: `Bearer ${accessToken}` } }
   );
   if (!listRes.ok) {
@@ -465,6 +587,7 @@ async function syncGmailOAuthAccount(
 
   const newThreadIds: string[] = [];
   let syncedCount = 0;
+  let reconciledAnyFlag = false;
 
   for (const ref of threadRefs) {
     // Abort cleanly if the user deleted this account while sync was in flight
@@ -473,22 +596,117 @@ async function syncGmailOAuthAccount(
 
     const localThreadId = `gmail-${account.id}-${ref.id}`;
     const existingThreadRow = db
-      .prepare('SELECT id, snippet, message_count FROM threads WHERE id = ?')
-      .get(localThreadId) as { id: string; snippet: string; message_count: number } | undefined;
+      .prepare(
+        'SELECT id, snippet, message_count, is_unread, is_starred, is_archived, is_trashed, is_spam, is_sent_only FROM threads WHERE id = ?'
+      )
+      .get(localThreadId) as
+      | {
+          id: string;
+          snippet: string;
+          message_count: number;
+          is_unread: number;
+          is_starred: number;
+          is_archived: number;
+          is_trashed: number;
+          is_spam: number;
+          is_sent_only: number;
+        }
+      | undefined;
 
-    // Skip unchanged threads on incremental syncs to stay 50x under Gmail API per-minute quota
+    // Skip unchanged threads when historyId matches our cached state.
+    // Note: when two_way_sync is enabled, NEVER skip by snippet alone because
+    // reading, starring, archiving, or trashing in Gmail does not change snippet.
     if (existingThreadRow && existingThreadRow.message_count > 0) {
       const cachedHistory = gmailThreadHistoryCache.get(localThreadId);
       if (ref.historyId && cachedHistory === ref.historyId) {
         continue;
       }
-      const normRefSnippet = (ref.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 100);
-      const normExisting = (existingThreadRow.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 100);
-      if (!cachedHistory && normRefSnippet && normExisting && normExisting.startsWith(normRefSnippet.slice(0, 40))) {
-        if (ref.historyId) gmailThreadHistoryCache.set(localThreadId, ref.historyId);
-        continue;
+      if (!account.two_way_sync) {
+        const normRefSnippet = (ref.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+        const normExisting = (existingThreadRow.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+        if (!cachedHistory && normRefSnippet && normExisting && normExisting.startsWith(normRefSnippet.slice(0, 40))) {
+          if (ref.historyId) gmailThreadHistoryCache.set(localThreadId, ref.historyId);
+          continue;
+        }
       }
     }
+
+    // For existing threads with 2-way sync on, use lightweight format=minimal first
+    // to reconcile label/inbox/trash changes cheaply without re-downloading full bodies.
+    let needsFullFetch = !existingThreadRow || existingThreadRow.message_count === 0;
+    if (!needsFullFetch && existingThreadRow) {
+      const minRes = await fetch(
+        `https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(ref.id)}?format=minimal`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      if (minRes.status === 429 || minRes.status === 403) {
+        break;
+      }
+      if (!minRes.ok) continue;
+      const minData = (await minRes.json()) as {
+        id: string;
+        historyId?: string;
+        messages?: Array<{ id: string; labelIds?: string[] }>;
+      };
+      const minMsgs = minData.messages || [];
+      if (minMsgs.length === 0) continue;
+
+      const missingAnyMsg = minMsgs.some(
+        (m) => !db.prepare('SELECT 1 FROM messages WHERE id = ?').get(`gmail-msg-${m.id}`)
+      );
+
+      if (!missingAnyMsg) {
+        if (ref.historyId || minData.historyId) {
+          gmailThreadHistoryCache.set(localThreadId, minData.historyId || ref.historyId!);
+        }
+        if (account.two_way_sync === 1) {
+          const labelState = deriveGmailLabelsFromMessages(minMsgs);
+          const nextUnread = labelState.isUnread ? 1 : 0;
+          const nextStarred = labelState.isStarred ? 1 : 0;
+          const nextArchived = labelState.isArchived ? 1 : 0;
+          const nextTrashed = labelState.isTrashed ? 1 : 0;
+          const nextSpam = labelState.isSpam ? 1 : 0;
+
+          if (
+            existingThreadRow.is_unread !== nextUnread ||
+            existingThreadRow.is_starred !== nextStarred ||
+            existingThreadRow.is_archived !== nextArchived ||
+            existingThreadRow.is_trashed !== nextTrashed ||
+            existingThreadRow.is_spam !== nextSpam
+          ) {
+            db.prepare(`
+              UPDATE threads
+              SET is_unread = ?,
+                  is_starred = ?,
+                  is_archived = ?,
+                  is_trashed = ?,
+                  is_spam = ?,
+                  snoozed_until = CASE WHEN ? = 1 THEN NULL ELSE snoozed_until END
+              WHERE id = ?
+            `).run(
+              nextUnread,
+              nextStarred,
+              nextArchived,
+              nextTrashed,
+              nextSpam,
+              labelState.inInbox ? 1 : 0,
+              localThreadId
+            );
+            reconciledAnyFlag = true;
+
+            if (nextTrashed === 1 && existingThreadRow.is_trashed === 0) {
+              reconcileExternallyHandledThread(localThreadId, 'trashed');
+            } else if (nextArchived === 1 && existingThreadRow.is_archived === 0) {
+              reconcileExternallyHandledThread(localThreadId, 'archived');
+            }
+          }
+        }
+        continue;
+      }
+      needsFullFetch = true;
+    }
+
+    if (!needsFullFetch) continue;
 
     const tRes = await fetch(
       `https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(ref.id)}?format=full`,
@@ -517,14 +735,18 @@ async function syncGmailOAuthAccount(
       gmailThreadHistoryCache.set(localThreadId, tData.historyId || ref.historyId!);
     }
 
+    const labelState = deriveGmailLabelsFromMessages(apiMsgs);
+    // Never import brand-new threads that are already in Trash or Spam
+    if (!existingThreadRow && (labelState.isTrashed || labelState.isSpam)) {
+      continue;
+    }
+
     let addedAnyInThread = false;
     const participantsMap = new Map<string, { name: string; email: string }>();
     let subject = '(No subject)';
     let latestDate = new Date(0).toISOString();
     let latestSnippet = '';
-    let isUnread = false;
-    let isStarred = false;
-    let inInbox = false;
+    let latestIsFromMe = false;
     let allFromMe = true;
 
     for (const m of apiMsgs) {
@@ -545,11 +767,6 @@ async function syncGmailOAuthAccount(
       const isFromMe = from.email === account.email.toLowerCase();
       if (!isFromMe) allFromMe = false;
 
-      const labels = m.labelIds || [];
-      if (labels.includes('UNREAD')) isUnread = true;
-      if (labels.includes('STARRED')) isStarred = true;
-      if (labels.includes('INBOX')) inInbox = true;
-
       participantsMap.set(from.email, from);
       for (const r of toList) participantsMap.set(r.email, r);
 
@@ -558,6 +775,7 @@ async function syncGmailOAuthAccount(
       if (sentAt >= latestDate) {
         latestDate = sentAt;
         latestSnippet = (m.snippet || bodyText).replace(/\s+/g, ' ').trim().slice(0, 140);
+        latestIsFromMe = isFromMe;
       }
 
       const localMsgId = `gmail-msg-${m.id}`;
@@ -571,18 +789,20 @@ async function syncGmailOAuthAccount(
           db.prepare(`
             INSERT INTO threads (
               id, account_id, subject, participants_json, snippet, last_message_at,
-              message_count, is_unread, is_starred, is_archived, is_sent_only,
+              message_count, is_unread, is_starred, is_archived, is_trashed, is_spam, is_sent_only,
               ai_triaged, ai_category, ai_urgency, ai_needs_reply
-            ) VALUES (?, ?, ?, '[]', ?, ?, 0, ?, ?, ?, ?, 0, 'priority', 'normal', 0)
+            ) VALUES (?, ?, ?, '[]', ?, ?, 0, ?, ?, ?, ?, ?, ?, 0, 'priority', 'normal', 0)
           `).run(
             localThreadId,
             account.id,
             subject,
             latestSnippet,
             latestDate,
-            isUnread ? 1 : 0,
-            isStarred ? 1 : 0,
-            inInbox ? 0 : 1,
+            labelState.isUnread ? 1 : 0,
+            labelState.isStarred ? 1 : 0,
+            labelState.isArchived ? 1 : 0,
+            labelState.isTrashed ? 1 : 0,
+            labelState.isSpam ? 1 : 0,
             allFromMe ? 1 : 0
           );
         }
@@ -685,7 +905,30 @@ async function syncGmailOAuthAccount(
     // Re-check account existence right before writing in case it was removed during async fetch
     if (!db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id)) break;
 
+    const shouldSyncRemoteFolder =
+      account.two_way_sync === 1 || !existingThreadRow || (addedAnyInThread && labelState.inInbox && !latestIsFromMe);
+
     if (addedAnyInThread) {
+      const nextArchived = shouldSyncRemoteFolder
+        ? labelState.isArchived
+          ? 1
+          : 0
+        : existingThreadRow?.is_archived ?? (labelState.isArchived ? 1 : 0);
+      const nextTrashed = shouldSyncRemoteFolder
+        ? labelState.isTrashed
+          ? 1
+          : 0
+        : existingThreadRow?.is_trashed ?? 0;
+      const nextSpam = shouldSyncRemoteFolder
+        ? labelState.isSpam
+          ? 1
+          : 0
+        : existingThreadRow?.is_spam ?? 0;
+
+      // If the user just replied externally in Gmail (e.g. mobile), keep the thread
+      // triaged & clear pending tasks/needs_reply instead of resetting back to untriaged.
+      const repliedExternally = Boolean(existingThreadRow && latestIsFromMe);
+
       db.prepare(`
         UPDATE threads
         SET subject = ?,
@@ -696,10 +939,11 @@ async function syncGmailOAuthAccount(
             is_unread = ?,
             is_starred = ?,
             is_archived = ?,
-            is_trashed = CASE WHEN ? = 1 THEN 0 ELSE is_trashed END,
+            is_trashed = ?,
+            is_spam = ?,
             snoozed_until = CASE WHEN ? = 1 THEN NULL ELSE snoozed_until END,
             is_sent_only = ?,
-            ai_triaged = 0
+            ai_triaged = CASE WHEN ? = 1 THEN ai_triaged ELSE 0 END
         WHERE id = ?
       `).run(
         subject,
@@ -707,16 +951,71 @@ async function syncGmailOAuthAccount(
         latestSnippet,
         latestDate,
         apiMsgs.length,
-        isUnread ? 1 : 0,
-        isStarred ? 1 : 0,
-        inInbox ? 0 : 1,
-        inInbox ? 1 : 0,
-        inInbox ? 1 : 0,
+        labelState.isUnread ? 1 : 0,
+        labelState.isStarred ? 1 : 0,
+        nextArchived,
+        nextTrashed,
+        nextSpam,
+        labelState.inInbox && !latestIsFromMe ? 1 : 0,
         allFromMe ? 1 : 0,
+        repliedExternally ? 1 : 0,
         localThreadId
       );
-      newThreadIds.push(localThreadId);
+
+      if (repliedExternally) {
+        reconcileExternallyHandledThread(localThreadId, 'replied');
+      } else if (nextTrashed === 1) {
+        reconcileExternallyHandledThread(localThreadId, 'trashed');
+      } else if (nextArchived === 1 && existingThreadRow && existingThreadRow.is_archived === 0) {
+        reconcileExternallyHandledThread(localThreadId, 'archived');
+      }
+
+      if (!repliedExternally) {
+        newThreadIds.push(localThreadId);
+      }
+    } else if (existingThreadRow && account.two_way_sync === 1) {
+      const nextUnread = labelState.isUnread ? 1 : 0;
+      const nextStarred = labelState.isStarred ? 1 : 0;
+      const nextArchived = labelState.isArchived ? 1 : 0;
+      const nextTrashed = labelState.isTrashed ? 1 : 0;
+      const nextSpam = labelState.isSpam ? 1 : 0;
+      if (
+        existingThreadRow.is_unread !== nextUnread ||
+        existingThreadRow.is_starred !== nextStarred ||
+        existingThreadRow.is_archived !== nextArchived ||
+        existingThreadRow.is_trashed !== nextTrashed ||
+        existingThreadRow.is_spam !== nextSpam
+      ) {
+        db.prepare(`
+          UPDATE threads
+          SET is_unread = ?,
+              is_starred = ?,
+              is_archived = ?,
+              is_trashed = ?,
+              is_spam = ?,
+              snoozed_until = CASE WHEN ? = 1 THEN NULL ELSE snoozed_until END
+          WHERE id = ?
+        `).run(
+          nextUnread,
+          nextStarred,
+          nextArchived,
+          nextTrashed,
+          nextSpam,
+          labelState.inInbox ? 1 : 0,
+          localThreadId
+        );
+        reconciledAnyFlag = true;
+        if (nextTrashed === 1 && existingThreadRow.is_trashed === 0) {
+          reconcileExternallyHandledThread(localThreadId, 'trashed');
+        } else if (nextArchived === 1 && existingThreadRow.is_archived === 0) {
+          reconcileExternallyHandledThread(localThreadId, 'archived');
+        }
+      }
     }
+  }
+
+  if (reconciledAnyFlag) {
+    db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(account.id);
   }
 
   return { syncedCount, newThreads: newThreadIds };
@@ -1121,6 +1420,11 @@ function reconcileOutlookThreads(accountId: string, changes: Map<string, Outlook
         current.outlook_sync_applied_flag === syncAppliedFlag) continue;
 
       update.run(isArchived, isTrashed, isSpam, syncAppliedFlag, unread, starred, sentOnly, threadId);
+      if (isTrashed === 1 && current.is_trashed === 0) {
+        reconcileExternallyHandledThread(threadId, 'trashed');
+      } else if (isArchived === 1 && current.is_archived === 0) {
+        reconcileExternallyHandledThread(threadId, 'archived');
+      }
       changed = true;
     }
     if (changed) db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(accountId);
@@ -1461,40 +1765,49 @@ function normalizeMessageIdHeader(raw?: string | null): string {
   return (raw || '').trim().replace(/^<+|>+$/g, '').trim().toLowerCase();
 }
 
-async function findImapSentMailboxPath(imap: ImapFlow): Promise<string | null> {
+async function findImapSpecialMailboxPath(
+  imap: ImapFlow,
+  role: 'sent' | 'archive' | 'trash'
+): Promise<string | null> {
   try {
     const mailboxes = await imap.list();
-    // 1. Prefer RFC 6154 SPECIAL-USE \Sent flag (Gmail, Outlook, Fastmail, Feishu, Apple, QQ, 163, etc.)
+    const specialUseFlag = role === 'sent' ? '\\Sent' : role === 'archive' ? '\\Archive' : '\\Trash';
     const bySpecialUse = mailboxes.find(
       (m) =>
-        m.specialUse === '\\Sent' ||
-        (m.flags && (m.flags.has('\\Sent') || m.flags.has('\\sent')))
+        m.specialUse === specialUseFlag ||
+        (m.flags && (m.flags.has(specialUseFlag) || m.flags.has(specialUseFlag.toLowerCase())))
     );
     if (bySpecialUse?.path) return bySpecialUse.path;
 
-    // 2. Fallback to common Sent folder paths/names
-    const exactCandidates = [
-      '[Gmail]/Sent Mail',
-      '[Google Mail]/Sent Mail',
-      'Sent',
-      'Sent Items',
-      'Sent Messages',
-      'INBOX.Sent',
-      '已发送',
-    ];
+    const exactCandidates =
+      role === 'sent'
+        ? ['[Gmail]/Sent Mail', '[Google Mail]/Sent Mail', 'Sent', 'Sent Items', 'Sent Messages', 'INBOX.Sent', '已发送']
+        : role === 'archive'
+          ? ['[Gmail]/All Mail', '[Google Mail]/All Mail', 'Archive', 'Archives', 'INBOX.Archive', '归档']
+          : ['[Gmail]/Trash', '[Google Mail]/Trash', '[Gmail]/Bin', '[Google Mail]/Bin', 'Trash', 'Deleted Items', 'Deleted Messages', 'INBOX.Trash', '已删除'];
+
     for (const candidate of exactCandidates) {
       const hit = mailboxes.find((m) => m.path.toLowerCase() === candidate.toLowerCase());
       if (hit?.path) return hit.path;
     }
-    const leafHit = mailboxes.find((m) => {
-      const leaf = (m.name || '').trim().toLowerCase();
-      return leaf === 'sent' || leaf === 'sent mail' || leaf === 'sent items' || leaf === 'sent messages' || leaf === '已发送';
-    });
+
+    const leafSet =
+      role === 'sent'
+        ? new Set(['sent', 'sent mail', 'sent items', 'sent messages', '已发送'])
+        : role === 'archive'
+          ? new Set(['archive', 'archives', 'all mail', '归档'])
+          : new Set(['trash', 'bin', 'deleted', 'deleted items', 'deleted messages', '已删除']);
+
+    const leafHit = mailboxes.find((m) => leafSet.has((m.name || '').trim().toLowerCase()));
     return leafHit?.path || null;
   } catch (err) {
-    console.warn('[IMAP sync] Unable to list mailboxes for Sent folder:', err instanceof Error ? err.message : err);
+    console.warn(`[IMAP sync] Unable to list mailboxes for ${role} folder:`, err instanceof Error ? err.message : err);
     return null;
   }
+}
+
+async function findImapSentMailboxPath(imap: ImapFlow): Promise<string | null> {
+  return findImapSpecialMailboxPath(imap, 'sent');
 }
 
 async function syncImapMessages(
@@ -1745,6 +2058,10 @@ async function syncImapMessages(
         );
       }
     } else if (isSentFolder) {
+      const prevRow = db.prepare('SELECT last_message_at FROM threads WHERE id = ?').get(threadId) as
+        | { last_message_at: string }
+        | undefined;
+      const isLatestInThread = !prevRow?.last_message_at || sentAt >= prevRow.last_message_at;
       db.prepare(`
         UPDATE threads
         SET message_count = message_count + 1,
@@ -1755,6 +2072,9 @@ async function syncImapMessages(
             is_starred = CASE WHEN ? = 1 THEN 1 ELSE is_starred END
         WHERE id = ?
       `).run(sentAt, snippet, sentAt, sentAt, sentAt, sentAt, isStarred ? 1 : 0, threadId);
+      if (isLatestInThread) {
+        reconcileExternallyHandledThread(threadId, 'replied');
+      }
     } else {
       db.prepare(`
         UPDATE threads
@@ -1965,6 +2285,107 @@ async function syncImapMessages(
     const missingUids = targetUids
       .filter((u) => !existingUids.has(u))
       .sort((a, b) => b - a);
+
+    // Two-way IMAP reconciliation: refresh read/star/inbox state for existing UIDs inside the synced window
+    if (folder === 'inbox' && account.two_way_sync === 1 && targetUids.length > 0) {
+      try {
+        const targetUidSet = new Set(targetUids);
+        const minTargetUid = Math.min(...targetUids);
+        const existingInWindow = targetUids.filter((u) => existingUids.has(u));
+        const threadFlagState = new Map<string, { anyUnread: boolean; anyStarred: boolean }>();
+
+          let reconciledCount = 0;
+          if (existingInWindow.length > 0) {
+            const uidToThread = new Map<number, string>();
+            const msgRows = db
+              .prepare(
+                'SELECT external_uid, thread_id FROM messages WHERE account_id = ? AND external_uid IS NOT NULL AND external_uid >= ?'
+              )
+              .all(account.id, minTargetUid) as unknown as Array<{ external_uid: number; thread_id: string }>;
+            for (const mr of msgRows) {
+              uidToThread.set(mr.external_uid, mr.thread_id);
+            }
+
+            for await (const meta of imap.fetch(existingInWindow, { uid: true, flags: true }, { uid: true })) {
+              const tid = uidToThread.get(meta.uid);
+              if (!tid) continue;
+              const prev = threadFlagState.get(tid) || { anyUnread: false, anyStarred: false };
+              if (!(meta.flags && meta.flags.has('\\Seen'))) prev.anyUnread = true;
+              if (meta.flags && meta.flags.has('\\Flagged')) prev.anyStarred = true;
+              threadFlagState.set(tid, prev);
+            }
+            resetInactivity();
+
+            for (const [tid, st] of threadFlagState.entries()) {
+              const cur = db
+                .prepare('SELECT is_unread, is_starred, is_archived, is_trashed FROM threads WHERE id = ?')
+                .get(tid) as
+                | { is_unread: number; is_starred: number; is_archived: number; is_trashed: number }
+                | undefined;
+              if (!cur) continue;
+              const nextUnread = st.anyUnread ? 1 : 0;
+              const nextStarred = st.anyStarred ? 1 : 0;
+              // Presence in remote INBOX means the thread is active in Inbox (not archived/trashed).
+              if (
+                cur.is_unread !== nextUnread ||
+                cur.is_starred !== nextStarred ||
+                cur.is_archived !== 0 ||
+                cur.is_trashed !== 0
+              ) {
+                db.prepare(
+                  'UPDATE threads SET is_unread = ?, is_starred = ?, is_archived = 0, is_trashed = 0 WHERE id = ?'
+                ).run(nextUnread, nextStarred, tid);
+                reconciledCount++;
+              }
+            }
+          }
+
+          // Threads whose inbox messages are all strictly inside the active UID window (> minTargetUid)
+          // yet none of their UIDs remain in remote INBOX were archived/removed directly on the server.
+          const candidateThreads = db
+            .prepare(
+              `SELECT m.thread_id,
+                      MIN(m.external_uid) AS min_uid,
+                      GROUP_CONCAT(m.external_uid) AS uids
+               FROM messages m
+               JOIN threads t ON t.id = m.thread_id
+               WHERE m.account_id = ?
+                 AND m.external_uid IS NOT NULL
+                 AND t.is_archived = 0
+                 AND t.is_trashed = 0
+                 AND t.is_spam = 0
+                 AND t.is_sent_only = 0
+               GROUP BY m.thread_id
+               HAVING MIN(m.external_uid) > ?`
+            )
+            .all(account.id, minTargetUid) as unknown as Array<{
+              thread_id: string;
+              min_uid: number;
+              uids: string;
+            }>;
+
+          for (const cand of candidateThreads) {
+            const uids = String(cand.uids || '')
+              .split(',')
+              .map((s) => Number(s))
+              .filter((n) => Number.isFinite(n));
+            if (uids.length > 0 && uids.every((u) => !targetUidSet.has(u))) {
+              db.prepare('UPDATE threads SET is_archived = 1, is_unread = 0 WHERE id = ?').run(cand.thread_id);
+              reconcileExternallyHandledThread(cand.thread_id, 'archived');
+              reconciledCount++;
+            }
+          }
+
+          if (reconciledCount > 0) {
+            db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(account.id);
+          }
+      } catch (reconcileErr) {
+        console.warn(
+          `[IMAP sync] Two-way flag reconciliation skipped (${account.imap_host}):`,
+          reconcileErr instanceof Error ? reconcileErr.message : reconcileErr
+        );
+      }
+    }
 
     let queue: Array<{ uid: number; size: number; flags?: Set<string> }> = [];
     if (missingUids.length > 0) {
@@ -2590,6 +3011,7 @@ export async function sendEmailMessage(params: {
           END
       WHERE id = ?
     `).run(snippet, now, remindAt, repliedCategory, threadId);
+    reconcileExternallyHandledThread(threadId, 'replied');
   }
 
   const msgId = `msg-${crypto.randomUUID()}`;
@@ -2758,7 +3180,15 @@ export async function syncThreadFlagToServerIfEnabled(
           method: 'POST',
           headers: { Authorization: `Bearer ${auth.accessToken}` },
         });
+        gmailThreadHistoryCache.delete(threadId);
         return;
+      }
+      if (action.trashed === false) {
+        await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(gmailThreadId)}/untrash`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${auth.accessToken}` },
+        });
+        gmailThreadHistoryCache.delete(threadId);
       }
       const addLabelIds: string[] = [];
       const removeLabelIds: string[] = [];
@@ -2768,6 +3198,14 @@ export async function syncThreadFlagToServerIfEnabled(
       if (action.starred === false) removeLabelIds.push('STARRED');
       if (action.archived === true) removeLabelIds.push('INBOX');
       if (action.archived === false) addLabelIds.push('INBOX');
+      if (action.spam === true) {
+        addLabelIds.push('SPAM');
+        removeLabelIds.push('INBOX');
+      }
+      if (action.spam === false) {
+        removeLabelIds.push('SPAM');
+        addLabelIds.push('INBOX');
+      }
       if (addLabelIds.length === 0 && removeLabelIds.length === 0) return;
 
       await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(gmailThreadId)}/modify`, {
@@ -2778,6 +3216,7 @@ export async function syncThreadFlagToServerIfEnabled(
         },
         body: JSON.stringify({ addLabelIds, removeLabelIds }),
       });
+      gmailThreadHistoryCache.delete(threadId);
       return;
     }
 
@@ -2861,13 +3300,32 @@ export async function syncThreadFlagToServerIfEnabled(
     const client = createImapClient(account.imap_host, account.imap_port, Boolean(account.imap_secure), auth);
     await client.connect();
     try {
+      const isGmailImap =
+        account.provider === 'gmail' || (account.imap_host || '').toLowerCase().includes('gmail');
+      const trashPath = action.trashed === true ? await findImapSpecialMailboxPath(client, 'trash') : null;
+      const archivePath =
+        action.archived === true && !isGmailImap ? await findImapSpecialMailboxPath(client, 'archive') : null;
+
       const lock = await client.getMailboxLock('INBOX');
       try {
         if (action.read === true) await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
         if (action.read === false) await client.messageFlagsRemove(uids, ['\\Seen'], { uid: true });
         if (action.starred === true) await client.messageFlagsAdd(uids, ['\\Flagged'], { uid: true });
         if (action.starred === false) await client.messageFlagsRemove(uids, ['\\Flagged'], { uid: true });
-        if (action.trashed === true) await client.messageFlagsAdd(uids, ['\\Deleted'], { uid: true });
+        if (action.trashed === true) {
+          if (trashPath && trashPath.toUpperCase() !== 'INBOX') {
+            await client.messageMove(uids, trashPath, { uid: true });
+          } else {
+            await client.messageFlagsAdd(uids, ['\\Deleted'], { uid: true });
+          }
+        } else if (action.archived === true) {
+          if (isGmailImap) {
+            // In Gmail IMAP, removing a message from INBOX removes the INBOX label while keeping it in [Gmail]/All Mail.
+            await client.messageDelete(uids, { uid: true });
+          } else if (archivePath && archivePath.toUpperCase() !== 'INBOX') {
+            await client.messageMove(uids, archivePath, { uid: true });
+          }
+        }
       } finally {
         lock.release();
       }

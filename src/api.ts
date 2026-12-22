@@ -65,7 +65,12 @@ export const api = {
 
   getOAuthConfig: () => request<OAuthCapabilities>('/api/oauth/config'),
 
-  saveOAuthConfig: (payload: { provider: 'gmail' | 'outlook'; clientId: string; clientSecret: string }) =>
+  saveOAuthConfig: (payload: {
+    provider: 'gmail' | 'outlook';
+    clientId: string;
+    clientSecret: string;
+    redirectOrigin?: string;
+  }) =>
     request<{ ok: boolean; oauth: OAuthCapabilities }>('/api/oauth/config', {
       method: 'POST',
       body: JSON.stringify(payload),

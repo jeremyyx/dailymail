@@ -8,6 +8,7 @@ import {
   type MessageRow,
   type ThreadRow,
 } from './db.ts';
+import { detectEmailLanguage, getLanguageLabel, type DetectedLanguageCode } from './language.ts';
 
 export type MemoryCategory = 'contact' | 'preference' | 'fact';
 export type MemorySource = 'auto' | 'explicit';
@@ -27,7 +28,7 @@ export interface SerializedMemory {
 export interface ContactBehaviorHint {
   email: string;
   sentCount: number;
-  dominantLanguage: 'en' | 'zh' | null;
+  dominantLanguage: DetectedLanguageCode | null;
   commonGreeting: string | null;
   typicalBrevity: 'brief' | 'detailed' | null;
 }
@@ -349,33 +350,38 @@ export function getContactBehaviorHint(contactEmail: string): ContactBehaviorHin
 
   if (sentRows.length === 0) return null;
 
-  let zhCount = 0;
-  let enCount = 0;
+  const langCounts = new Map<DetectedLanguageCode, number>();
   let totalChars = 0;
   const greetings = new Map<string, number>();
 
   for (const r of sentRows) {
-    const clean = (r.body_text || '').split(/\n(?:On .+ wrote:|---+|From:|在 .+ 写道)/i)[0].trim();
+    const clean = (r.body_text || '').split(/\n(?:On .+ wrote:|Op .+ schreef:|Am .+ schrieb:|Le .+ a écrit\s*:|---+|From:|在 .+ 写道)/i)[0].trim();
     if (!clean) continue;
     totalChars += clean.length;
-    const cjk = (clean.match(/[\u4e00-\u9fff]/g) || []).length;
-    if (cjk >= 4) zhCount++;
-    else if (/[a-zA-Z]{6,}/.test(clean)) enCount++;
+    const detected = detectEmailLanguage(clean);
+    if (detected) {
+      langCounts.set(detected, (langCounts.get(detected) || 0) + 1);
+    }
 
     const firstLine = clean.split('\n')[0]?.trim() || '';
     if (
       firstLine.length >= 2 &&
       firstLine.length <= 32 &&
-      /^(?:hi|hey|hello|dear|thanks|thank you|[\u4e00-\u9fff]{1,6}(?:总|老师|您好|你好|哥|姐)?[,，:：!]?$)/i.test(firstLine)
+      /^(?:hi|hey|hello|dear|thanks|thank you|beste|hoi|dag|hallo|bonjour|salut|hola|[\u4e00-\u9fff]{1,6}(?:总|老师|您好|你好|哥|姐)?[,，:：!]?$)/i.test(firstLine)
     ) {
       const normGreet = firstLine.replace(/[,，:：!]+$/, '').trim();
       greetings.set(normGreet, (greetings.get(normGreet) || 0) + 1);
     }
   }
 
-  let dominantLanguage: 'en' | 'zh' | null = null;
-  if (zhCount >= 2 && zhCount > enCount) dominantLanguage = 'zh';
-  else if (enCount >= 2 && enCount > zhCount) dominantLanguage = 'en';
+  let dominantLanguage: DetectedLanguageCode | null = null;
+  let bestLangCount = 0;
+  for (const [lang, count] of langCounts.entries()) {
+    if (count >= 2 && count > bestLangCount) {
+      dominantLanguage = lang;
+      bestLangCount = count;
+    }
+  }
 
   let commonGreeting: string | null = null;
   let bestGreetCount = 0;
@@ -540,11 +546,11 @@ export function recallMemoriesForThread(
   if (contactHint) {
     if (contactHint.dominantLanguage) {
       hintParts.push(
-        `You normally write to ${contactHint.email} in ${contactHint.dominantLanguage === 'zh' ? 'Chinese' : 'English'} (${contactHint.sentCount} past replies).`
+        `Past replies to ${contactHint.email} were often in ${getLanguageLabel(contactHint.dominantLanguage)} (${contactHint.sentCount} past replies) — only follow this if it matches the language of the latest incoming email.`
       );
     }
     if (contactHint.commonGreeting) {
-      hintParts.push(`Typical greeting with them: "${contactHint.commonGreeting}".`);
+      hintParts.push(`Typical greeting with them (only use if it matches the current email's language): "${contactHint.commonGreeting}".`);
     }
     if (contactHint.typicalBrevity === 'brief') {
       hintParts.push('Your past replies to them are very brief and direct.');

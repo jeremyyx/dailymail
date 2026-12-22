@@ -94,5 +94,6 @@ export const config = {
     googleClientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
     microsoftClientId: process.env.MICROSOFT_CLIENT_ID || '',
     microsoftClientSecret: process.env.MICROSOFT_CLIENT_SECRET || '',
+    redirectOrigin: (process.env.OAUTH_REDIRECT_ORIGIN || process.env.PUBLIC_URL || '').trim().replace(/\/+$/, ''),
   },
 };

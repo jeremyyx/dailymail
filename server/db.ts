@@ -404,6 +404,7 @@ ensureColumn('profile', 'internal_domains', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('profile', 'auto_analyze_attachments', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('profile', 'auto_collect_expenses', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('profile', 'auto_memory_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('oauth_apps', 'redirect_origin', 'TEXT');
 ensureColumn('expenses', 'notes', 'TEXT');
 ensureColumn('expenses', 'ai_verified', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('expenses', 'net_amount', 'REAL');

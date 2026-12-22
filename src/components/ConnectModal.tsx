@@ -58,6 +58,7 @@ export const ConnectModal: React.FC<Props> = ({
   const [showOAuthSetup, setShowOAuthSetup] = useState(false);
   const [oauthClientId, setOauthClientId] = useState('');
   const [oauthClientSecret, setOauthClientSecret] = useState('');
+  const [oauthRedirectOrigin, setOauthRedirectOrigin] = useState('');
   const [savingOAuth, setSavingOAuth] = useState(false);
   const [copiedUri, setCopiedUri] = useState(false);
 
@@ -106,6 +107,7 @@ export const ConnectModal: React.FC<Props> = ({
     setTestResult(null);
     const caps = oauthCaps ?? oauth;
     if (p.id === 'gmail') {
+      setOauthRedirectOrigin(caps?.details.gmail.redirectOrigin || '');
       if (forceOAuthSetup) {
         setGmailMode('oauth');
         setShowOAuthSetup(!caps?.gmail);
@@ -114,6 +116,7 @@ export const ConnectModal: React.FC<Props> = ({
         setGmailMode(caps?.gmail ? 'oauth' : 'app_password');
       }
     } else if (p.id === 'outlook') {
+      setOauthRedirectOrigin(caps?.details.outlook.redirectOrigin || '');
       const isCloud = caps?.details.outlook.mode === 'tiiny_cloud';
       setShowOAuthSetup(isCloud ? false : !caps?.outlook || forceOAuthSetup);
     } else {
@@ -189,9 +192,17 @@ export const ConnectModal: React.FC<Props> = ({
   const effectivePassword =
     selectedId === 'gmail' && gmailMode === 'app_password' ? password.replace(/\s+/g, '') : password;
 
+  const effectiveRedirectUri = (() => {
+    const custom = oauthRedirectOrigin.trim().replace(/\/+$/, '');
+    if (custom && (selectedId === 'gmail' || selectedId === 'outlook')) {
+      return `${custom}/api/oauth/${selectedId}/callback`;
+    }
+    return oauthDetail?.redirectUri || '';
+  })();
+
   const handleCopyUri = async () => {
-    if (!oauthDetail?.redirectUri) return;
-    await navigator.clipboard.writeText(oauthDetail.redirectUri);
+    if (!effectiveRedirectUri) return;
+    await navigator.clipboard.writeText(effectiveRedirectUri);
     setCopiedUri(true);
     onToast('Redirect URI copied');
     setTimeout(() => setCopiedUri(false), 1800);
@@ -230,6 +241,7 @@ export const ConnectModal: React.FC<Props> = ({
         provider: selectedId as 'gmail' | 'outlook',
         clientId: oauthClientId.trim(),
         clientSecret: oauthClientSecret.trim(),
+        redirectOrigin: oauthRedirectOrigin.trim() || undefined,
       });
       setOauth(res.oauth);
       setOauthClientId('');
@@ -832,13 +844,30 @@ export const ConnectModal: React.FC<Props> = ({
                       </>
                     )}
 
+                    {selectedId === 'gmail' && oauth?.details.gmail.redirectUriWarning && !oauthRedirectOrigin.trim() && (
+                      <div
+                        style={{
+                          padding: '9px 11px',
+                          borderRadius: 'var(--radius-10)',
+                          background: 'var(--yellow-05, rgba(245, 158, 11, 0.08))',
+                          border: '1px solid var(--border-subtle)',
+                          font: 'var(--Label-regular)',
+                          color: 'var(--text-secondary)',
+                          lineHeight: '17px',
+                        }}
+                      >
+                        <strong style={{ color: 'var(--text-primary)' }}>Hosted / LAN notice:</strong>{' '}
+                        {oauth.details.gmail.redirectUriWarning}
+                      </div>
+                    )}
+
                     {(!isOAuthReady || showOAuthSetup) && (
                       <form
                         onSubmit={handleSaveOAuth}
                         autoComplete="off"
                         style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
                       >
-                        {oauthDetail?.redirectUri && (
+                        {effectiveRedirectUri && (
                           <div>
                             <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>
                               Authorized Redirect URI
@@ -847,7 +876,7 @@ export const ConnectModal: React.FC<Props> = ({
                               <input
                                 className="input input-compact"
                                 readOnly
-                                value={oauthDetail.redirectUri}
+                                value={effectiveRedirectUri}
                                 style={{ fontFamily: 'var(--font-family-code)', fontSize: 11 }}
                               />
                               <button type="button" className="btn btn-outline btn-sm" onClick={handleCopyUri}>
@@ -856,6 +885,21 @@ export const ConnectModal: React.FC<Props> = ({
                             </div>
                           </div>
                         )}
+
+                        <div>
+                          <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>
+                            Public HTTPS Origin (optional — for nginx / reverse proxy)
+                          </label>
+                          <input
+                            className="input input-compact"
+                            name="oauth_redirect_origin"
+                            autoComplete="off"
+                            spellCheck={false}
+                            placeholder="https://mail.yourdomain.com (leave empty for localhost or X-Forwarded headers)"
+                            value={oauthRedirectOrigin}
+                            onChange={(e) => setOauthRedirectOrigin(e.target.value)}
+                          />
+                        </div>
 
                         <div>
                           <label style={{ display: 'block', font: 'var(--Label-Emphasized)', color: 'var(--text-secondary)', marginBottom: 4 }}>

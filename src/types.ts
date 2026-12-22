@@ -37,7 +37,9 @@ export interface OAuthCapabilities {
       configured: boolean;
       source: 'database' | 'env' | 'none';
       clientIdPreview: string;
+      redirectOrigin?: string;
       redirectUri: string;
+      redirectUriWarning?: string;
     };
     outlook: {
       configured: boolean;
@@ -46,6 +48,7 @@ export interface OAuthCapabilities {
       cloudBaseUrl?: string;
       source: 'tiiny_cloud' | 'database' | 'env' | 'none';
       clientIdPreview: string;
+      redirectOrigin?: string;
       redirectUri: string;
     };
   };
@@ -361,7 +364,7 @@ export interface PersonProfileData {
   behaviorHint: {
     email: string;
     sentCount: number;
-    dominantLanguage: 'en' | 'zh' | null;
+    dominantLanguage: string | null;
     commonGreeting: string | null;
     typicalBrevity: 'brief' | 'detailed' | null;
   } | null;
