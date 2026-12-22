@@ -242,9 +242,12 @@ export const ThreadDetail: React.FC<Props> = ({
 
     const totalBodyChars = messages.reduce((acc, m) => acc + (m.bodyText || '').trim().length, 0);
     const hasOpenActionItems = (thread.aiActionItems || []).some((a) => !a.done);
-    const shouldAutoOpen = messages.length >= 2 || totalBodyChars >= 520 || hasOpenActionItems;
+    const hasExpandedDetails =
+      (thread.aiBrief || []).length > 0 || (thread.aiActionItems || []).length > 0;
+    const shouldAutoOpen =
+      hasExpandedDetails && (messages.length >= 2 || totalBodyChars >= 520 || hasOpenActionItems);
     setBriefOpen(shouldAutoOpen);
-  }, [thread?.id, thread?.aiActionItems, messages]);
+  }, [thread?.id, thread?.aiBrief, thread?.aiActionItems, messages]);
 
   // Close popovers & load open commitments for this thread
   useEffect(() => {
@@ -541,9 +544,11 @@ export const ThreadDetail: React.FC<Props> = ({
     .trim();
   const isTrivialSingleNote =
     messages.length === 1 && totalBodyChars > 0 && totalBodyChars < 200 && thread.aiActionItems.length === 0;
+  const hasExpandedSummaryDetails =
+    thread.aiBrief.length > 0 || thread.aiActionItems.length > 0 || upcomingDates.length > 0;
   const hasAiNote =
     !isTrivialSingleNote &&
-    Boolean(collapsedSummaryLine || thread.aiBrief.length > 0 || thread.aiActionItems.length > 0);
+    Boolean(collapsedSummaryLine || hasExpandedSummaryDetails);
 
   return (
     <div className="thread-reader-col">
@@ -1266,116 +1271,134 @@ export const ThreadDetail: React.FC<Props> = ({
                 background: 'var(--fill-bg)',
                 border: '1px solid var(--border-subtle)',
                 borderRadius: 'var(--radius-10)',
-                padding: briefOpen ? '10px 14px' : '7px 12px',
+                padding: hasExpandedSummaryDetails && briefOpen ? '10px 14px' : '8px 12px',
               }}
             >
-              <button
-                type="button"
-                onClick={() => setBriefOpen(!briefOpen)}
-                style={{
-                  width: '100%',
-                  background: 'transparent',
-                  border: 'none',
-                  padding: 0,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 10,
-                  color: 'var(--text-primary)',
-                  textAlign: 'left',
-                }}
-              >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0, flex: 1 }}>
-                  <AlignLeft size={13} style={{ color: 'var(--icon-secondary)', flexShrink: 0 }} />
-                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', flexShrink: 0 }}>
-                    Summary
-                  </span>
-                  {!briefOpen && collapsedSummaryLine && (
-                    <span
-                      style={{
-                        fontSize: 12.5,
-                        color: 'var(--text-tertiary)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                        minWidth: 0,
-                      }}
-                    >
-                      · {collapsedSummaryLine}
-                    </span>
-                  )}
-                </span>
-                {briefOpen ? (
-                  <ChevronUp size={14} style={{ color: 'var(--icon-arrow)', flexShrink: 0 }} />
-                ) : (
-                  <ChevronDown size={14} style={{ color: 'var(--icon-arrow)', flexShrink: 0 }} />
-                )}
-              </button>
-
-              {briefOpen && (
-                <div style={{ marginTop: 9, display: 'flex', flexDirection: 'column', gap: 9 }}>
-                  {thread.aiBrief.length > 0 && (
-                    <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                      {thread.aiBrief.map((bullet, i) => (
-                        <li key={i} style={{ font: 'var(--Body2)', color: 'var(--text-secondary)' }}>
-                          {renderInlineMarkdown(bullet)}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-
-                  {thread.aiActionItems.length > 0 && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 3 }}>
-                      <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>Action items</div>
-                      {thread.aiActionItems.map((item) => (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => toggleActionItem(item)}
+              {hasExpandedSummaryDetails ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setBriefOpen(!briefOpen)}
+                    style={{
+                      width: '100%',
+                      background: 'transparent',
+                      border: 'none',
+                      padding: 0,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      color: 'var(--text-primary)',
+                      textAlign: 'left',
+                    }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0, flex: 1 }}>
+                      <AlignLeft size={13} style={{ color: 'var(--icon-secondary)', flexShrink: 0 }} />
+                      <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', flexShrink: 0 }}>
+                        Summary
+                      </span>
+                      {!briefOpen && collapsedSummaryLine && (
+                        <span
                           style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 8,
-                            background: 'transparent',
-                            border: 'none',
-                            padding: '2px 0',
-                            cursor: 'pointer',
-                            textAlign: 'left',
-                            color: item.done ? 'var(--text-tertiary)' : 'var(--text-primary)',
-                            textDecoration: item.done ? 'line-through' : 'none',
-                            font: 'var(--Body2)',
+                            fontSize: 12.5,
+                            color: 'var(--text-tertiary)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            minWidth: 0,
                           }}
                         >
-                          {item.done ? (
-                            <CheckSquare size={14.5} style={{ color: 'var(--state-info)', flexShrink: 0 }} />
-                          ) : (
-                            <Square size={14.5} style={{ color: 'var(--icon-secondary)', flexShrink: 0 }} />
-                          )}
-                          <span>{item.text}</span>
-                          {item.dueDate && (
-                            <span
-                              className="tabular-nums"
-                              style={{ marginLeft: 'auto', fontSize: 11.5, color: 'var(--text-tertiary)' }}
-                            >
-                              {item.dueDate}
-                            </span>
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {upcomingDates.length > 0 && (
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, paddingTop: 2 }}>
-                      {upcomingDates.map((d, i) => (
-                        <span key={i} className="pill pill-neutral">
-                          <Calendar size={11} />
-                          {d.label}: {d.date}
+                          · {collapsedSummaryLine}
                         </span>
-                      ))}
+                      )}
+                    </span>
+                    {briefOpen ? (
+                      <ChevronUp size={14} style={{ color: 'var(--icon-arrow)', flexShrink: 0 }} />
+                    ) : (
+                      <ChevronDown size={14} style={{ color: 'var(--icon-arrow)', flexShrink: 0 }} />
+                    )}
+                  </button>
+
+                  {briefOpen && (
+                    <div style={{ marginTop: 9, display: 'flex', flexDirection: 'column', gap: 9 }}>
+                      {thread.aiBrief.length > 0 ? (
+                        <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          {thread.aiBrief.map((bullet, i) => (
+                            <li key={i} style={{ font: 'var(--Body2)', color: 'var(--text-secondary)' }}>
+                              {renderInlineMarkdown(bullet)}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : collapsedSummaryLine ? (
+                        <p style={{ margin: 0, font: 'var(--Body2)', color: 'var(--text-secondary)', lineHeight: '20px' }}>
+                          {renderInlineMarkdown(thread.aiSummary || collapsedSummaryLine)}
+                        </p>
+                      ) : null}
+
+                      {thread.aiActionItems.length > 0 && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 3 }}>
+                          <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>Action items</div>
+                          {thread.aiActionItems.map((item) => (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => toggleActionItem(item)}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 8,
+                                background: 'transparent',
+                                border: 'none',
+                                padding: '2px 0',
+                                cursor: 'pointer',
+                                textAlign: 'left',
+                                color: item.done ? 'var(--text-tertiary)' : 'var(--text-primary)',
+                                textDecoration: item.done ? 'line-through' : 'none',
+                                font: 'var(--Body2)',
+                              }}
+                            >
+                              {item.done ? (
+                                <CheckSquare size={14.5} style={{ color: 'var(--state-info)', flexShrink: 0 }} />
+                              ) : (
+                                <Square size={14.5} style={{ color: 'var(--icon-secondary)', flexShrink: 0 }} />
+                              )}
+                              <span>{item.text}</span>
+                              {item.dueDate && (
+                                <span
+                                  className="tabular-nums"
+                                  style={{ marginLeft: 'auto', fontSize: 11.5, color: 'var(--text-tertiary)' }}
+                                >
+                                  {item.dueDate}
+                                </span>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {upcomingDates.length > 0 && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, paddingTop: 2 }}>
+                          {upcomingDates.map((d, i) => (
+                            <span key={i} className="pill pill-neutral">
+                              <Calendar size={11} />
+                              {d.label}: {d.date}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
+                </>
+              ) : (
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+                  <AlignLeft size={13} style={{ color: 'var(--icon-secondary)', flexShrink: 0, marginTop: 3 }} />
+                  <div style={{ font: 'var(--Body2)', color: 'var(--text-secondary)', lineHeight: '19px', minWidth: 0 }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', marginRight: 6 }}>
+                      Summary
+                    </span>
+                    {renderInlineMarkdown(thread.aiSummary || collapsedSummaryLine)}
+                  </div>
                 </div>
               )}
             </div>
@@ -1670,8 +1693,10 @@ export const ThreadDetail: React.FC<Props> = ({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {messages.length > 1 && (() => {
               const latestId = messages[messages.length - 1]?.id;
-              const allExpanded = messages.every((m) => expandedMessageIds.has(m.id));
-              const collapsedCount = messages.filter((m) => !expandedMessageIds.has(m.id)).length;
+              const isMsgExpanded = (id: string) =>
+                expandedMessageIds.has(id) || (expandedMessageIds.size === 0 && id === latestId);
+              const allExpanded = messages.every((m) => isMsgExpanded(m.id));
+              const collapsedCount = messages.filter((m) => !isMsgExpanded(m.id)).length;
               return (
                 <div
                   style={{
