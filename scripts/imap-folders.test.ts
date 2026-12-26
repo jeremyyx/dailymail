@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { ImapFlow } from 'imapflow';
 
-test('Custom IMAP folder sync', async (t) => {
+test('IMAP folder sync', async (t) => {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'dailymail-imap-'));
   process.env.DATA_DIR = dataDir;
   process.env.DB_PATH = path.join(dataDir, 'test.db');
@@ -48,10 +48,12 @@ test('Custom IMAP folder sync', async (t) => {
     this.mailbox = { path, delimiter: '/', flags: folder.flags, uidValidity: folder.uidValidity, uidNext: 2, exists: folder.subject ? 1 : 0 };
     return { path, release() {} };
   });
+  let hasReply = false;
   const sequenceFetches: string[] = [];
   let unavailable = 'Unavailable';
   t.mock.method(ImapFlow.prototype, 'search', async function (this: ImapFlow, query: { draft?: boolean; deleted?: boolean }) {
     assert.ok(this.mailbox);
+    if (hasReply && this.mailbox.path === 'INBOX') return [1, 2];
     if (this.mailbox.path === unavailable) return false;
     if (this.mailbox.path === 'Old mail') return [];
     if (this.mailbox.path === 'Draft copy' && query.draft === false) return [];
@@ -62,17 +64,18 @@ test('Custom IMAP folder sync', async (t) => {
     if (typeof uids === 'string') {
       assert.ok(this.mailbox);
       sequenceFetches.push(this.mailbox.path);
-    } else {
-      assert.deepEqual(uids, [1]);
+      return;
     }
     const folder = this.mailbox && mailboxes.find((mailbox) => this.mailbox && mailbox.path === this.mailbox.path);
     assert.ok(folder);
-    yield {
-      uid: 1,
-      size: 100,
-      flags: new Set(messageFlags.get(folder.path)),
-      source: Buffer.from(`From: sender@example.com\r\nTo: test@example.com\r\nSubject: ${folder.subject}\r\n\r\nBody`),
-    };
+    for (const uid of uids) {
+      yield {
+        uid,
+        size: 100,
+        flags: new Set(uid === 2 ? ['\\Flagged'] : messageFlags.get(folder.path)),
+        source: Buffer.from(`From: sender@example.com\r\nTo: test@example.com\r\nSubject: ${folder.subject}\r\n\r\nBody`),
+      };
+    }
   });
   t.mock.method(ImapFlow.prototype, 'messageFlagsAdd', async function (this: ImapFlow, uids: number[], flags: string[]) {
     assert.deepEqual(uids, [1]);
@@ -112,8 +115,11 @@ test('Custom IMAP folder sync', async (t) => {
     assert.equal((await syncMailAccount('custom')).syncedCount, 0);
     assert.deepEqual({ ...readFlags() }, { is_unread: 1, is_starred: 1 });
     unavailable = 'Rules/Reports';
+    messageFlags.set('Rules/Billing', ['\\Seen']);
     assert.equal((await syncMailAccount('custom')).syncedCount, 0);
     assert.deepEqual({ ...readFlags() }, { is_unread: 1, is_starred: 1 });
+    const invoice = db.prepare("SELECT is_unread FROM threads WHERE subject = 'Invoice'").get();
+    assert.equal(invoice?.is_unread, 0);
     unavailable = 'Unavailable';
     messageFlags.set('Rules/Reports', ['\\Seen']);
     assert.equal((await syncMailAccount('custom')).syncedCount, 0);
@@ -152,5 +158,24 @@ test('Custom IMAP folder sync', async (t) => {
     assert.equal((await syncMailAccount('custom')).syncedCount, 1);
     assert.deepEqual(sequenceFetches, []);
     assert.ok(db.prepare("SELECT 1 FROM messages WHERE subject = 'New folder'").get());
+  });
+
+  await t.test('a new reply stays unread and starred on a preset IMAP account', async () => {
+    db.prepare(`
+      INSERT INTO accounts (id, name, email, provider, auth_type, encrypted_secret, created_at, imap_host, imap_port, two_way_sync)
+      VALUES ('preset', 'Preset', 'preset@example.com', 'fastmail', 'password', ?, ?, 'imap.example.com', 993, 1)
+    `).run(encryptSecret({ password: randomUUID() }), new Date().toISOString());
+    opened.length = 0;
+    mailboxes[0].subject = 'Conversation';
+    messageFlags.set('INBOX', ['\\Seen']);
+    assert.equal((await syncMailAccount('preset')).syncedCount, 2);
+    assert.deepEqual(opened, ['INBOX', 'Sent']);
+    hasReply = true;
+    assert.equal((await syncMailAccount('preset')).syncedCount, 1);
+    const row = db.prepare(`
+      SELECT message_count, is_unread, is_starred FROM threads
+      WHERE account_id = 'preset' AND subject = 'Conversation'
+    `).get();
+    assert.deepEqual({ ...row }, { message_count: 2, is_unread: 1, is_starred: 1 });
   });
 });
