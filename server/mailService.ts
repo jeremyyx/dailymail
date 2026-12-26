@@ -1856,6 +1856,17 @@ async function syncImapMessages(
     }, INACTIVITY_MS);
   };
 
+  // A conversation can span INBOX and several routed folders with independent UIDs.
+  let flagsComplete = true;
+  const cachedThreads = new Set<string>();
+  const threadFlags = new Map<string, { unread: boolean; starred: boolean }>();
+  const collectFlags = (threadId: string, flags?: Set<string>) => {
+    const state = threadFlags.get(threadId) ?? { unread: false, starred: false };
+    if (!flags?.has('\\Seen')) state.unread = true;
+    if (flags?.has('\\Flagged')) state.starred = true;
+    threadFlags.set(threadId, state);
+  };
+
   const persistParsedImapMessage = async (params: {
     uid: number;
     folder: 'inbox' | 'sent';
@@ -2193,6 +2204,7 @@ async function syncImapMessages(
 
     if (!isSentFolder) {
       newThreadIds.add(threadId);
+      if (account.provider === 'custom' && account.two_way_sync === 1) collectFlags(threadId, params.flags);
     }
     syncedCount++;
   };
@@ -2259,10 +2271,13 @@ async function syncImapMessages(
     };
     let targetUids: number[] = [];
     try {
-      const searchResult = await imap.search({ since: sinceDate }, { uid: true });
+      const query = mailbox ? { since: sinceDate, deleted: false, draft: false } : { since: sinceDate };
+      const searchResult = await imap.search(query, { uid: true });
+      if (mailbox && searchResult === false) throw new Error('IMAP folder search failed.');
       const allUids = Array.isArray(searchResult) ? searchResult : [];
       targetUids = allUids.slice(-folderLimit);
     } catch (searchErr) {
+      if (mailbox) throw searchErr;
       console.warn(
         `[IMAP sync] SEARCH SINCE fallback (${account.imap_host} ${mailboxPath}):`,
         searchErr instanceof Error ? searchErr.message : searchErr
@@ -2270,10 +2285,10 @@ async function syncImapMessages(
     }
     resetInactivity();
 
-    // Fallback to newest sequence numbers if SEARCH SINCE failed or returned nothing on non-empty mailbox
+    // A sequence fallback in a custom folder would bypass the date, draft and deletion filters.
     const mailboxExists =
       imap.mailbox && typeof imap.mailbox === 'object' ? Number(imap.mailbox.exists || 0) : 0;
-    if (targetUids.length === 0 && mailboxExists > 0) {
+    if (!mailbox && targetUids.length === 0 && mailboxExists > 0) {
       const startSeq = Math.max(1, mailboxExists - folderLimit + 1);
       for await (const meta of imap.fetch(`${startSeq}:*`, { uid: true })) {
         if (meta.uid) targetUids.push(meta.uid);
@@ -2281,23 +2296,23 @@ async function syncImapMessages(
       resetInactivity();
     }
 
-    const existingUids = new Set<number>();
+    const existingUids = new Map<number, string>();
     if (folder === 'sent') {
       const prefix = `imap-sent-${account.id}-`;
       const rows = db
-        .prepare('SELECT id FROM messages WHERE account_id = ? AND id LIKE ?')
-        .all(account.id, `${prefix}%`) as unknown as Array<{ id: string }>;
+        .prepare('SELECT id, thread_id FROM messages WHERE account_id = ? AND id LIKE ?')
+        .all(account.id, `${prefix}%`) as unknown as Array<{ id: string; thread_id: string }>;
       for (const r of rows) {
         const parsedUid = Number(r.id.slice(prefix.length));
-        if (Number.isFinite(parsedUid)) existingUids.add(parsedUid);
+        if (Number.isFinite(parsedUid)) existingUids.set(parsedUid, r.thread_id);
       }
     } else {
       const rows = db
-        .prepare(`SELECT COALESCE(imap_mailbox_uid, external_uid) AS uid FROM messages
+        .prepare(`SELECT COALESCE(imap_mailbox_uid, external_uid) AS uid, thread_id FROM messages
           WHERE account_id = ? AND imap_mailbox IS ? AND imap_uid_validity IS ?
             AND COALESCE(imap_mailbox_uid, external_uid) IS NOT NULL`)
-        .all(account.id, mailbox, uidValidity) as unknown as Array<{ uid: number }>;
-      for (const row of rows) existingUids.add(row.uid);
+        .all(account.id, mailbox, uidValidity) as unknown as Array<{ uid: number; thread_id: string }>;
+      for (const row of rows) existingUids.set(row.uid, row.thread_id);
     }
 
     // Sort newest-first so the user immediately receives their latest emails
@@ -2305,60 +2320,26 @@ async function syncImapMessages(
       .filter((u) => !existingUids.has(u))
       .sort((a, b) => b - a);
 
-    // Two-way IMAP reconciliation: refresh read/star/inbox state for existing UIDs inside the synced window
-    if (folder === 'inbox' && !mailbox && account.two_way_sync === 1 && targetUids.length > 0) {
+    if (folder === 'inbox' && account.two_way_sync === 1 && targetUids.length > 0) {
       try {
-        const targetUidSet = new Set(targetUids);
-        const minTargetUid = Math.min(...targetUids);
-        const existingInWindow = targetUids.filter((u) => existingUids.has(u));
-        const threadFlagState = new Map<string, { anyUnread: boolean; anyStarred: boolean }>();
-
-          let reconciledCount = 0;
-          if (existingInWindow.length > 0) {
-            const uidToThread = new Map<number, string>();
-            const msgRows = db
-              .prepare(
-                'SELECT external_uid, thread_id FROM messages WHERE account_id = ? AND external_uid IS NOT NULL AND external_uid >= ?'
-              )
-              .all(account.id, minTargetUid) as unknown as Array<{ external_uid: number; thread_id: string }>;
-            for (const mr of msgRows) {
-              uidToThread.set(mr.external_uid, mr.thread_id);
-            }
-
-            for await (const meta of imap.fetch(existingInWindow, { uid: true, flags: true }, { uid: true })) {
-              const tid = uidToThread.get(meta.uid);
-              if (!tid) continue;
-              const prev = threadFlagState.get(tid) || { anyUnread: false, anyStarred: false };
-              if (!(meta.flags && meta.flags.has('\\Seen'))) prev.anyUnread = true;
-              if (meta.flags && meta.flags.has('\\Flagged')) prev.anyStarred = true;
-              threadFlagState.set(tid, prev);
-            }
-            resetInactivity();
-
-            for (const [tid, st] of threadFlagState.entries()) {
-              const cur = db
-                .prepare('SELECT is_unread, is_starred, is_archived, is_trashed FROM threads WHERE id = ?')
-                .get(tid) as
-                | { is_unread: number; is_starred: number; is_archived: number; is_trashed: number }
-                | undefined;
-              if (!cur) continue;
-              const nextUnread = st.anyUnread ? 1 : 0;
-              const nextStarred = st.anyStarred ? 1 : 0;
-              // Presence in remote INBOX means the thread is active in Inbox (not archived/trashed).
-              if (
-                cur.is_unread !== nextUnread ||
-                cur.is_starred !== nextStarred ||
-                cur.is_archived !== 0 ||
-                cur.is_trashed !== 0
-              ) {
-                db.prepare(
-                  'UPDATE threads SET is_unread = ?, is_starred = ?, is_archived = 0, is_trashed = 0 WHERE id = ?'
-                ).run(nextUnread, nextStarred, tid);
-                reconciledCount++;
-              }
-            }
+        const existingInWindow = targetUids.filter((uid) => existingUids.has(uid));
+        if (existingInWindow.length) {
+          const pending = new Set(existingInWindow);
+          for await (const meta of imap.fetch(existingInWindow, { uid: true, flags: true }, { uid: true })) {
+            const threadId = existingUids.get(meta.uid);
+            if (!threadId || !meta.flags) continue;
+            pending.delete(meta.uid);
+            cachedThreads.add(threadId);
+            collectFlags(threadId, meta.flags);
           }
+          if (pending.size) flagsComplete = false;
+          resetInactivity();
+        }
 
+        if (!mailbox) {
+          const targetUidSet = new Set(targetUids);
+          const minTargetUid = Math.min(...targetUids);
+          let reconciledCount = 0;
           // Threads whose inbox messages are all strictly inside the active UID window (> minTargetUid)
           // yet none of their UIDs remain in remote INBOX were archived/removed directly on the server.
           // A custom-folder copy can keep a thread active after its INBOX copy disappears.
@@ -2404,7 +2385,9 @@ async function syncImapMessages(
           if (reconciledCount > 0) {
             db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(account.id);
           }
+        }
       } catch (reconcileErr) {
+        flagsComplete = false;
         console.warn(
           `[IMAP sync] Two-way flag reconciliation skipped (${account.imap_host}):`,
           reconcileErr instanceof Error ? reconcileErr.message : reconcileErr
@@ -2717,33 +2700,60 @@ async function syncImapMessages(
         mailboxes = await activeImap.list();
         resetInactivity();
       } catch (err) {
+        if (account.provider === 'custom') flagsComplete = false;
         console.warn('[IMAP sync] Unable to list mailboxes:', err instanceof Error ? err.message : err);
       }
+    } else if (account.provider === 'custom') {
+      flagsComplete = false;
     }
 
     const sentPath = findImapSpecialMailboxPath(mailboxes, 'sent');
-    const additionalFolders: Array<{ path: string; kind: 'inbox' | 'sent' }> = [];
     if (account.provider === 'custom') {
       const archivePath = findImapSpecialMailboxPath(mailboxes, 'archive');
       const trashPath = findImapSpecialMailboxPath(mailboxes, 'trash');
+      const excludedPaths = new Set([sentPath, archivePath, trashPath]);
       for (const mailbox of mailboxes) {
-        if (mailbox.path.toUpperCase() === 'INBOX' || mailbox.path === sentPath ||
-          mailbox.path === archivePath || mailbox.path === trashPath) continue;
+        if (mailbox.path.toUpperCase() === 'INBOX' || excludedPaths.has(mailbox.path)) continue;
         if (mailbox.specialUse || [...mailbox.flags].some((flag) => excludedImapMailboxFlags.has(flag.toLowerCase()))) continue;
-        additionalFolders.push({ path: mailbox.path, kind: 'inbox' });
+        if (!canSyncAnotherFolder()) {
+          flagsComplete = false;
+          break;
+        }
+        try {
+          await syncFolderPass(mailbox.path, 'inbox', limit, sinceDate);
+        } catch (err) {
+          flagsComplete = false;
+          console.warn(
+            `[IMAP sync] Folder sync skipped (${account.imap_host} ${mailbox.path}):`,
+            err instanceof Error ? err.message : err
+          );
+        }
       }
     }
 
-    // Import incoming copies first so the Sent pass can suppress duplicates.
-    if (sentPath && sentPath.toUpperCase() !== 'INBOX') additionalFolders.push({ path: sentPath, kind: 'sent' });
+    // A partial scan cannot establish that every copy is read or unstarred.
+    if (flagsComplete && cachedThreads.size) {
+      const updateFlags = db.prepare(`
+        UPDATE threads SET is_unread = ?, is_starred = ?, is_archived = 0, is_trashed = 0
+        WHERE id = ? AND (is_unread != ? OR is_starred != ? OR is_archived != 0 OR is_trashed != 0)
+      `);
+      let changed = false;
+      for (const [threadId, state] of threadFlags) {
+        if (!cachedThreads.has(threadId)) continue;
+        const unread = Number(state.unread);
+        const starred = Number(state.starred);
+        if (updateFlags.run(unread, starred, threadId, unread, starred).changes) changed = true;
+      }
+      if (changed) db.prepare("DELETE FROM briefings WHERE account_id IN (?, 'all')").run(account.id);
+    }
 
-    for (const folder of additionalFolders) {
-      if (!canSyncAnotherFolder()) break;
+    // Import incoming copies first so the Sent pass can suppress duplicates.
+    if (sentPath && sentPath.toUpperCase() !== 'INBOX' && canSyncAnotherFolder()) {
       try {
-        await syncFolderPass(folder.path, folder.kind, folder.kind === 'sent' ? Math.min(limit, 50) : limit, sinceDate);
+        await syncFolderPass(sentPath, 'sent', Math.min(limit, 50), sinceDate);
       } catch (err) {
         console.warn(
-          `[IMAP sync] Folder sync skipped (${account.imap_host} ${folder.path}):`,
+          `[IMAP sync] Sent folder sync skipped (${account.imap_host}):`,
           err instanceof Error ? err.message : err
         );
       }

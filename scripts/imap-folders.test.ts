@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { ImapFlow } from 'imapflow';
 
-test('Custom IMAP sync imports routed mail and keeps UIDs scoped to its source folder', async (t) => {
+test('Custom IMAP folder sync', async (t) => {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'dailymail-imap-'));
   process.env.DATA_DIR = dataDir;
   process.env.DB_PATH = path.join(dataDir, 'test.db');
@@ -33,6 +33,7 @@ test('Custom IMAP sync imports routed mail and keeps UIDs scoped to its source f
     { path: 'Trash', name: 'Trash', flags: new Set<string>(), subject: 'Trashed mail', uidValidity: 1n },
     { path: 'Sent', name: 'Sent', flags: new Set<string>(), specialUse: '\\Sent', subject: 'Sent mail', uidValidity: 1n },
   ];
+  const messageFlags = new Map<string, string[]>();
   const opened: string[] = [];
   const writes: string[] = [];
   const moves: string[] = [];
@@ -47,17 +48,29 @@ test('Custom IMAP sync imports routed mail and keeps UIDs scoped to its source f
     this.mailbox = { path, delimiter: '/', flags: folder.flags, uidValidity: folder.uidValidity, uidNext: 2, exists: folder.subject ? 1 : 0 };
     return { path, release() {} };
   });
-  t.mock.method(ImapFlow.prototype, 'search', async function (this: ImapFlow) {
+  const sequenceFetches: string[] = [];
+  let unavailable = 'Unavailable';
+  t.mock.method(ImapFlow.prototype, 'search', async function (this: ImapFlow, query: { draft?: boolean; deleted?: boolean }) {
+    assert.ok(this.mailbox);
+    if (this.mailbox.path === unavailable) return false;
+    if (this.mailbox.path === 'Old mail') return [];
+    if (this.mailbox.path === 'Draft copy' && query.draft === false) return [];
+    if (this.mailbox.path === 'Deleted copy' && query.deleted === false) return [];
     return this.mailbox && this.mailbox.exists ? [1] : [];
   });
-  t.mock.method(ImapFlow.prototype, 'fetch', async function* (this: ImapFlow, uids: number[]) {
-    assert.deepEqual(uids, [1]);
+  t.mock.method(ImapFlow.prototype, 'fetch', async function* (this: ImapFlow, uids: number[] | string) {
+    if (typeof uids === 'string') {
+      assert.ok(this.mailbox);
+      sequenceFetches.push(this.mailbox.path);
+    } else {
+      assert.deepEqual(uids, [1]);
+    }
     const folder = this.mailbox && mailboxes.find((mailbox) => this.mailbox && mailbox.path === this.mailbox.path);
     assert.ok(folder);
     yield {
       uid: 1,
       size: 100,
-      flags: new Set<string>(),
+      flags: new Set(messageFlags.get(folder.path)),
       source: Buffer.from(`From: sender@example.com\r\nTo: test@example.com\r\nSubject: ${folder.subject}\r\n\r\nBody`),
     };
   });
@@ -77,36 +90,67 @@ test('Custom IMAP sync imports routed mail and keeps UIDs scoped to its source f
     return true;
   });
 
-  assert.equal((await syncMailAccount('custom')).syncedCount, 3);
-  assert.deepEqual(opened, ['INBOX', 'Rules/Reports', 'Rules/Billing', 'Sent']);
-  assert.deepEqual(db.prepare('SELECT subject FROM messages ORDER BY subject').all().map((row) => row.subject), [
-    'Invoice', 'Report', 'Sent mail',
-  ]);
-  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM messages WHERE external_uid IS NOT NULL').get()?.count, 0);
-  assert.equal((await syncMailAccount('custom')).syncedCount, 0);
+  await t.test('imports routed mail with an empty INBOX and skips duplicates on repeat sync', async () => {
+    assert.equal((await syncMailAccount('custom')).syncedCount, 3);
+    assert.deepEqual(opened, ['INBOX', 'Rules/Reports', 'Rules/Billing', 'Sent']);
+    assert.deepEqual(db.prepare('SELECT subject FROM messages ORDER BY subject').all().map((row) => row.subject), [
+      'Invoice', 'Report', 'Sent mail',
+    ]);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM messages WHERE external_uid IS NOT NULL').get()?.count, 0);
+    assert.equal((await syncMailAccount('custom')).syncedCount, 0);
+  });
 
   mailboxes[0].subject = 'Report';
   assert.equal((await syncMailAccount('custom')).syncedCount, 1);
   const thread = db.prepare("SELECT id FROM threads WHERE subject = 'Report'").get();
   assert.ok(thread && typeof thread.id === 'string');
-  await syncThreadFlagToServerIfEnabled('custom', thread.id, { read: true });
-  assert.deepEqual(writes.sort(), ['INBOX', 'Rules/Reports']);
 
-  await syncThreadFlagToServerIfEnabled('custom', thread.id, { archived: true });
-  assert.deepEqual(moves.sort(), ['INBOX -> Archive', 'Rules/Reports -> Archive']);
+  await t.test('combines flags across folders and preserves them on incomplete scans', async () => {
+    const readFlags = () => db.prepare('SELECT is_unread, is_starred FROM threads WHERE id = ?').get(thread.id);
+    messageFlags.set('INBOX', ['\\Seen']);
+    messageFlags.set('Rules/Reports', ['\\Flagged']);
+    assert.equal((await syncMailAccount('custom')).syncedCount, 0);
+    assert.deepEqual({ ...readFlags() }, { is_unread: 1, is_starred: 1 });
+    unavailable = 'Rules/Reports';
+    assert.equal((await syncMailAccount('custom')).syncedCount, 0);
+    assert.deepEqual({ ...readFlags() }, { is_unread: 1, is_starred: 1 });
+    unavailable = 'Unavailable';
+    messageFlags.set('Rules/Reports', ['\\Seen']);
+    assert.equal((await syncMailAccount('custom')).syncedCount, 0);
+    assert.deepEqual({ ...readFlags() }, { is_unread: 0, is_starred: 0 });
+  });
 
-  moves.length = 0;
-  await syncThreadFlagToServerIfEnabled('custom', thread.id, { trashed: true });
-  assert.deepEqual(moves.sort(), ['INBOX -> Trash', 'Rules/Reports -> Trash']);
+  await t.test('targets the right mailbox for read, archive and trash with overlapping UIDs', async () => {
+    await syncThreadFlagToServerIfEnabled('custom', thread.id, { read: true });
+    assert.deepEqual(writes.sort(), ['INBOX', 'Rules/Reports']);
 
-  writes.length = 0;
-  moves.length = 0;
-  mailboxes[1].uidValidity = 11n;
-  mailboxes[1].subject = 'Replacement report';
-  await syncThreadFlagToServerIfEnabled('custom', thread.id, { read: true });
-  assert.deepEqual(writes, ['INBOX']);
-  await syncThreadFlagToServerIfEnabled('custom', thread.id, { trashed: true });
-  assert.deepEqual(moves, ['INBOX -> Trash']);
-  assert.equal((await syncMailAccount('custom')).syncedCount, 1);
-  assert.equal((await syncMailAccount('custom')).syncedCount, 0);
+    await syncThreadFlagToServerIfEnabled('custom', thread.id, { archived: true });
+    assert.deepEqual(moves.sort(), ['INBOX -> Archive', 'Rules/Reports -> Archive']);
+
+    moves.length = 0;
+    await syncThreadFlagToServerIfEnabled('custom', thread.id, { trashed: true });
+    assert.deepEqual(moves.sort(), ['INBOX -> Trash', 'Rules/Reports -> Trash']);
+  });
+
+  await t.test('skips stale writes and imports a reused UID after UIDVALIDITY changes', async () => {
+    writes.length = 0;
+    moves.length = 0;
+    mailboxes[1].uidValidity = 11n;
+    mailboxes[1].subject = 'Replacement report';
+    await syncThreadFlagToServerIfEnabled('custom', thread.id, { read: true });
+    assert.deepEqual(writes, ['INBOX']);
+    await syncThreadFlagToServerIfEnabled('custom', thread.id, { trashed: true });
+    assert.deepEqual(moves, ['INBOX -> Trash']);
+    assert.equal((await syncMailAccount('custom')).syncedCount, 1);
+    assert.equal((await syncMailAccount('custom')).syncedCount, 0);
+  });
+
+  await t.test('respects search filters and continues after a failed folder', async () => {
+    for (const name of ['Unavailable', 'Old mail', 'Draft copy', 'Deleted copy', 'New folder']) {
+      mailboxes.push({ path: name, name, flags: new Set<string>(), subject: name, uidValidity: 1n });
+    }
+    assert.equal((await syncMailAccount('custom')).syncedCount, 1);
+    assert.deepEqual(sequenceFetches, []);
+    assert.ok(db.prepare("SELECT 1 FROM messages WHERE subject = 'New folder'").get());
+  });
 });
