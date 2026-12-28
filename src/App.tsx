@@ -681,6 +681,7 @@ export function App() {
     loadCommitments,
     loadScheduled,
     loadRules,
+    loadLabels,
     refreshAuxCounts,
     pushToast,
   });
@@ -697,6 +698,7 @@ export function App() {
     loadCommitments,
     loadScheduled,
     loadRules,
+    loadLabels,
     refreshAuxCounts,
     pushToast,
   };
@@ -928,6 +930,7 @@ export function App() {
           void q.loadBriefing(activeAccountId, false, { silent: true });
           void q.loadCommitments(activeAccountId);
           void q.loadRules();
+          void q.loadLabels(activeAccountId);
           const openedId = latestQueryRef.current.selectedThreadId;
           if (openedId) {
             void api
@@ -985,6 +988,7 @@ export function App() {
           } else {
             void q.loadBriefing(accountId, true);
             void q.loadRules();
+            void q.loadLabels(accountId);
             if (q.selectedThreadId) {
               const r = await api.getThread(q.selectedThreadId);
               setSelectedThread(r.thread);
@@ -2011,6 +2015,7 @@ export function App() {
           if (activeLabelId === id) setActiveLabelId(null);
           invalidateCaches();
           await loadLabels(activeAccountId);
+          void loadRules();
           if (activeAccountId) void loadThreads(activeAccountId, currentViewParam, searchQuery, { silent: true });
           pushToast('Label deleted');
         }}
@@ -2316,7 +2321,9 @@ export function App() {
         {activeNav === 'rules' && (
           <RulesView
             rules={rules}
+            labels={labels}
             onRefreshRules={loadRules}
+            onRefreshLabels={() => void loadLabels(activeAccountId)}
             onApplyRules={() => handleRunOrganize(true)}
             organizing={Boolean(organizeStatus?.running)}
             onToast={pushToast}

@@ -429,6 +429,9 @@ function toolListImChannels(): { summary: string; data: unknown } {
 
 function toolListRules(): { summary: string; data: unknown } {
   const rows = db.prepare('SELECT * FROM rules ORDER BY created_at DESC LIMIT 30').all() as unknown as RuleRow[];
+  const labelNames = new Map(
+    (db.prepare('SELECT id, name FROM labels').all() as Array<{ id: string; name: string }>).map((l) => [l.id, l.name])
+  );
   return {
     summary: `${rows.length} rules`,
     data: {
@@ -436,6 +439,9 @@ function toolListRules(): { summary: string; data: unknown } {
         id: r.id,
         name: r.name,
         actionType: r.action_type,
+        targetLabelId: r.target_label_id || null,
+        targetLabelName: r.target_label_id ? labelNames.get(r.target_label_id) || null : null,
+        targetLabelMissing: r.action_type === 'label' && (!r.target_label_id || !labelNames.has(r.target_label_id)),
         instruction: r.instruction,
         enabled: Boolean(r.enabled),
       })),
@@ -542,7 +548,7 @@ async function toolSendImBrief(
 }
 
 function toolCreateRule(args: Record<string, unknown>, ctx: ToolContext): { summary: string; data: unknown } {
-  const actionType = ['notify', 'categorize', 'archive', 'star', 'highlight', 'extract'].includes(
+  const actionType = ['notify', 'categorize', 'archive', 'star', 'highlight', 'extract', 'label'].includes(
     String(args.actionType || '')
   )
     ? String(args.actionType)
@@ -552,10 +558,39 @@ function toolCreateRule(args: Record<string, unknown>, ctx: ToolContext): { summ
   const matchedChannel =
     actionType === 'notify' ? resolveNotificationChannel({ channelId, provider }) : null;
 
+  let matchedLabel: { id: string; name: string } | null = null;
+  if (actionType === 'label') {
+    const reqLabelId = typeof args.targetLabelId === 'string' ? args.targetLabelId.trim() : '';
+    const reqLabelName = typeof args.labelName === 'string' ? args.labelName.trim() : '';
+    if (reqLabelId) {
+      matchedLabel =
+        (db.prepare('SELECT id, name FROM labels WHERE id = ?').get(reqLabelId) as
+          | { id: string; name: string }
+          | undefined) || null;
+    } else if (reqLabelName) {
+      matchedLabel =
+        (db.prepare('SELECT id, name FROM labels WHERE lower(name) = lower(?)').get(reqLabelName) as
+          | { id: string; name: string }
+          | undefined) || null;
+    }
+    if (!matchedLabel) {
+      return {
+        summary: 'Target label not found',
+        data: { ok: false, error: 'Select an existing Daily Mail label before creating an Apply label rule.' },
+      };
+    }
+  }
+
   const pName = matchedChannel ? matchedChannel.name : getProviderDisplayName(provider, ctx.isZh);
   const name =
     String(args.name || '').trim().slice(0, 80) ||
-    (ctx.isZh ? `自定义规则 → ${pName}` : `Custom rule → ${pName}`);
+    (matchedLabel
+      ? ctx.isZh
+        ? `自动打标 → ${matchedLabel.name}`
+        : `Apply label → ${matchedLabel.name}`
+      : ctx.isZh
+        ? `自定义规则 → ${pName}`
+        : `Custom rule → ${pName}`);
   const instruction = String(args.instruction || ctx.question).trim().slice(0, 400);
   const targetCategory =
     actionType === 'categorize' && ['priority', 'fyi', 'digest'].includes(String(args.targetCategory || ''))
@@ -565,9 +600,18 @@ function toolCreateRule(args: Record<string, unknown>, ctx: ToolContext): { summ
   const id = `rule-${crypto.randomUUID().slice(0, 10)}`;
   const now = new Date().toISOString();
   db.prepare(
-    `INSERT INTO rules (id, name, instruction, action_type, target_category, notify_channel_id, enabled, is_preset, matched_count, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, ?)`
-  ).run(id, name, instruction, actionType, targetCategory, matchedChannel ? matchedChannel.id : null, now);
+    `INSERT INTO rules (id, name, instruction, action_type, target_category, notify_channel_id, target_label_id, enabled, is_preset, matched_count, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?)`
+  ).run(
+    id,
+    name,
+    instruction,
+    actionType,
+    targetCategory,
+    matchedChannel ? matchedChannel.id : null,
+    matchedLabel ? matchedLabel.id : null,
+    now
+  );
 
   const missingChannel = actionType === 'notify' && !matchedChannel;
   ctx.lastAction = {

@@ -307,11 +307,15 @@ export interface AiRule {
   id: string;
   name: string;
   instruction: string;
-  actionType: 'categorize' | 'archive' | 'star' | 'highlight' | 'extract' | 'notify';
+  actionType: 'categorize' | 'archive' | 'star' | 'highlight' | 'extract' | 'notify' | 'label';
   targetCategory: string | null;
   notifyChannelId?: string | null;
   notifyChannelName?: string | null;
   notifyProvider?: NotificationProvider | null;
+  targetLabelId?: string | null;
+  targetLabelName?: string | null;
+  targetLabelColor?: string | null;
+  targetLabelMissing?: boolean;
   enabled: boolean;
   isPreset: boolean;
   matchedCount: number;

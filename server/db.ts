@@ -419,6 +419,7 @@ ensureColumn('expenses', 'tax_amount', 'REAL NOT NULL DEFAULT 0');
 ensureColumn('expenses', 'tax_rate', 'TEXT');
 ensureColumn('attachments', 'red_flags_json', 'TEXT');
 ensureColumn('rules', 'notify_channel_id', 'TEXT');
+ensureColumn('rules', 'target_label_id', 'TEXT');
 
 export interface AccountRow {
   id: string;
@@ -582,6 +583,7 @@ export interface RuleRow {
   action_type: string;
   target_category: string | null;
   notify_channel_id?: string | null;
+  target_label_id?: string | null;
   enabled: number;
   is_preset: number;
   matched_count: number;
@@ -1074,6 +1076,24 @@ export function serializeRule(row: RuleRow) {
       notifyProvider = ch.provider;
     }
   }
+  let targetLabelName: string | null = null;
+  let targetLabelColor: string | null = null;
+  let targetLabelMissing = false;
+  if (row.action_type === 'label') {
+    if (row.target_label_id) {
+      const lbl = db
+        .prepare('SELECT name, color FROM labels WHERE id = ?')
+        .get(row.target_label_id) as { name: string; color: string } | undefined;
+      if (lbl) {
+        targetLabelName = lbl.name;
+        targetLabelColor = lbl.color;
+      } else {
+        targetLabelMissing = true;
+      }
+    } else {
+      targetLabelMissing = true;
+    }
+  }
   return {
     id: row.id,
     name: row.name,
@@ -1083,6 +1103,10 @@ export function serializeRule(row: RuleRow) {
     notifyChannelId: row.notify_channel_id || null,
     notifyChannelName,
     notifyProvider,
+    targetLabelId: row.target_label_id || null,
+    targetLabelName,
+    targetLabelColor,
+    targetLabelMissing,
     enabled: Boolean(row.enabled),
     isPreset: Boolean(row.is_preset),
     matchedCount: row.matched_count,

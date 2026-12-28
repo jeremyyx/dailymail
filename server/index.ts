@@ -2214,24 +2214,46 @@ app.get('/api/rules', (_req, res) => {
   res.json({ rules: rows.map(serializeRule) });
 });
 
+const VALID_RULE_ACTIONS = new Set(['categorize', 'archive', 'star', 'highlight', 'extract', 'notify', 'label']);
+
 app.post('/api/rules', (req, res) => {
-  const { name, instruction, actionType, targetCategory, notifyChannelId } = req.body || {};
+  const { name, instruction, actionType, targetCategory, notifyChannelId, targetLabelId } = req.body || {};
   if (!name?.trim() || !instruction?.trim()) {
     res.status(400).json({ error: 'Rule name and instruction are required.' });
     return;
   }
+  const normalizedAction = String(actionType || 'categorize').trim();
+  if (!VALID_RULE_ACTIONS.has(normalizedAction)) {
+    res.status(400).json({ error: `Unsupported rule action: ${normalizedAction}` });
+    return;
+  }
+  let resolvedLabelId: string | null = null;
+  if (normalizedAction === 'label') {
+    const candidateLabelId = typeof targetLabelId === 'string' ? targetLabelId.trim() : '';
+    if (!candidateLabelId) {
+      res.status(400).json({ error: 'Select an existing label for an Apply label rule.' });
+      return;
+    }
+    const existingLabel = db.prepare('SELECT id FROM labels WHERE id = ?').get(candidateLabelId);
+    if (!existingLabel) {
+      res.status(400).json({ error: 'Selected label does not exist.' });
+      return;
+    }
+    resolvedLabelId = candidateLabelId;
+  }
   const id = `rule-${crypto.randomUUID().slice(0, 10)}`;
   const now = new Date().toISOString();
   db.prepare(`
-    INSERT INTO rules (id, name, instruction, action_type, target_category, notify_channel_id, enabled, is_preset, matched_count, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, ?)
+    INSERT INTO rules (id, name, instruction, action_type, target_category, notify_channel_id, target_label_id, enabled, is_preset, matched_count, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?)
   `).run(
     id,
     name.trim(),
     instruction.trim(),
-    actionType || 'categorize',
-    targetCategory || null,
-    notifyChannelId || null,
+    normalizedAction,
+    normalizedAction === 'categorize' ? targetCategory || null : null,
+    normalizedAction === 'notify' ? notifyChannelId || null : null,
+    resolvedLabelId,
     now
   );
   const row = db.prepare('SELECT * FROM rules WHERE id = ?').get(id) as unknown as RuleRow;
@@ -2245,7 +2267,40 @@ app.patch('/api/rules/:id', (req, res) => {
     res.status(404).json({ error: 'Rule not found' });
     return;
   }
-  const { name, instruction, actionType, targetCategory, notifyChannelId, enabled } = req.body || {};
+  const { name, instruction, actionType, targetCategory, notifyChannelId, targetLabelId, enabled } = req.body || {};
+  const nextActionType = actionType !== undefined ? String(actionType).trim() : existing.action_type;
+  if (!VALID_RULE_ACTIONS.has(nextActionType)) {
+    res.status(400).json({ error: `Unsupported rule action: ${nextActionType}` });
+    return;
+  }
+
+  let shouldUpdateLabel = false;
+  let nextTargetLabelId: string | null = existing.target_label_id || null;
+  if (nextActionType === 'label') {
+    if (actionType !== undefined || targetLabelId !== undefined) {
+      const candidateLabelId =
+        targetLabelId !== undefined
+          ? typeof targetLabelId === 'string'
+            ? targetLabelId.trim()
+            : ''
+          : existing.target_label_id || '';
+      if (!candidateLabelId) {
+        res.status(400).json({ error: 'Select an existing label for an Apply label rule.' });
+        return;
+      }
+      const existingLabel = db.prepare('SELECT id FROM labels WHERE id = ?').get(candidateLabelId);
+      if (!existingLabel) {
+        res.status(400).json({ error: 'Selected label does not exist.' });
+        return;
+      }
+      shouldUpdateLabel = true;
+      nextTargetLabelId = candidateLabelId;
+    }
+  } else if (actionType !== undefined || targetLabelId !== undefined) {
+    shouldUpdateLabel = true;
+    nextTargetLabelId = null;
+  }
+
   db.prepare(`
     UPDATE rules
     SET name = COALESCE(?, name),
@@ -2253,15 +2308,18 @@ app.patch('/api/rules/:id', (req, res) => {
         action_type = COALESCE(?, action_type),
         target_category = COALESCE(?, target_category),
         notify_channel_id = CASE WHEN ? THEN ? ELSE notify_channel_id END,
+        target_label_id = CASE WHEN ? THEN ? ELSE target_label_id END,
         enabled = COALESCE(?, enabled)
     WHERE id = ?
   `).run(
     name !== undefined ? String(name).trim() : null,
     instruction !== undefined ? String(instruction).trim() : null,
-    actionType !== undefined ? String(actionType) : null,
+    actionType !== undefined ? nextActionType : null,
     targetCategory !== undefined ? targetCategory : null,
     notifyChannelId !== undefined ? 1 : 0,
     notifyChannelId || null,
+    shouldUpdateLabel ? 1 : 0,
+    nextTargetLabelId,
     enabled !== undefined ? (enabled ? 1 : 0) : null,
     id
   );

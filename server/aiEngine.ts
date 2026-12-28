@@ -1114,6 +1114,21 @@ function tryDeterministicFastTriage(
   return null;
 }
 
+function resolveExistingLabelIds(): Set<string> {
+  const rows = db.prepare('SELECT id FROM labels').all() as Array<{ id: string }>;
+  return new Set(rows.map((r) => r.id));
+}
+
+function filterRunnableRules(rules: RuleRow[]): RuleRow[] {
+  const hasLabelRule = rules.some((r) => r.action_type === 'label');
+  if (!hasLabelRule) return rules;
+  const existingLabelIds = resolveExistingLabelIds();
+  return rules.filter((r) => {
+    if (r.action_type !== 'label') return true;
+    return Boolean(r.target_label_id && existingLabelIds.has(r.target_label_id));
+  });
+}
+
 function persistTriageResult(
   thread: ThreadRow,
   messages: MessageRow[],
@@ -1155,6 +1170,8 @@ function persistTriageResult(
   const matchedRuleIds = Array.isArray(parsed.matchedRuleIds) ? parsed.matchedRuleIds : [];
   const matchedRules: Array<{ ruleId: string; ruleName: string; action: string }> = [];
   const matchedNotifyRules: RuleRow[] = [];
+  const matchedLabelIds = new Set<string>();
+  const existingLabelIds = activeRules.some((r) => r.action_type === 'label') ? resolveExistingLabelIds() : null;
   let shouldStar = Boolean(thread.is_starred);
   let shouldArchive = Boolean(thread.is_archived);
   let shouldSpam = Boolean(thread.is_spam);
@@ -1162,6 +1179,17 @@ function persistTriageResult(
   for (const rid of matchedRuleIds) {
     const rule = activeRules.find((r) => r.id === rid);
     if (!rule) continue;
+    if (rule.action_type === 'label') {
+      if (!rule.target_label_id || !existingLabelIds?.has(rule.target_label_id)) {
+        console.warn(
+          `[AI Rules] Skipping Apply label rule "${rule.name}" (${rule.id}): target label ${rule.target_label_id || '(none)'} is unavailable.`
+        );
+        continue;
+      }
+      matchedLabelIds.add(rule.target_label_id);
+      matchedRules.push({ ruleId: rule.id, ruleName: rule.name, action: rule.action_type });
+      continue;
+    }
     matchedRules.push({ ruleId: rule.id, ruleName: rule.name, action: rule.action_type });
     if (rule.action_type === 'star') shouldStar = true;
     if (rule.action_type === 'archive') shouldArchive = true;
@@ -1337,6 +1365,18 @@ function persistTriageResult(
     thread.id
   );
 
+  if (matchedLabelIds.size > 0) {
+    const nowIso = new Date().toISOString();
+    const checkLabelStmt = db.prepare('SELECT 1 FROM labels WHERE id = ?');
+    const insertThreadLabelStmt = db.prepare(
+      'INSERT OR IGNORE INTO thread_labels (thread_id, label_id, created_at) VALUES (?, ?, ?)'
+    );
+    for (const labelId of matchedLabelIds) {
+      if (!checkLabelStmt.get(labelId)) continue;
+      insertThreadLabelStmt.run(thread.id, labelId, nowIso);
+    }
+  }
+
   if (!shouldSpam && !shouldArchive && category !== 'digest') {
     persistThreadCommitments(thread, messages, parsed.commitments);
   } else {
@@ -1398,9 +1438,9 @@ export async function triageThread(
     .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC')
     .all(threadId) as unknown as MessageRow[];
 
-  const activeRules = db
-    .prepare('SELECT * FROM rules WHERE enabled = 1 ORDER BY created_at ASC')
-    .all() as unknown as RuleRow[];
+  const activeRules = filterRunnableRules(
+    db.prepare('SELECT * FROM rules WHERE enabled = 1 ORDER BY created_at ASC').all() as unknown as RuleRow[]
+  );
 
   const profile = getProfileRow();
   const lastMsg = messages[messages.length - 1];
@@ -1474,9 +1514,9 @@ async function triageThreadsMicroBatch(
     return;
   }
 
-  const activeRules = db
-    .prepare('SELECT * FROM rules WHERE enabled = 1 ORDER BY created_at ASC')
-    .all() as unknown as RuleRow[];
+  const activeRules = filterRunnableRules(
+    db.prepare('SELECT * FROM rules WHERE enabled = 1 ORDER BY created_at ASC').all() as unknown as RuleRow[]
+  );
   const profile = getProfileRow();
 
   const prepared: Array<{
@@ -1921,9 +1961,9 @@ export async function organizeAccountThreads(
 
   // Pass 0 (0ms): Instantly classify obvious 2FA codes & automated newsletters before touching the GPU,
   // so progress ticks immediately and 100% of LLM batch slots go to real human threads.
-  const activeRulesForFastPass = db
-    .prepare('SELECT * FROM rules WHERE enabled = 1 ORDER BY created_at ASC')
-    .all() as unknown as RuleRow[];
+  const activeRulesForFastPass = filterRunnableRules(
+    db.prepare('SELECT * FROM rules WHERE enabled = 1 ORDER BY created_at ASC').all() as unknown as RuleRow[]
+  );
   const profileForFastPass = getProfileRow();
   const llmTargets: Array<{ id: string; subject: string }> = [];
 

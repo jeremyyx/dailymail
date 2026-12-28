@@ -526,6 +526,7 @@ export const api = {
     actionType: string;
     targetCategory?: string | null;
     notifyChannelId?: string | null;
+    targetLabelId?: string | null;
   }) =>
     request<{ rule: AiRule }>('/api/rules', {
       method: 'POST',

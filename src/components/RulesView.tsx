@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { BellRing, Play, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, BellRing, Play, Plus, Tag, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import type { AiRule, NotificationChannel } from '../types';
+import type { AiRule, NotificationChannel, ThreadLabel } from '../types';
 
 interface Props {
   rules: AiRule[];
+  labels: ThreadLabel[];
   onRefreshRules: () => void;
+  onRefreshLabels: () => void;
   onApplyRules: () => void;
   organizing: boolean;
   onToast: (msg: string) => void;
@@ -13,7 +15,9 @@ interface Props {
 
 export const RulesView: React.FC<Props> = ({
   rules,
+  labels,
   onRefreshRules,
+  onRefreshLabels,
   onApplyRules,
   organizing,
   onToast,
@@ -23,20 +27,36 @@ export const RulesView: React.FC<Props> = ({
   const [actionType, setActionType] = useState<AiRule['actionType']>('categorize');
   const [targetCategory, setTargetCategory] = useState<string>('digest');
   const [notifyChannelId, setNotifyChannelId] = useState<string>('');
+  const [targetLabelId, setTargetLabelId] = useState<string>('');
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
   const [creating, setCreating] = useState(false);
 
   useEffect(() => {
     onRefreshRules();
+    onRefreshLabels();
     void api
       .getNotificationChannels()
       .then((res) => setChannels(res.channels))
       .catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (actionType !== 'label') return;
+    if (labels.length === 0) {
+      if (targetLabelId) setTargetLabelId('');
+      return;
+    }
+    if (!targetLabelId || !labels.some((l) => l.id === targetLabelId)) {
+      setTargetLabelId(labels[0].id);
+    }
+  }, [actionType, labels, targetLabelId]);
+
+  const selectedLabel = labels.find((l) => l.id === targetLabelId) || null;
+  const labelRequirementMet = actionType !== 'label' || Boolean(selectedLabel);
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !instruction.trim()) return;
+    if (!name.trim() || !instruction.trim() || !labelRequirementMet) return;
     setCreating(true);
     try {
       await api.createRule({
@@ -45,6 +65,7 @@ export const RulesView: React.FC<Props> = ({
         actionType,
         targetCategory: actionType === 'categorize' ? targetCategory : null,
         notifyChannelId: actionType === 'notify' ? notifyChannelId || null : null,
+        targetLabelId: actionType === 'label' ? targetLabelId : null,
       });
       setName('');
       setInstruction('');
@@ -63,6 +84,18 @@ export const RulesView: React.FC<Props> = ({
       onRefreshRules();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Could not update rule');
+    }
+  };
+
+  const handleReassignLabel = async (rule: AiRule, nextLabelId: string) => {
+    if (!nextLabelId) return;
+    try {
+      await api.updateRule(rule.id, { targetLabelId: nextLabelId });
+      onRefreshRules();
+      const chosen = labels.find((l) => l.id === nextLabelId);
+      onToast(chosen ? `Updated target label to "${chosen.name}"` : 'Updated target label');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not update target label');
     }
   };
 
@@ -111,7 +144,7 @@ export const RulesView: React.FC<Props> = ({
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 160px', gap: 10 }}>
             <input
               className="input input-compact"
-              placeholder="Rule name (e.g. Highlight tax & legal mail)"
+              placeholder="Rule name (e.g. Tag invoices for Finance review)"
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
@@ -121,6 +154,7 @@ export const RulesView: React.FC<Props> = ({
               onChange={(e) => setActionType(e.target.value as AiRule['actionType'])}
             >
               <option value="categorize">Move to split</option>
+              <option value="label">Apply label</option>
               <option value="notify">Notify via IM</option>
               <option value="star">Star & surface</option>
               <option value="highlight">Mark urgent</option>
@@ -128,6 +162,42 @@ export const RulesView: React.FC<Props> = ({
               <option value="archive">Auto-archive</option>
             </select>
           </div>
+
+          {actionType === 'label' && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ font: 'var(--Label-regular)', color: 'var(--text-secondary)' }}>Target label:</span>
+              {labels.length > 0 ? (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <span
+                    style={{
+                      width: 10,
+                      height: 10,
+                      borderRadius: 99,
+                      background: selectedLabel?.color || 'var(--blue)',
+                      flexShrink: 0,
+                    }}
+                  />
+                  <select
+                    className="input input-compact"
+                    style={{ minWidth: 200, maxWidth: 280 }}
+                    value={targetLabelId}
+                    onChange={(e) => setTargetLabelId(e.target.value)}
+                    aria-label="Target label"
+                  >
+                    {labels.map((lbl) => (
+                      <option key={lbl.id} value={lbl.id}>
+                        {lbl.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <span style={{ fontSize: 12, color: 'var(--orange)' }}>
+                  Create a label in the sidebar first to use Apply label rules.
+                </span>
+              )}
+            </div>
+          )}
 
           {actionType === 'notify' && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -174,7 +244,7 @@ export const RulesView: React.FC<Props> = ({
           <textarea
             className="textarea"
             rows={3}
-            placeholder="Describe what to match in plain English… e.g. “Any email about apartment lease, rent, or tax filings should be starred immediately.”"
+            placeholder="Describe what to match in plain English… e.g. “When a thread contains an invoice or payment receipt, apply the Finance review label.”"
             value={instruction}
             onChange={(e) => setInstruction(e.target.value)}
           />
@@ -183,7 +253,7 @@ export const RulesView: React.FC<Props> = ({
             <button
               type="submit"
               className="btn btn-solid btn-sm"
-              disabled={creating || !name.trim() || !instruction.trim()}
+              disabled={creating || !name.trim() || !instruction.trim() || !labelRequirementMet}
             >
               <Plus size={14} />
               <span>{creating ? 'Adding…' : 'Add rule'}</span>
@@ -216,6 +286,43 @@ export const RulesView: React.FC<Props> = ({
                           Notify · {rule.notifyChannelName || 'All active IM channels'}
                         </span>
                       </span>
+                    ) : rule.actionType === 'label' ? (
+                      rule.targetLabelMissing ? (
+                        <span
+                          className="pill"
+                          style={{
+                            background: 'rgba(245, 158, 11, 0.14)',
+                            color: 'var(--orange)',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                          }}
+                        >
+                          <AlertTriangle size={11} />
+                          <span>Label unavailable</span>
+                        </span>
+                      ) : (
+                        <span
+                          className="pill pill-neutral"
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: 7,
+                              height: 7,
+                              borderRadius: 99,
+                              background: rule.targetLabelColor || 'var(--blue)',
+                              flexShrink: 0,
+                            }}
+                          />
+                          <Tag size={10} style={{ opacity: 0.7 }} />
+                          <span>Apply label · {rule.targetLabelName}</span>
+                        </span>
+                      )
                     ) : (
                       <span className="pill pill-neutral">{rule.actionType}</span>
                     )}
@@ -224,6 +331,42 @@ export const RulesView: React.FC<Props> = ({
                     )}
                   </div>
                   <div style={{ font: 'var(--Body2)', color: 'var(--text-secondary)' }}>{rule.instruction}</div>
+                  {rule.actionType === 'label' && rule.targetLabelMissing && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                        marginTop: 4,
+                        fontSize: 12,
+                        color: 'var(--orange)',
+                      }}
+                    >
+                      <span>Selected label was deleted — this rule is skipped during Organize.</span>
+                      {labels.length > 0 && (
+                        <select
+                          className="input input-compact"
+                          style={{ width: 'auto', minWidth: 160, height: 26, fontSize: 12 }}
+                          defaultValue=""
+                          aria-label={`Choose replacement label for ${rule.name}`}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val) void handleReassignLabel(rule, val);
+                          }}
+                        >
+                          <option value="" disabled>
+                            Choose replacement label…
+                          </option>
+                          {labels.map((lbl) => (
+                            <option key={lbl.id} value={lbl.id}>
+                              {lbl.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingTop: 2 }}>
